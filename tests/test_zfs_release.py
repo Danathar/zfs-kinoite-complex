@@ -16,6 +16,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import dataclasses
 import unittest
 from typing import ClassVar
 from unittest.mock import patch
@@ -291,6 +292,12 @@ class ResolveLinuxMinimumTests(unittest.TestCase):
             resolve_linux_minimum("2.4.4", meta_fetcher=lambda version: META_2_4_4), "4.18"
         )
 
+    def test_the_release_can_be_passed_by_keyword(self) -> None:
+        self.assertEqual(
+            resolve_linux_minimum(zfs_version="2.4.4", meta_fetcher=lambda version: META_2_4_4),
+            "4.18",
+        )
+
     def test_a_missing_or_malformed_line_raises(self) -> None:
         for meta in (
             META_2_4_4.replace("Linux-Minimum: 4.18\n", ""),
@@ -309,6 +316,15 @@ class ResolveLinuxMinimumTests(unittest.TestCase):
 
 
 class ReleaseSupportsKernelTests(unittest.TestCase):
+    def test_both_arguments_can_be_passed_by_keyword(self) -> None:
+        self.assertTrue(
+            release_supports_kernel(
+                zfs_version="2.4.4",
+                kernel_release="7.2.1",
+                meta_fetcher=lambda version: _meta("7.2"),
+            )
+        )
+
     def supports(self, kernel: str, meta: str = META_2_4_4) -> bool:
         return release_supports_kernel("2.4.4", kernel, meta_fetcher=lambda version: meta)
 
@@ -439,6 +455,29 @@ class SelectZfsVersionTests(unittest.TestCase):
         self.assertEqual(selection.line, "2.5")
         self.assertEqual(selection.floor_line, "2.4")
         self.assertTrue(selection.moved)
+
+    def test_a_selection_cannot_be_changed_after_it_is_made(self) -> None:
+        selection = self.select(_published("2.4.4"), kernel="7.2.15-200.fc44.x86_64")
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            selection.version = "2.5.1"  # type: ignore[misc]
+
+    def test_a_draft_or_prerelease_listed_first_does_not_hide_a_later_release(self) -> None:
+        for skipped in ({"draft": True, "prerelease": False}, {"draft": False, "prerelease": True}):
+            with self.subTest(skipped=skipped):
+                releases = [
+                    {"tag_name": "zfs-2.5.2", **skipped},
+                    *_published("2.4.4", "2.5.1"),
+                ]
+                self.assertEqual(self.select(releases).version, "2.5.1")
+
+    def test_a_tag_that_is_not_a_release_listed_first_does_not_hide_a_later_release(self) -> None:
+        for tag in ("some-other-tag", None):
+            with self.subTest(tag=tag):
+                releases = [
+                    {"tag_name": tag, "draft": False, "prerelease": False},
+                    *_published("2.4.4", "2.5.1"),
+                ]
+                self.assertEqual(self.select(releases).version, "2.5.1")
 
     def test_the_newest_patch_of_the_newer_line_is_the_candidate(self) -> None:
         selection = self.select(_published("2.4.4", "2.5.2", "2.5.0", "2.5.1"))

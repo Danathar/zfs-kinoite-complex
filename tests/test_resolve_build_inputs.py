@@ -15,6 +15,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
@@ -1042,6 +1043,17 @@ class ResolveBuildInputsMainTests(unittest.TestCase):
 
         return stdout.getvalue(), exported
 
+    def test_the_line_of_latest_is_printed_and_an_unknown_one_says_unknown(self) -> None:
+        base = self._resolution()
+        known = replace(base.inputs, latest_zfs_minor_version="2.5")
+        unknown = replace(base.inputs, latest_zfs_minor_version="")
+
+        known_out, _ = self._run_main(replace(base, inputs=known))
+        unknown_out, _ = self._run_main(replace(base, inputs=unknown))
+
+        self.assertIn("OpenZFS line of :latest before this build: 2.5\n", known_out)
+        self.assertIn("OpenZFS line of :latest before this build: unknown\n", unknown_out)
+
     def test_the_resolved_inputs_are_the_object_handed_to_the_exporter(self) -> None:
         resolution = self._resolution()
 
@@ -1692,6 +1704,7 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         token: bool = True,
         selected: str = "2.4.4",
         latest_zfs_version: str = "2.4.4",
+        latest_release: str = "2.4.4",
     ):
         """
         `copies` is the copy package, tag -> (kernel, version, digest). `trusted` is the
@@ -1841,7 +1854,8 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
                 return_value=latest_zfs_version,
             ),
             patch(
-                "ci_tools.resolve_build_inputs.resolve_latest_zfs_version", return_value="2.4.4"
+                "ci_tools.resolve_build_inputs.resolve_latest_zfs_version",
+                return_value=latest_release,
             ),
             patch(
                 "ci_tools.resolve_build_inputs.resolve_linux_maximum", return_value=linux_maximum
@@ -2182,6 +2196,18 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         self.select.assert_called_once()
         self.assertEqual(self.select.call_args.kwargs["configured_line"], "2.4")
 
+    def test_a_move_to_a_newer_line_is_reported_and_staying_is_silent(self) -> None:
+        with redirect_stdout(io.StringIO()) as moved:
+            self._resolve(
+                selected="2.5.1", linux_maximum="7.3", installed="7.3.4-200.fc44.x86_64\n"
+            )
+        self.assertIn("OpenZFS 2.4 does not support the newest base's kernel", moved.getvalue())
+        self.assertIn("building OpenZFS 2.5.1 from the newer 2.5 line", moved.getvalue())
+
+        with redirect_stdout(io.StringIO()) as stayed:
+            self._resolve()
+        self.assertNotIn("does not support the newest base's kernel", stayed.getvalue())
+
     def test_a_lock_file_replay_keeps_its_locked_version_and_never_selects(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             lock_path = Path(temp_dir) / "inputs.lock.json"
@@ -2197,6 +2223,19 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         self.assertEqual(resolution.inputs.zfs_minor_version, "2.4")
         # The manifest still records which line `:latest` ran, for the line-move notice.
         self.assertEqual(resolution.inputs.latest_zfs_minor_version, "2.5")
+
+    def test_a_lock_file_replay_does_not_look_up_a_newer_release(self) -> None:
+        # The newest release on the line differs from the locked one, so a replay that
+        # re-resolved it would build a different OpenZFS than the run it reproduces.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            lock_path = Path(temp_dir) / "inputs.lock.json"
+            lock_path.write_text(json.dumps(self._replay_lock(self.BASE_REF)), encoding="utf-8")
+            resolution = self._resolve(
+                env={"USE_INPUT_LOCK": "true", "LOCK_FILE": str(lock_path)},
+                installed="7.3.4-200.fc44.x86_64\n",
+                latest_release="2.4.9",
+            )
+        self.assertEqual(resolution.inputs.zfs_version, "2.4.4")
 
 
 class LatestZfsVersionLabelTests(unittest.TestCase):

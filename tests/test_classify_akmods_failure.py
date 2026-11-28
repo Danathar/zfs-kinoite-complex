@@ -28,6 +28,7 @@ from ci_tools.classify_akmods_failure import (
     build_step_summary_markdown,
     build_sticky_issue_payload,
     classify_log_text,
+    unpinned_openzfs_signing_key,
     write_step_summary,
     zfs_metadata_from_log,
 )
@@ -295,6 +296,23 @@ class FailureSummaryTests(unittest.TestCase):
         self.assertIn("0123456789ABCDEF0123456789ABCDEF01234567", summary)
         self.assertIn("owner's decision", summary)
         self.assertIn("Nothing adds a key automatically.", summary)
+
+    def test_the_unpinned_key_is_returned_exactly_and_upper_cased(self) -> None:
+        log = (
+            "gpg:                using RSA key 0123456789abcdef0123456789abcdef01234567\n"
+            "gpg: Can't check signature: No public key\n"
+            "Checksum signature verification FAILED! See README.md for OpenZFS key updates.\n"
+        )
+        self.assertEqual(
+            unpinned_openzfs_signing_key(log), "0123456789ABCDEF0123456789ABCDEF01234567"
+        )
+
+    def test_a_missing_key_with_no_key_named_returns_an_empty_string(self) -> None:
+        log = (
+            "gpg: Can't check signature: No public key\n"
+            "Checksum signature verification FAILED! See README.md for OpenZFS key updates.\n"
+        )
+        self.assertEqual(unpinned_openzfs_signing_key(log), "")
 
     def test_a_signature_failure_without_a_named_key_still_says_so(self) -> None:
         log = (

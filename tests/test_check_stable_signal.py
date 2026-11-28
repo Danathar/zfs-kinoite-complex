@@ -1129,6 +1129,7 @@ class ZfsLineSelectionGateTests(unittest.TestCase):
         releases: list[dict],
         signal_digest: str = "sha256:same",
         held: bool = False,
+        out: io.StringIO | None = None,
     ) -> StableSignalDecision:
         def inspect(image_ref: str, *, creds: str | None = None) -> dict:
             del creds
@@ -1153,7 +1154,7 @@ class ZfsLineSelectionGateTests(unittest.TestCase):
             patch("ci_tools.zfs_release.fetch_openzfs_releases", return_value=releases),
             patch("ci_tools.zfs_release.fetch_openzfs_meta", side_effect=_line_move_meta),
             _patched_unshipped_check(shipped_commit=HEAD_SHA[:7]),
-            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stdout(io.StringIO() if out is None else out),
         ):
             return evaluate_stable_signal_gate(
                 image_org="danathar",
@@ -1172,6 +1173,20 @@ class ZfsLineSelectionGateTests(unittest.TestCase):
         self.assertEqual(decision.reason, "zfs-version-advanced")
         self.assertTrue(decision.should_build)
         self.assertEqual(decision.zfs_version, "2.5.1")
+
+    def test_a_move_to_a_newer_line_is_reported_and_staying_is_silent(self) -> None:
+        moved = io.StringIO()
+        self.evaluate(
+            latest_zfs_version="2.4.4", releases=_releases("2.4.4", "2.5.1"), out=moved
+        )
+        self.assertIn("OpenZFS 2.4 does not support the upstream kernel", moved.getvalue())
+        self.assertIn("selected OpenZFS 2.5.1 on the newer 2.5 line", moved.getvalue())
+
+        stayed = io.StringIO()
+        self.evaluate(
+            latest_zfs_version="2.4.4", releases=_releases("2.4.4", "2.4.5"), out=stayed
+        )
+        self.assertNotIn("does not support", stayed.getvalue())
 
     def test_after_the_move_there_is_no_rebuild(self) -> None:
         # `:latest` now runs 2.5.1. A later 2.4 patch that supports the kernel too does not

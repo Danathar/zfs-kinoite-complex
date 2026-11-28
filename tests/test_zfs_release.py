@@ -13,10 +13,10 @@ line than the one requested, regardless of publish order.
 
 from __future__ import annotations
 
+import dataclasses
 import http.client
 import json
 import os
-import dataclasses
 import unittest
 from typing import ClassVar
 from unittest.mock import patch

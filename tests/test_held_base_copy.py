@@ -123,7 +123,7 @@ class CopyHeldBaseTests(unittest.TestCase):
         tag_probe_refusal: Exception | None = None,
         gate_reason: str = "",
         gate_copy_ref: str = "",
-        run_attempt: int = 1,
+        run_attempt: int | None = 1,
     ):
         """
         Run `copy_held_base` against a fake registry, with the real `held_base_copy_exists`.
@@ -133,7 +133,8 @@ class CopyHeldBaseTests(unittest.TestCase):
         `by_digest_refusal` say what the token sees when it reads the copy by digest.
         `tag_probe_refusal` is raised when the copy's version tag is probed before the copy.
         `gate_reason` is what the scheduled gate said when it started this run, and
-        `gate_copy_ref` the copy it checked to say so. `run_attempt` is `GITHUB_RUN_ATTEMPT`.
+        `gate_copy_ref` the copy it checked to say so. `run_attempt` is `GITHUB_RUN_ATTEMPT`; None
+        leaves it out, so the function's own default applies.
         """
 
         def optional(ref: str, *, creds: str | None = None) -> dict | None:
@@ -163,6 +164,7 @@ class CopyHeldBaseTests(unittest.TestCase):
             ) as self.digest,
             redirect_stdout(io.StringIO()) as self.out,
         ):
+            attempt = {} if run_attempt is None else {"run_attempt": run_attempt}
             return copy_held_base(
                 base_image_name=base_image_name,
                 base_image_digest=DIGEST,
@@ -170,7 +172,7 @@ class CopyHeldBaseTests(unittest.TestCase):
                 creds=CREDS,
                 gate_reason=gate_reason,
                 gate_copy_ref=gate_copy_ref,
-                run_attempt=run_attempt,
+                **attempt,
             )
 
     def test_copies_with_the_promotion_options_under_the_version_label(self) -> None:
@@ -412,6 +414,16 @@ class CopyHeldBaseTests(unittest.TestCase):
                 )
                 self.assertIn("::notice::", self.out.getvalue())
                 self.assertIn(f"attempt {attempt}", self.out.getvalue())
+
+    def test_a_caller_that_names_no_attempt_is_treated_as_the_first(self) -> None:
+        # The default must not skip the check: a caller that leaves the attempt out still gets it.
+        with self.assertRaises(CiToolError):
+            self.run_copy(
+                tag_digest=DIGEST,
+                gate_reason=MISSING,
+                gate_copy_ref=COPY_BY_DIGEST,
+                run_attempt=None,
+            )
 
     def test_the_first_attempt_prints_no_skip_notice(self) -> None:
         self.run_copy(gate_reason=MISSING, gate_copy_ref=COPY_BY_DIGEST)

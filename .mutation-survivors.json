@@ -24,6 +24,12 @@
       "operator": "core/ReplaceBinaryOperator_Mul_Div",
       "line": "def detect_base_image_kernel_releases(image_ref: str, *, creds: str | None = None) -> list[str]:",
       "reason": "The mutant turns the keyword-only marker `*` into the positional-only marker `/`, so the first parameter can no longer be passed by keyword. Every caller passes `image_ref` first and `creds` by keyword, which both signatures accept, so no input tells them apart."
+    },
+    {
+      "module": "ci_tools/held_base_copy.py",
+      "operator": "core/NumberReplacer",
+      "line": "run_attempt: int = 1,",
+      "reason": "The check is skipped only when run_attempt is greater than 1, so a default of 0 and a default of 1 behave the same. A default of 2 or more would skip the check, and test_a_caller_that_names_no_attempt_is_treated_as_the_first kills it. The ledger entry matches by operator and line, so it accepts the equivalent default of 0 only because that test covers the rest."
     }
   ]
 }

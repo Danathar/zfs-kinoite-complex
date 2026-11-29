@@ -325,12 +325,14 @@ class PromotionOrderTests(unittest.TestCase):
 
 
 class ScheduledBuildTests(unittest.TestCase):
-    """'Scheduled builds are gated on movement of the Fedora Kinoite base or a newer OpenZFS
-    patch; pushes and manual runs build when requested.'"""
+    """'Scheduled builds are gated on movement of the Fedora Kinoite base, a newer OpenZFS
+    patch, or a commit on `main` that `:latest` was not built from and that changes a path a
+    push would build for; pushes and manual runs build when requested.'"""
 
     SENTENCE = (
-        "Scheduled builds are gated on movement of the Fedora Kinoite base or a newer OpenZFS "
-        "patch; pushes and manual runs build when requested."
+        "Scheduled builds are gated on movement of the Fedora Kinoite base, a newer OpenZFS "
+        "patch, or a commit on `main` that `:latest` was not built from and that changes a path "
+        "a push would build for; pushes and manual runs build when requested."
     )
 
     def test_the_page_still_makes_the_claim(self) -> None:

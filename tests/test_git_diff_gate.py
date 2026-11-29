@@ -3698,6 +3698,112 @@ CORPUS: tuple[Row, ...] = (
         "the runner refuses the pytest options that relocate collection or write a path "
         "itself (settings.json, _note_test_runners); this gate does not second-guess it",
     ),
+    # --- comments, here-documents and env -C (#648) ------------------------
+    #
+    # Bash drops a comment through the end of its line and reads a
+    # here-document body as text, so a quote mark in either opens nothing.
+    # Read as a quote, it ran to the end of the string and hid the next line.
+    Row(
+        "comment",
+        "git log -1 # it's a note\ngit log --output=x -1",
+        "refused",
+        "the apostrophe is comment text, so the write on the next line runs",
+        "--output=FILE",
+    ),
+    Row(
+        "comment",
+        "git log -1; # it's a note\ngit log --output=x -1",
+        "refused",
+        "a # after ; begins a token, so its line is a comment and the write on the next line runs",
+        "--output=FILE",
+    ),
+    Row(
+        "comment",
+        "git log -1 \\\n# it's a note\ngit log --output=x -1",
+        "refused",
+        "a line continuation joins the lines, so the # after it still begins a token",
+        "--output=FILE",
+    ),
+    Row(
+        "comment",
+        "git log -1 #it's",
+        "allowed",
+        "a comment with an apostrophe and nothing after it reaches nothing",
+    ),
+    Row(
+        "comment",
+        "git log --format=%h#x -1",
+        "allowed",
+        "a # inside a word is a character of the word, not a comment",
+    ),
+    Row(
+        "here-document",
+        "git log -1 <<-EOF\n\tit's\n\tEOF\ngit log --output=x -1",
+        "refused",
+        "<<- strips the leading tabs, so the indented EOF ends the body and the write runs",
+        "--output=FILE",
+    ),
+    Row(
+        "here-document",
+        "git log -1 <<'END'\nit's\nEND\ngit log --output=x -1",
+        "refused",
+        "a quote a body with a quoted delimiter opened ends with the body",
+        "--output=FILE",
+    ),
+    Row(
+        "here-document",
+        "git log -1 <<EOF\nit's\n# $(git log --output=x -1)\nEOF",
+        "refused",
+        "in a body bash expands neither the apostrophe nor the # hides the substitution",
+        "--output=FILE",
+    ),
+    Row(
+        "here-document",
+        "cat <<EOF\nit's\nEOF\ncat <<EOF\nit's\nEOF",
+        "allowed",
+        "two bodies with an apostrophe each are text and run nothing this gate covers",
+    ),
+    Row(
+        "directory change",
+        "env -C /tmp git log -1",
+        "refused",
+        "env starts git in /tmp, the wrapper's spelling of cd /tmp && and of git -C /tmp",
+        "env -C DIR",
+    ),
+    Row(
+        "directory change",
+        "env --c=/tmp git diff -- x .env",
+        "refused",
+        "env takes any prefix of --chdir from --c, with its value attached",
+        "env -C DIR",
+    ),
+    Row(
+        "directory change",
+        "env -0C/tmp git log -1",
+        "refused",
+        "-C after a letter that takes no value is still -C, with its value in the same word",
+        "env -C DIR",
+    ),
+    Row(
+        "directory change",
+        "env -C /tmp ls",
+        "allowed",
+        "env -C in front of a command this gate does not cover reaches nothing it covers",
+    ),
+    Row(
+        "environment",
+        "getopts a PATH; git log -1",
+        "refused",
+        "getopts stores into PATH, ? once no option is left, so bash looks git up in a folder "
+        "named ?",
+        "a shell builtin that writes a variable",
+    ),
+    Row(
+        "environment",
+        "getopts a opt; git log -1",
+        "allowed",
+        "getopts storing into any other name reaches nothing",
+    ),
 )
 
 
@@ -4223,6 +4329,30 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         'elif [[ "${word}" =~ ^[0-9.]+[smhd]?$ ]] || ((prev_opt)); then',
         "elif false; then",
         "timeout -s KILL 5 /usr/bin/env -i git log -p",
+    ),
+    (
+        "reading a # that begins a token as a comment",
+        '    if ((prev_token_start && !heredoc_literal && !redirect_pending)) && [[ -z "${raw_word}" ]]; then',
+        "    if false; then",
+        "git log -1 # it's a note\ngit log --output=x -1",
+    ),
+    (
+        "dropping the quote state where the here-document bodies end",
+        "  if ((i == heredoc_end)); then\n    raw_quote=''",
+        "  if ((i == heredoc_end)); then\n    :",
+        "git log -1 <<'END'\nit's\nEND\ngit log --output=x -1",
+    ),
+    (
+        "refusing env -C in front of git or an allow-listed command",
+        "  ((cmd_env_chdir && (cmd_gated || cmd_git))) && saw_env_chdir=1",
+        "  :",
+        "env -C /tmp git log -1",
+    ),
+    (
+        "refusing getopts storing into a reached variable",
+        '    names_reached_env "${rest[1]-}" && refuse "${BUILTIN_ASSIGN_MSG}"',
+        "    :",
+        "getopts a PATH; git log -1",
     ),
 )
 

@@ -33,6 +33,7 @@ which made a security guard depend on a dependency nothing declares.
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import re
 import subprocess
@@ -41,9 +42,27 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from tests.bash_launcher import BASE_UTILITIES, BashSandbox
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_bash_launcher():
+    # Loaded by path, not `from tests.bash_launcher import ...`: this module must run under
+    # `python3 -I -m unittest discover -s tests` with nothing installed, where `tests` is not
+    # an importable package (docs/reflections/2026-09-04-a-guard-that-guarded-nothing.md).
+    # The launcher itself imports only the standard library; tests/test_reflections_docs.py
+    # holds it to that, so loading it here adds no dependency.
+    spec = importlib.util.spec_from_file_location(
+        "bash_launcher", Path(__file__).resolve().parent / "bash_launcher.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_bash_launcher = _load_bash_launcher()
+BASE_UTILITIES = _bash_launcher.BASE_UTILITIES
+BashSandbox = _bash_launcher.BashSandbox
 WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
 
 # The workflow whose jobs run the privileged akmods build container.

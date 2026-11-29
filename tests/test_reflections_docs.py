@@ -54,6 +54,8 @@ UPSTREAM_RESPONSE = DOCS_DIR / "upstream-change-response.md"
 CONTRIBUTING = REPO_ROOT / "CONTRIBUTING.md"
 
 GUARD_MODULE = TESTS_DIR / "test_workflow_build_container.py"
+# The guard module loads this file by path, so the guard's import check covers it too.
+GUARD_LAUNCHER = TESTS_DIR / "bash_launcher.py"
 AI_FIX_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ai-fix.yml"
 
 # The filename form the README's Format section states. Asserted to be the literal the README
@@ -261,13 +263,16 @@ class GuardThatGuardedNothingTests(unittest.TestCase):
     def test_the_guard_still_uses_no_parser(self) -> None:
         # "No parser, so no undeclared dependency" -- read through ast so a mention of yaml in
         # the module's own prose cannot satisfy or break this.
-        imported = set()
-        for node in ast.walk(ast.parse(self.guard)):
-            if isinstance(node, ast.Import):
-                imported.update(alias.name.split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                imported.add(node.module.split(".")[0])
-        self.assertEqual(imported - set(sys.stdlib_module_names), set())
+        # The launcher the guard loads by path is read too: a path load is invisible to an
+        # import walk of the guard alone, so without it a third-party import there would pass.
+        for source in (self.guard, _read(GUARD_LAUNCHER)):
+            imported = set()
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.Import):
+                    imported.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    imported.add(node.module.split(".")[0])
+            self.assertEqual(imported - set(sys.stdlib_module_names), set())
 
     def test_the_guard_has_no_skip_path(self) -> None:
         # "and no skip path": a skip is a green that ran nothing, and a security guard must not

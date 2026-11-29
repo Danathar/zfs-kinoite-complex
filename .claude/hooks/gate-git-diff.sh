@@ -340,8 +340,9 @@ brace_would_expand() {
 # `redirects`, because which operator it was decides whether the shell opens
 # the target for writing (see `redirection_writes_a_path`). `git diff HEAD
 # 2>&1` is a one-operand diff; counting `2` and `1` refused it. A heredoc's
-# body lines are read as words of the command that opened it, which can only
-# over-refuse.
+# body lines are read as commands, which can only over-refuse, but a quote
+# mark in a body never reaches past the body's end (see `open_heredocs`), and
+# a `#` that begins a token drops the rest of its line as bash does.
 #
 # No real word is ever empty in the as-typed spelling: a typed `""` keeps its
 # quotes. An unquoted `\` followed by a newline is a line continuation, which
@@ -360,6 +361,15 @@ redirect_op=''     # the operator of that redirection, as typed
 after_redirect=0   # the previous unquoted character was `<` or `>`
 subst_depth=0      # open `$(` substitutions, whose `)` is not a subshell's
 extglob_depth=0    # open parentheses of an extended glob in the word being read
+token_start=1      # the next character begins a token, where a `#` opens a comment
+escape_token_start=0 # token_start before a backslash, kept across a `\<newline>`
+heredoc_delims=()  # delimiter words of the here-documents opened on this line
+heredoc_strips=()  # 1 beside a delimiter that `<<-` opened
+heredoc_await=0    # `<<- WORD`: the next word is the delimiter
+heredoc_strip=0    # the operator being read is `<<-`
+heredoc_end=-1     # index of the newline just past the bodies being read, or -1
+heredoc_literal=0  # in a body whose quote marks and `#` are plain text
+heredoc_rereads=() # text read as plain text that is read again with its quotes
 
 # Whether the word ends in an extglob operator (`@`, `+`, `!`, `?`, `*`) that
 # bash leaves unquoted, so a `(` right after it opens an extglob pattern. The
@@ -423,6 +433,24 @@ push_word() {
 }
 end_word() {
   [[ -n "${raw_word}" ]] || return 0
+  # The delimiter of a here-document, kept for `open_heredocs`. `<<-` is
+  # read as `<<` followed by a word that starts with `-`; a lone `-`
+  # (`<<- EOF`) puts the delimiter in the next word.
+  if ((heredoc_await)); then
+    heredoc_await=0
+    heredoc_delims+=("${raw_word}")
+    heredoc_strips+=(1)
+  elif ((redirect_pending)) && [[ "${redirect_op}" == '<<' ]]; then
+    if ((!heredoc_strip)); then
+      heredoc_delims+=("${raw_word}")
+      heredoc_strips+=(0)
+    elif [[ "${raw_word}" == '-' ]]; then
+      heredoc_await=1
+    else
+      heredoc_delims+=("${raw_word#-}")
+      heredoc_strips+=(1)
+    fi
+  fi
   if ((redirect_pending)); then
     push_word target "${redirect_op}"
     redirect_pending=0
@@ -440,17 +468,103 @@ push_sep() {
   globs+=(0)
   redirect_pending=0
   redirect_op=''
+  heredoc_await=0
+}
+
+# Finds where the bodies of the here-documents opened on the line just read
+# end, with `i` at the newline that ends the line. Bash reads a body as text,
+# not as shell: an apostrophe there opens no quote, and with an unquoted
+# delimiter a `#` hides no `$(...)`. Read as more shell, the apostrophe of
+# `it's` in a body opened a quote that ran to the end of the string and hid
+# every command after the body, so `git log -1 <<EOF`, a body line `it's`,
+# `EOF` and then `git log --output=x -1` wrote the file. So the quote state is
+# dropped where the bodies end. Inside a body with a quoted delimiter quotes
+# are read as before, because `bash <<'EOF'` runs it as a script. In a body
+# bash expands, or one whose end is not certain, quote marks and `#` are plain
+# text, so nothing in it is hidden, while a `$(...)` or a backtick in it is
+# still split as the command bash runs. The end is not certain when no line is
+# the delimiter (a shift `<<` inside `(( ... ))` is read as one) or a line
+# before it is the delimiter followed by the paren or backtick that closes a
+# substitution.
+#
+# Plain text splits at an operator that quotes would hold: past the shift of
+# `(( x = 1 << 2 ))`, `git diff --src-prefix='x|' /dev/null .env` ended at the
+# `|` and lost its operands. So whatever is read as plain text is read again,
+# with its quotes, as a command of its own (see `heredoc_rereads` at the end
+# of this file): the body when its end is certain, and otherwise all that
+# follows the line, and all that follows each delimiter a substitution may
+# have closed. The sibling repositories' gates read here-documents the same
+# way.
+open_heredocs() {
+  local n=0 k delim line found joined quoted body_start
+  local -a lines
+  mapfile -t lines <<<"${command_string:i+1}"
+  heredoc_end="${i}"
+  for ((k = 0; k < ${#heredoc_delims[@]}; k++)); do
+    delim="${heredoc_delims[k]}"
+    quoted=0
+    [[ "${delim}" == *[\'\"\\]* ]] && quoted=1
+    ((quoted)) || heredoc_literal=1
+    delim="${delim//[\'\"\\]/}"
+    found=0
+    joined=0
+    body_start=$((heredoc_end + 1))
+    while ((!found && n < ${#lines[@]})); do
+      line="${lines[n]}"
+      n=$((n + 1))
+      heredoc_end=$((heredoc_end + 1 + ${#line}))
+      if ((heredoc_strips[k])); then
+        line="${line#"${line%%[!$'\t']*}"}"
+      fi
+      if ((joined)); then
+        :
+      elif [[ "${line}" == "${delim}" ]]; then
+        found=1
+      elif [[ "${line}" == "${delim}"[\)\`]* ]]; then
+        heredoc_literal=1
+        heredoc_rereads+=("${line#"${delim}"}${command_string:heredoc_end}")
+      fi
+      # Bash removes a backslash-newline from a body it expands, so the next
+      # line is not a line of its own there and cannot be the delimiter.
+      joined=0
+      if ((!quoted)) && [[ "${line}" =~ (\\+)$ ]] && ((${#BASH_REMATCH[1]} % 2)); then
+        joined=1
+      fi
+    done
+    if ((!found)); then
+      heredoc_literal=1
+      heredoc_rereads+=("${command_string:body_start}")
+    elif ((!quoted)); then
+      heredoc_rereads+=("${command_string:body_start:heredoc_end-body_start}")
+    fi
+  done
 }
 
 for ((i = 0; i < ${#command_string}; i++)); do
   ch="${command_string:i:1}"
   next="${command_string:i+1:1}"
+  # The end of the here-document bodies: whatever quote a body opened, and
+  # the plain-text reading of a body bash expands, stop here.
+  if ((i == heredoc_end)); then
+    raw_quote=''
+    raw_escaped=0
+    extglob_depth=0
+    heredoc_literal=0
+    heredoc_end=-1
+    heredoc_delims=() # a `<<` in a body is text of it
+    heredoc_strips=()
+  fi
   prev_redirect="${after_redirect}"
   after_redirect=0
+  prev_token_start="${token_start}"
+  token_start=0
   if ((raw_escaped)); then
     raw_escaped=0
     if [[ "${ch}" == $'\n' ]]; then
       raw_word="${raw_word%\\}"
+      # A line continuation joins the lines: what follows starts a token
+      # exactly when what preceded the backslash did.
+      token_start="${escape_token_start}"
     else
       raw_word+="${ch}"
     fi
@@ -476,6 +590,7 @@ for ((i = 0; i < ${#command_string}; i++)); do
       raw_quote=''
     elif [[ "${raw_quote}" == '"' && "${ch}" == $'\\' ]]; then
       raw_escaped=1
+      escape_token_start=0
     fi
     continue
   fi
@@ -511,14 +626,19 @@ for ((i = 0; i < ${#command_string}; i++)); do
   case "${ch}" in
   $'\\')
     raw_escaped=1
+    escape_token_start="${prev_token_start}"
     raw_word+="${ch}"
     ;;
   "'" | '"')
-    raw_quote="${ch}"
-    raw_word+="${ch}"
+    # Plain text in a here-document body bash expands, and no part of a word.
+    if ((!heredoc_literal)); then
+      raw_quote="${ch}"
+      raw_word+="${ch}"
+    fi
     ;;
   ' ' | $'\t')
     end_word
+    token_start=1
     ;;
   '<' | '>')
     # `2>` and `10<`: the digits are the descriptor, not a word, and so is
@@ -537,6 +657,7 @@ for ((i = 0; i < ${#command_string}; i++)); do
       push_word word
       push_sep '('
       ((i++))
+      token_start=1
       continue
     fi
     # A second `>` or `<` while the target is still to come extends the
@@ -545,6 +666,9 @@ for ((i = 0; i < ${#command_string}; i++)); do
     redirect_op+="${ch}"
     redirect_pending=1
     after_redirect=1
+    # `<<-`: the `-` is read into the delimiter word, and `end_word` strips it.
+    heredoc_strip=0
+    [[ "${next}" == '-' ]] && heredoc_strip=1
     ;;
   '&')
     if ((prev_redirect)); then
@@ -554,6 +678,7 @@ for ((i = 0; i < ${#command_string}; i++)); do
       redirect_op='&'
     else
       push_sep '&'
+      token_start=1
     fi
     ;;
   '|')
@@ -561,9 +686,35 @@ for ((i = 0; i < ${#command_string}; i++)); do
       redirect_op+='|' # `>|`: noclobber redirection, not a pipe.
     else
       push_sep '|'
+      token_start=1
     fi
     ;;
-  $'\n') push_sep ';' ;;
+  $'\n')
+    push_sep ';'
+    token_start=1
+    ((${#heredoc_delims[@]} && heredoc_end < 0)) && open_heredocs
+    ;;
+  '#')
+    # A `#` that begins a token starts a comment, which bash drops through
+    # the end of the line: an apostrophe, a double quote or a backslash in
+    # it is comment text and opens nothing, so `git log -1 # it's the last
+    # one`, a newline and `git log --output=x -1` runs both lines. Read as a
+    # word, that apostrophe opened a quote that ran to the end of the string
+    # and hid the write. A token begins at the start of the string, after
+    # whitespace, a newline and the operators `;`, `&`, `|` and `(`; a `#`
+    # inside a word (`HEAD^#x`, `$#`, `${#x}`), after a closing `)` or
+    # backtick (`$(x)#y` is one word), or where a redirection's target is
+    # due (`>#x`) is kept as a character of a word, which can only refuse
+    # more. In a here-document body bash expands, a `#` is text and hides no
+    # `$(...)` after it.
+    if ((prev_token_start && !heredoc_literal && !redirect_pending)) && [[ -z "${raw_word}" ]]; then
+      while ((i + 1 < ${#command_string})) && [[ "${command_string:i+1:1}" != $'\n' ]]; do
+        ((i++))
+      done
+    else
+      raw_word+="${ch}"
+    fi
+    ;;
   '(')
     # `$(`: a command substitution, not a subshell. It is a nested command,
     # so it is split as one, but the command around it goes on afterwards:
@@ -579,6 +730,7 @@ for ((i = 0; i < ${#command_string}; i++)); do
     else
       push_sep '('
     fi
+    token_start=1
     ;;
   ')')
     if ((subst_depth > 0)); then
@@ -588,7 +740,11 @@ for ((i = 0; i < ${#command_string}; i++)); do
       push_sep ')'
     fi
     ;;
-  ';' | '`') push_sep "${ch}" ;;
+  ';')
+    push_sep ';'
+    token_start=1
+    ;;
+  '`') push_sep '`' ;;
   '*' | '?' | '[')
     # A pathname expansion. Recorded on the way past, where the quoting is
     # still known: the spellings kept above have had their quotes removed,
@@ -658,6 +814,8 @@ after_wrapper=0        # a wrapper ran: every remaining word may be the name
 command_names=()       # 1 at each index that names, or may name, a command
 name_assignments=()    # 1 at each assignment this scan skipped before a name
 xargs_words=()         # 1 at each xargs this scan stepped over as a wrapper
+chdir_words=()         # 1 at each env option that changes the directory
+env_option=''          # an env option word, up to any =
 xargs_opts=0           # reading xargs's own options; its command comes next
 xargs_value=0          # the next word is the value of an xargs option
 xargs_cmd=0            # this word is the command xargs runs
@@ -812,6 +970,23 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   if [[ "${wrapper_name}" == env ]] &&
     [[ "${raw_word}" =~ ^-[^-]*S || "${raw_word}" == --split-string* ]]; then
     refuse "${CMD_MSG}"
+  fi
+  # `env -C DIR` (`-CDIR`, `--chdir DIR`, `--chdir=DIR`, any prefix of
+  # --chdir from --c, or a cluster such as `-iC`) starts the command it runs
+  # in DIR: the shell's `cd DIR &&` and git's `-C DIR` in one option, and
+  # `env -C /tmp git diff -- x .env` printed /tmp/.env past the operand
+  # checks, which resolve paths against the checkout. Marked here and
+  # refused once the command env runs is known to be git or an allow-listed
+  # one (see `check_gated_command`), since `env -C dir ls` reaches nothing
+  # this gate covers. Only the letters that take no value (-0, -i, -v) can
+  # stand before the C in a cluster; after -u, -S or -a the rest of the word
+  # is that option's value.
+  if [[ "${wrapper_name}" == env ]]; then
+    env_option="${word%%=*}"
+    if [[ "${word}" =~ ^-[0iv]*C ]] ||
+      { ((${#env_option} >= 3)) && [[ --chdir == "${env_option}"* ]]; }; then
+      chdir_words[idx]=1
+    fi
   fi
   word_is_literal "${raw_word}" "${word}" || refuse "${CMD_MSG}"
   # A wrapper, found by the last component of the word. Claude Code's
@@ -1063,7 +1238,10 @@ GH_JQ_ENV_MSG='blocked: gh evaluates its --jq (-q) filter with gojq, which hands
 SETTINGS_ENV_MSG='blocked: this command takes git'"'"'s settings environment (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_*, GIT_CONFIG_VALUE_*) away from git or overwrites it. .claude/settings.json sets safe.bareRepository=explicit through those variables so git refuses a bare repository a branch commits; without them git falls back to safe.bareRepository=all, and `git log -p` loads the planted folder'"'"'s config and runs the diff textconv program it names. `unset GIT_CONFIG_COUNT`, `export -n`, `declare +x` / `typeset +x` / `local +x`, `env -u GIT_CONFIG_COUNT` (or --unset), a bare `GIT_CONFIG_COUNT=0` statement, and the two that empty the whole environment -- `env -i` (or a lone -, or --ignore-environment) and bash'"'"'s `exec -c` -- each made the planted program run, so they are refused wherever they stand in the string, behind any wrapper, whatever command follows. Run the command without touching those variables; removing or un-exporting any other variable is not affected.'
 
 # shellcheck disable=SC2016 # the message quotes shell spellings as literal text
-BUILTIN_ASSIGN_MSG='blocked: a shell builtin that writes a variable assigns this one the way a bare `NAME=value` statement does, and the variable is one the shell already exports to every command after it: git'"'"'s settings environment (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_*, GIT_CONFIG_VALUE_*, which .claude/settings.json uses to set safe.bareRepository=explicit), HOME, XDG_CONFIG_HOME or PATH. `read GIT_CONFIG_VALUE_0 <<< all; git log -p` turns safe.bareRepository back to all, so a bare folder a branch planted runs its diff textconv program; `read -r HOME <<< planted`, `printf -v HOME %s planted` and `for HOME in planted; do git diff ...; done` make git read planted/.gitconfig, whose diff.external a branch can commit; and `mapfile -t PATH < list` makes bash look git up in a directory the list names. read, mapfile and readarray (any name they would fill), printf -v, let and the name of a for or select loop are refused when they name one of those variables, wherever they stand in the string. Use another variable name.'
+BUILTIN_ASSIGN_MSG='blocked: a shell builtin that writes a variable assigns this one the way a bare `NAME=value` statement does, and the variable is one the shell already exports to every command after it: git'"'"'s settings environment (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_*, GIT_CONFIG_VALUE_*, which .claude/settings.json uses to set safe.bareRepository=explicit), HOME, XDG_CONFIG_HOME or PATH. `read GIT_CONFIG_VALUE_0 <<< all; git log -p` turns safe.bareRepository back to all, so a bare folder a branch planted runs its diff textconv program; `read -r HOME <<< planted`, `printf -v HOME %s planted` and `for HOME in planted; do git diff ...; done` make git read planted/.gitconfig, whose diff.external a branch can commit; and `mapfile -t PATH < list` makes bash look git up in a directory the list names. read, mapfile and readarray (any name they would fill), printf -v, let, the name getopts stores into and the name of a for or select loop are refused when they name one of those variables, wherever they stand in the string. Use another variable name.'
+
+# shellcheck disable=SC2016 # the message quotes shell spellings as literal text
+ENV_CHDIR_MSG='blocked: env -C DIR (also -CDIR, --chdir DIR, --chdir=DIR, an abbreviation from --c, or a cluster such as -iC) starts the command env runs in DIR, and here that command is git or an allow-listed one. Every operand check here resolves paths against the checkout, so `env -C /some/dir git diff -- a.env b` passed as two in-tree operands, then git ran outside any repository, fell back to --no-index on its own and printed both files. It is the wrapper'"'"'s spelling of `cd DIR &&` and of `git -C DIR`, and it is refused wherever DIR points, as `git -C DIR` is. Run the command from the checkout and name the paths.'
 
 command_is_gated() {
   local joined="$1" prefix
@@ -1109,6 +1287,13 @@ check_gated_command() {
   # prefix all the same.
   ((cmd_gated && cmd_assign)) && refuse "${GATED_ENV_MSG}"
   ((cmd_git && cmd_assign)) && refuse "${GATED_ENV_MSG}"
+  # `env -C DIR` in front of git or an allow-listed command: the same move
+  # as `cd DIR &&`, made by the wrapper rather than by an earlier command.
+  # Refused wherever DIR points, as `git -C DIR` is, so `env -C . git log` is
+  # refused too. Only latched here and refused after the settings-environment
+  # scan, so `env --chdir /tmp -i git log -p` still names the emptied
+  # environment it carries as well.
+  ((cmd_env_chdir && (cmd_gated || cmd_git))) && saw_env_chdir=1
   return 0
 }
 
@@ -1174,6 +1359,7 @@ reset_command() {
   cmd_export=0
   cmd_xargs=0
   cmd_gh_jq=0
+  cmd_env_chdir=0
 }
 
 # The words of a command from its *name* onward: a leading assignment
@@ -1192,6 +1378,8 @@ cmd_git=0     # its name is git, which the allow rows cover with their own `*`
 cmd_export=0  # its name is export/declare/typeset/readonly: its own words assign
 cmd_xargs=0   # an xargs in its wrapper chain appends words this gate never sees
 cmd_gh_jq=0   # the next word of this gh command is its --jq/-q filter
+cmd_env_chdir=0 # an env -C / --chdir option before the name moves the command
+saw_env_chdir=0 # some git or allow-listed command of this string runs behind env -C
 cmd_stack=()  # the outer command's state, while a `$(...)` is being read
 export_idx=-1 # the first word that an export-family command assigns
 allexport=0   # `set -a`/`set -o allexport` ran: every later bare assignment exports
@@ -1218,13 +1406,13 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     # write.
     # shellcheck disable=SC2016 # the literal `$(` is the separator's name
     if [[ "${words[idx]}" == '$(' ]]; then
-      cmd_stack+=("${cmd_writes} ${cmd_cosign} ${cmd_skopeo} ${cmd_assign} ${cmd_named} ${cmd_gated} ${cmd_git} ${cmd_export} ${cmd_xargs} ${cmd_prefix}")
+      cmd_stack+=("${cmd_writes} ${cmd_cosign} ${cmd_skopeo} ${cmd_assign} ${cmd_named} ${cmd_gated} ${cmd_git} ${cmd_export} ${cmd_xargs} ${cmd_env_chdir} ${cmd_prefix}")
       reset_command
       continue
     fi
     if [[ "${words[idx]}" == '$)' ]] && ((${#cmd_stack[@]})); then
       check_gated_command
-      read -r cmd_writes cmd_cosign cmd_skopeo cmd_assign cmd_named cmd_gated cmd_git cmd_export cmd_xargs cmd_prefix <<<"${cmd_stack[-1]}"
+      read -r cmd_writes cmd_cosign cmd_skopeo cmd_assign cmd_named cmd_gated cmd_git cmd_export cmd_xargs cmd_env_chdir cmd_prefix <<<"${cmd_stack[-1]}"
       unset 'cmd_stack[-1]'
       continue
     fi
@@ -1264,6 +1452,9 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # Like an assignment it is decided when the command ends, once its name --
   # git, a gated prefix, or anything else -- is known.
   ((${xargs_words[idx]:-0})) && cmd_xargs=1
+  # An env option that moves the command to another directory, before the
+  # name git or a gated prefix (see `chdir_words` above).
+  ((${chdir_words[idx]:-0})) && ((cmd_gated == 0 && cmd_git == 0)) && cmd_env_chdir=1
   ((cmd_named)) || ((${command_names[idx]:-0})) || continue
   cmd_named=1
   if ((cmd_gated == 0)); then
@@ -1601,6 +1792,12 @@ check_settings_env_segment() {
     # body sees the new value.
     names_reached_env "${rest[0]-}" && refuse "${BUILTIN_ASSIGN_MSG}"
     ;;
+  getopts)
+    # `getopts OPTSTRING NAME` stores into NAME, and `?` once no option is
+    # left, so `getopts ab PATH; git log -1` makes bash look git up in a
+    # folder named `?` that a branch can commit.
+    names_reached_env "${rest[1]-}" && refuse "${BUILTIN_ASSIGN_MSG}"
+    ;;
   git | echo | grep | egrep | fgrep) ;; # git reads its own operands; the others only print or match
   *)
     # A program the wrapper walk does not step over (`flock /tmp/l env -i
@@ -1633,6 +1830,9 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   esac
 done
 check_settings_env_segment "${segment_words[@]}"
+
+# env -C in front of git or an allow-listed command (see `check_gated_command`).
+((saw_env_chdir)) && refuse "${ENV_CHDIR_MSG}"
 
 # shellcheck disable=SC2016 # the message quotes shell spellings as literal text
 ARITHMETIC_ENV_MSG='blocked: an arithmetic command ((...)) or arithmetic expansion $((...)) names a variable that git or the shell already exports: git'"'"'s settings environment (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_*, GIT_CONFIG_VALUE_*), HOME, XDG_CONFIG_HOME or PATH. `(( PATH = 1 ))` and `: $(( HOME = 1 ))` assign the name with no NAME=value word, so no assignment rule above sees them, and the new value reaches every later command of the string: bash then looks git up in a folder named 1 that a branch can commit, or git reads planted/.gitconfig and runs the diff.external it names. Arithmetic naming one of these variables is refused wherever it stands in the string, a read such as `(( PATH ))` included, which only over-refuses. A single parenthesis is a subshell and is not read here. Use another variable name.'
@@ -2583,5 +2783,18 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   done
 done
 finish_segment
+
+# The text `open_heredocs` read as plain text, read again with its quotes as
+# a command of its own, and refused with that reading's reason when it is
+# refused. Text with no quote mark reads the same both ways. Each reading is
+# shorter than the string it came from, so the readings end, and they run
+# inside the same time budget as the rest.
+for text in "${heredoc_rereads[@]+"${heredoc_rereads[@]}"}"; do
+  [[ "${text}" == *[\'\"]* ]] || continue
+  # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
+  reason="$(jq -cn --arg c "${text}" '{tool_name: "Bash", tool_input: {command: $c}}' |
+    "${BASH:-bash}" "${gate_self}" --within-budget 2>&1 >/dev/null)" ||
+    refuse "${reason:-blocked: reading the text after a here-document as a command of its own failed}"
+done
 
 exit 0

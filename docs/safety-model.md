@@ -86,8 +86,9 @@ active, and confirm the pool state before attempting another upgrade.
 ## Updates and signing
 
 This image does not make a failed candidate user-visible. Scheduled builds are
-gated on movement of the Fedora Kinoite base or a newer OpenZFS patch; pushes
-and manual runs build when requested.
+gated on movement of the Fedora Kinoite base, a newer OpenZFS patch, or a commit
+on `main` that `:latest` was not built from and that changes a path a push
+would build for; pushes and manual runs build when requested.
 
 Published images and the shared akmods cache must be signed. The private key
 belongs in the `production-signing` GitHub Environment as `SIGNING_SECRET`,

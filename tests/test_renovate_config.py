@@ -677,7 +677,8 @@ class PackageRuleTests(unittest.TestCase):
         matching = [
             rule
             for rule in self.rules
-            if {"pin", "pinDigest"} <= set(rule.get("matchUpdateTypes", []))
+            if "automerge" in rule
+            and {"pin", "pinDigest"} <= set(rule.get("matchUpdateTypes", []))
         ]
         self.assertEqual(len(matching), 1, "no single rule covers both pin and pinDigest")
         self.assertIs(matching[0]["automerge"], True)

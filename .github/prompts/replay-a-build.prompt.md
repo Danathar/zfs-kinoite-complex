@@ -59,9 +59,12 @@ reconstructing the values by hand from logs.
 | `zfs_version` | `inputs.zfs_version` |
 
 **`zfs_version` is the one people leave empty and should not.** Left empty, the
-resolver re-resolves the newest release on `zfs_minor_version`, so once a newer
-patch exists the replay does not reproduce the original ZFS version — and the
-whole point was to hold the inputs still.
+resolver chooses the version as a fresh run would: against the replayed base's
+kernel, with the line `:latest` runs as the floor. So the replay can move to a
+newer patch, and it can move to a newer OpenZFS line than the run being
+replayed, when only that line supports the base's kernel. Either way it does
+not reproduce the original ZFS version, and the whole point was to hold the
+inputs still. Always set it from `inputs.zfs_version`.
 
 **`brew_image` is optional in the same way, and empties the same way.** Left
 empty it falls back to `DEFAULT_BREW_IMAGE` in `ci/defaults.json`, which may

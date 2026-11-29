@@ -30,6 +30,18 @@
       "operator": "core/ReplaceBinaryOperator_Mul_Div",
       "line": "def _read_with_retries(read: Callable[[], T], *, deadline: float) -> T:",
       "reason": "The mutant turns the keyword-only marker `*` into the positional-only marker `/`, so `read` can no longer be passed by keyword. Both callers pass `read` first and `deadline` by keyword, which both signatures accept, so no input tells them apart."
+    },
+    {
+      "module": "ci_tools/check_stable_signal.py",
+      "operator": "core/ReplaceBinaryOperator_Mul_Div",
+      "line": "def _list_repository_tags(repository_ref: str, *, creds: str) -> list[str]:",
+      "reason": "The mutant turns the keyword-only marker `*` into the positional-only marker `/`, so `repository_ref` can no longer be passed by keyword. Its one caller passes `repository_ref` first and `creds` by keyword, which both signatures accept, so no input tells them apart."
+    },
+    {
+      "module": "ci_tools/check_stable_signal.py",
+      "operator": "core/NumberReplacer",
+      "line": "index += 2",
+      "reason": "Only the mutant that steps by 1 is equivalent. After a `**` it leaves the second `*` to be read as a lone `*`, and `.*[^/]*` matches exactly what `.*` matches, so no input tells them apart. The mutant that steps by 3 is not accepted by this entry's reasoning: test_double_star_inside_a_pattern_crosses_slashes_and_keeps_the_rest fails against it."
     }
   ]
 }

@@ -54,6 +54,36 @@
       "operator": "core/ReplaceBinaryOperator_Mul_Div",
       "line": "repository_ref: str, *, creds: str | None, timeout: float = REGISTRY_METADATA_TIMEOUT",
       "reason": "The mutant turns the keyword-only marker `*` into the positional-only marker `/`, so `repository_ref` can no longer be passed by keyword. Every caller passes `repository_ref` first and `creds` (and `timeout`, when it names one) by keyword, which both signatures accept, so no input tells them apart."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "saved_braces=0",
+      "reason": "open_heredocs sets saved_braces before the end of a body reads it back, so its starting value is never read."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "saved_backtick=0",
+      "reason": "open_heredocs sets saved_backtick before the end of a body reads it back, so its starting value is never read."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "body_subst=0       # `$(` substitutions opened inside a body bash expands",
+      "reason": "body_subst is read only while heredoc_literal is 1, and open_heredocs sets it to 0 before heredoc_literal can become 1, so its starting value is never read."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "text_mode=0        # this character is plain text of a body bash expands",
+      "reason": "The reader sets text_mode at the top of every character before any test reads it, so its starting value is never read."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "local untrusted=0",
+      "reason": "The mutant marks every here-document delimiter untrusted, so each body is also read as plain text and everything after its operator line is read again with its quotes. That only adds readings, so it can only refuse more."
     }
   ]
 }

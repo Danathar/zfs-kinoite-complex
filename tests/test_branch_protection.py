@@ -68,6 +68,7 @@ NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4}
 # The event types a bare `pull_request:` trigger fires on. A `types:` list that drops one of
 # these leaves some pushes to a pull request without a run.
 DEFAULT_PR_TYPES = {"opened", "synchronize", "reopened"}
+PULL_REQUEST_ONLY_IF = "github.event_name == 'pull_request'"
 # Trigger keys that narrow which pull requests run the workflow at all.
 PR_FILTERS = ("paths", "paths-ignore", "branches", "branches-ignore")
 
@@ -187,7 +188,9 @@ def why_not_every_pull_request(doc: dict, job: dict) -> list[str]:
             reasons.append(f"the `pull_request` trigger has `{key}:` {trigger[key]}")
     if "types" in trigger and not DEFAULT_PR_TYPES <= set(trigger["types"]):
         reasons.append(f"the `pull_request` trigger's `types:` drops {sorted(DEFAULT_PR_TYPES - set(trigger['types']))}")
-    if "if" in job:
+    # An `if:` that only asks whether the event is a pull request is always true on one. The
+    # mutation check carries it so that it does not also run on the push to main.
+    if "if" in job and str(job["if"]).strip() != PULL_REQUEST_ONLY_IF:
         reasons.append(f"the job has `if: {job['if']}`")
     if "needs" in job:
         reasons.append(f"the job `needs:` {job['needs']}, and is skipped when that does not succeed")

@@ -95,24 +95,28 @@ on every change to `main`. What each rule does:
   The cost: the hive's gate holds only the Hive app. A person or another token
   that can merge here can merge a green pull request that touches an
   owner-merge path, and GitHub will not stop it.
-- **One required check, `Python Unit Tests`, in its own ruleset.** It is the
-  only rule in `main-checks.json`, so the Renovate bypass in `main.json`
-  does not reach it. Strict mode is off
+- **Two required checks, `Python Unit Tests` and `Mutation check (advisory)`, in
+  their own ruleset.** They are the only rule in `main-checks.json`, so the
+  Renovate bypass in `main.json` does not reach them. Strict mode is off
   (`strict_required_status_checks_policy` is `false`): a pull request does not
   have to be up to date with `main` before it merges, but the check must pass
   on its own head commit. See
   [Pull requests do not have to be up to date](#pull-requests-do-not-have-to-be-up-to-date).
-  It is the only check every pull request gets. `test.yml` runs it on every
-  pull request, with no path filter and no `if:`. `Build PR Image (No Push)` in `build-pr.yml` is not required,
+  `integration_id` 15368 is GitHub Actions, so a status with the same name
+  posted by anything else does not count. `test.yml` runs both on every pull
+  request, with no path filter. `Python Unit Tests` has no `if:` either. The
+  mutation check's only `if:` is that the event is a pull request, which is
+  always true on one. `Mutation check (advisory)` is required because hive
+  pull requests merged with it red (#655, #656). A mutant that survives must be
+  killed with a test, or accepted in `.mutation-survivors.json` with a reason,
+  before the pull request can merge. The job still has `continue-on-error` until
+  part 2 of #657, so for now a survivor shows on the step summary without
+  turning the check red; the rule is the same. `Build PR Image (No Push)` in `build-pr.yml` is not required,
   because `build-pr.yml` ignores Markdown and `docs/**`, so a docs-only pull
   request never gets it and would wait forever. `Apply area labels`
-  classifies a change rather than checking it. `Mutation check (advisory)` in
-  `test.yml` reports on the step summary and never fails the run, so it has
-  nothing to require. `Check the agent signature line` in
+  classifies a change rather than checking it. `Check the agent signature line` in
   `agent-signature.yml` runs only on agent pull requests and is advisory for
-  now; it can be added here once it has run clean for a month. `integration_id` 15368 is
-  GitHub Actions, so a status with the same name posted by anything else does
-  not count.
+  now; it can be added here once it has run clean for a month.
 
 Nothing in this repository pushed to `main` outside a pull request before the
 ruleset went on. Every first-parent commit on `main` since 2026-08-05 is a pull
@@ -134,7 +138,7 @@ requests piled up waiting for the owner to update them by hand, although
 [AGENTS.md section 10, "Owner's standing decisions"](../AGENTS.md#10-owners-standing-decisions)
 already approves routine patch and minor updates with green CI.
 
-What still holds: `Python Unit Tests` must pass on the pull request's own head
+What still holds: `Python Unit Tests` and `Mutation check (advisory)` must pass on the pull request's own head
 commit before anything merges. What is given up: two pull requests that each
 pass on their own can still break `main` together, because neither was tested
 on top of the other. `test.yml` also runs `Python Unit Tests` on every push to
@@ -217,7 +221,7 @@ gh api --method PUT repos/Danathar/zfs-kinoite-complex/rulesets/$id \
   --input .github/rulesets/main-checks.json
 ```
 
-Renaming the `Python Unit Tests` job, adding a path filter or an `if:` to it, or
+Renaming either required job, adding a path filter or an `if:` to it, or
 putting it in a matrix fails `tests/test_branch_protection.py`. Change the
 ruleset in the same pull request, and `PUT` it straight after the merge.
 

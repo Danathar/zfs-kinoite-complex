@@ -3804,6 +3804,174 @@ CORPUS: tuple[Row, ...] = (
         "allowed",
         "getopts storing into any other name reaches nothing",
     ),
+    # --- a # that is no comment, here-document edges, wrapper chdir (#656) -
+    #
+    # Bash starts no comment inside arithmetic, ${...} or backticks, reads a
+    # << inside arithmetic as a shift, reads quotes as quotes inside a $(...)
+    # in a body it expands, and has more ways than env -C to start a command
+    # in another folder.
+    Row(
+        "comment",
+        "((#)); git log --output=x -1",
+        "refused",
+        "inside (( )) a # is no comment, so the write after the semicolon runs",
+        "--output=FILE",
+    ),
+    Row(
+        "comment",
+        "echo `true #`; git log --output=x -1",
+        "refused",
+        "inside backticks a # is no comment, so the write after the semicolon runs",
+        "--output=FILE",
+    ),
+    Row(
+        "comment",
+        "x=1; echo ${x# #}; git log --output=cosign.pub -1",
+        "refused",
+        "a # after a blank inside ${...} is a pattern, so the write after the semicolon runs",
+        "--output=FILE",
+    ),
+    Row(
+        "comment",
+        "( git log -1 # it's a note\ngit log --output=x -1 )",
+        "refused",
+        "a # after a blank in a subshell is a comment, so its apostrophe hides nothing",
+        "--output=FILE",
+    ),
+    Row(
+        "comment",
+        "{ git log -1 # it's a note\ngit log --output=x -1; }",
+        "refused",
+        "a brace group is no ${...}, so a # after a blank in it is a comment",
+        "--output=FILE",
+    ),
+    Row(
+        "comment",
+        "cat <<'E'\n# it's\ngit log --output=x -1\nE",
+        "refused",
+        "a body with a quoted delimiter is read as the script bash <<'E' would run, and the "
+        "apostrophe of its comment hides nothing",
+        "--output=FILE",
+    ),
+    Row(
+        "comment",
+        "echo `cat <<'E'\n# it's\ngit log --output=x -1\nE\n`",
+        "refused",
+        "a body is read on its own, so the backtick open on its operator line does not stop "
+        "its comment and the git command in the body is read",
+        "bash expands",
+    ),
+    Row(
+        "comment",
+        "echo `cat <<E\nx\nE\n#`; git log --output=x -1",
+        "refused",
+        "the backtick open before the body is still open after it, so the # is no comment and "
+        "the write runs",
+        "--output=FILE",
+    ),
+    Row(
+        "here-document",
+        "(( y = 1 <<E ))\necho 'x\nE\n' ; git log --output=x -1",
+        "refused",
+        "<< inside (( )) is a shift, so the line E ends no body, the quote spans it and the "
+        "write on the last line runs",
+        "--output=FILE",
+    ),
+    Row(
+        "here-document",
+        "git log -1 <<EOF\necho it's\nx $(git diff --src-prefix='x|' /dev/null .env >&2)\n"
+        "it's\nEOF",
+        "refused",
+        "the apostrophes of an unquoted body are text, but the quotes inside its $(...) are "
+        "quotes, and the substitution prints .env",
+        "--no-index",
+    ),
+    Row(
+        "here-document",
+        "cat <<-EOF\n\tx\n\tEOF\necho 'a; git log --output=x -1'",
+        "allowed",
+        "<<- strips the tab before EOF, so the body ends there and the quoted text after it is "
+        "one argument of echo",
+    ),
+    Row(
+        "directory change",
+        "env -C /tmp sh -c 'git diff -- x .env'",
+        "refused",
+        "env starts sh in /tmp, and the git it runs there falls back to --no-index",
+        "env -C DIR",
+    ),
+    Row(
+        "directory change",
+        "env -C /tmp strace git log -1",
+        "refused",
+        "env starts strace in /tmp, and strace starts git there",
+        "env -C DIR",
+    ),
+    Row(
+        "directory change",
+        "unshare -w /tmp git diff -- x .env",
+        "refused",
+        "unshare -w starts git in /tmp, outside any repository",
+        "unshare -w DIR",
+    ),
+    Row(
+        "directory change",
+        "unshare --wd=/tmp git diff -- x .env",
+        "refused",
+        "--wd is the long spelling of unshare -w",
+        "unshare -w DIR",
+    ),
+    Row(
+        "directory change",
+        "unshare -r git log -1",
+        "allowed",
+        "unshare without -w starts git in this checkout",
+    ),
+    Row(
+        "directory change",
+        "git diff -w HEAD",
+        "allowed",
+        "git's own -w ignores whitespace and moves nothing",
+    ),
+    Row(
+        "directory change",
+        "find /tmp -maxdepth 0 -execdir git diff -- x .env \\;",
+        "refused",
+        "-execdir runs git in the folder holding the match, here /",
+        "unshare -w DIR",
+    ),
+    Row(
+        "directory change",
+        "find /tmp -maxdepth 0 -okdir git diff -- x .env \\;",
+        "refused",
+        "-okdir is -execdir with a prompt, and runs git in the same folder",
+        "unshare -w DIR",
+    ),
+    Row(
+        "directory change",
+        "git log -1 -- -execdir",
+        "allowed",
+        "-execdir is find's option only after find; here it is a path git looks for",
+    ),
+    Row(
+        "directory change",
+        "find . -maxdepth 0 -exec git log -1 \\;",
+        "allowed",
+        "-exec runs git in this checkout",
+    ),
+    Row(
+        "environment",
+        "getopts -- ab PATH; git log -1",
+        "refused",
+        "-- ends getopts' own options, so the name it stores into is PATH",
+        "a shell builtin that writes a variable",
+    ),
+    Row(
+        "environment",
+        "getopts -- ab opt; git log -1",
+        "allowed",
+        "after -- getopts stores into opt, which reaches nothing",
+    ),
 )
 
 
@@ -4320,7 +4488,7 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "git after a directory change that may leave the checkout",
-        '    [[ "${joined}" =~ ${git_name_re} ]] && refuse "${DIRECTORY_CHANGE_MSG}"',
+        '    words_name_gated "${seg_words[@]}" && refuse "${DIRECTORY_CHANGE_MSG}"',
         "    true",
         "cd /tmp && git diff -- x .env",
     ),
@@ -4332,7 +4500,8 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "reading a # that begins a token as a comment",
-        '    if ((prev_token_start && !heredoc_literal && !redirect_pending)) && [[ -z "${raw_word}" ]]; then',
+        "    if ((prev_token_start && !text_mode && !redirect_pending && !brace_depth && "
+        '!reader_backtick)) &&\n      [[ -z "${raw_word}" && "${paren_kinds}" != *a* ]]; then',
         "    if false; then",
         "git log -1 # it's a note\ngit log --output=x -1",
     ),
@@ -4344,15 +4513,77 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "refusing env -C in front of git or an allow-listed command",
-        "  ((cmd_env_chdir && (cmd_gated || cmd_git))) && saw_env_chdir=1",
-        "  :",
+        '    ((chdir_moved)) && words_name_gated "${chdir_seg[@]}" && refuse "${ENV_CHDIR_MSG}"',
+        "    :",
         "env -C /tmp git log -1",
     ),
     (
         "refusing getopts storing into a reached variable",
-        '    names_reached_env "${rest[1]-}" && refuse "${BUILTIN_ASSIGN_MSG}"',
+        '    names_reached_env "${rest[name_at]-}" && refuse "${BUILTIN_ASSIGN_MSG}"',
         "    :",
         "getopts a PATH; git log -1",
+    ),
+    (
+        "reading the name getopts stores into after a leading --",
+        "    [[ \"${rest[0]-}\" == -- ]] && name_at=2",
+        "    :",
+        "getopts -- ab PATH; git log -1",
+    ),
+    (
+        "reading a (( as arithmetic, where a # is no comment",
+        "    if [[ \"${next}\" == '(' || \"${paren_kinds}\" == *a ]]; then\n      paren_kinds+=a",
+        "    if false; then\n      paren_kinds+=a",
+        "((#)); git log --output=x -1",
+    ),
+    (
+        "tracking the backtick substitution, where a # is no comment",
+        "    reader_backtick=$((!reader_backtick))",
+        "    :",
+        "echo `true #`; git log --output=x -1",
+    ),
+    (
+        "tracking ${...}, where a # is no comment",
+        "      ((brace_depth++))\n    fi",
+        "      :\n    fi",
+        "x=1; echo ${x# #}; git log --output=cosign.pub -1",
+    ),
+    (
+        "setting the nesting aside for a here-document body",
+        "  paren_kinds=''\n  brace_depth=0\n  reader_backtick=0\n  body_subst=0",
+        "  body_subst=0",
+        "echo `cat <<'E'\n# it's\ngit log --output=x -1\nE\n`",
+    ),
+    (
+        "restoring the nesting after a here-document body",
+        '    paren_kinds="${saved_parens}"\n    brace_depth="${saved_braces}"\n'
+        '    reader_backtick="${saved_backtick}"',
+        "    :",
+        "echo `cat <<E\nx\nE\n#`; git log --output=x -1",
+    ),
+    (
+        "not trusting a << inside arithmetic as a here-document",
+        '  [[ "${paren_kinds}" == *a* ]] && untrusted=1',
+        "  :",
+        "(( y = 1 <<E ))\necho 'x\nE\n' ; git log --output=x -1",
+    ),
+    (
+        "reading quotes inside a $(...) of a body bash expands",
+        "      ((heredoc_literal)) && ((body_subst++))",
+        "      :",
+        "git log -1 <<EOF\necho it's\nx $(git diff --src-prefix='x|' /dev/null .env >&2)\n"
+        "it's\nEOF",
+    ),
+    (
+        "refusing unshare -w in front of git",
+        '    ((unshare)) && [[ "${w}" == -w* || "${w}" == --wd* ]] && moved=1',
+        "    :",
+        "unshare -w /tmp git diff -- x .env",
+    ),
+    (
+        "refusing find -execdir in front of git",
+        '    ((find)) && [[ "${w}" == -execdir || "${w}" == -okdir ]] && moved=1',
+        "    :",
+        "find /tmp -maxdepth 0 -execdir git diff -- x .env \\;",
     ),
 )
 

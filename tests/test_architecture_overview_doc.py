@@ -55,6 +55,7 @@ from ci_tools.check_stable_signal import (
     evaluate_stable_signal_gate,
 )
 from ci_tools.common import CiToolError
+from ci_tools.held_base_copy import GATE_COPY_MISSING_REASON
 from ci_tools.pin_akmods_cache import akmods_cache_image_tag, pin_akmods_cache_image
 from ci_tools.promote_stable import main as promote_main
 from ci_tools.tagging_context import build_candidate_tag
@@ -352,6 +353,9 @@ class ScheduledBuildGateTableTests(unittest.TestCase):
         implemented = set(re.findall(r'reason="([a-z0-9-]+)"', source)) | set(
             re.findall(r'return "(unshipped-commits[a-z0-9-]*)"', source)
         )
+        # The held-copy reason is a constant shared with `ci_tools/held_base_copy.py`.
+        if "reason=GATE_COPY_MISSING_REASON" in source:
+            implemented.add(GATE_COPY_MISSING_REASON)
         self.assertEqual(documented, implemented)
 
     def test_every_documented_reason_has_a_scenario(self) -> None:

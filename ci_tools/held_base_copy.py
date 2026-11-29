@@ -38,7 +38,6 @@ from ci_tools.resolve_build_inputs import (
     held_base_repository,
 )
 
-
 # The scheduled gate's reason for a build when it could not confirm the copy is readable.
 GATE_COPY_MISSING_REASON = "kernel-held-copy-missing"
 

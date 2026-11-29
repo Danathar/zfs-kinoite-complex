@@ -22,7 +22,6 @@ scheduled runs.
 
 from __future__ import annotations
 
-import http.client
 import json
 import os
 import re
@@ -30,6 +29,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from http.client import HTTPException
 from time import monotonic, sleep
 from typing import TypeVar
 
@@ -385,7 +385,7 @@ def fetch_commit_comparison(*, repository: str, base: str, head: str) -> dict:
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             payload = json.loads(response.read())
-    except (OSError, ValueError, http.client.HTTPException) as exc:
+    except (OSError, ValueError, HTTPException) as exc:
         raise CiToolError(f"Failed to compare {base}...{head} in {repository}: {exc}") from exc
     if not isinstance(payload, dict):
         raise CiToolError(f"Unexpected compare payload for {base}...{head} in {repository}")

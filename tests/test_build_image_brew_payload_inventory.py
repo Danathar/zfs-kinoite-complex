@@ -23,6 +23,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.bash_launcher import run_bash
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_IMAGE = REPO_ROOT / "build_files" / "build-image.sh"
 CONTAINERFILE = REPO_ROOT / "Containerfile"
@@ -118,12 +120,10 @@ def run_check(payload: Path, manifest: Path) -> subprocess.CompletedProcess[str]
     being asserted, and an extraction that drifts from the file would still pass.
     """
 
-    return subprocess.run(
-        ["bash", str(CHECK_SCRIPT), str(payload), str(manifest)],
-        capture_output=True,
-        text=True,
+    return run_bash(
+        [str(CHECK_SCRIPT), str(payload), str(manifest)],
+        utilities=("find", "grep", "sed", "sort"),
         timeout=30,
-        check=False,
     )
 
 

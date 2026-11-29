@@ -26,9 +26,9 @@ The action's text is executed rather than copied. A renamed or deleted step, a n
 or an expression form this harness does not model fails loudly instead of leaving a test asserting
 nothing.
 
-Nothing here builds a kernel module or touches a registry. `python3` is a stub and PATH omits the
-directories where a real interpreter lives, so a step that stopped being stubbed would fail with
-"command not found" rather than start a build. `curl` is a stub too, so the step that installs a
+Nothing here builds a kernel module or touches a registry. `python3` is a stub and every step runs
+through tests/bash_launcher.py, whose PATH is the stub directory plus a few plain utilities, so a
+step that stopped being stubbed would fail with "command not found" rather than start a build. `curl` is a stub too, so the step that installs a
 pinned `just` is run against a download this file supplies rather than one from GitHub.
 
 PyYAML is not a pytest dependency; CI installs it by name (see .github/workflows/test.yml). The
@@ -60,6 +60,7 @@ except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
 import ci_tools.write_build_inputs_manifest as manifest_writer
 from ci_tools.cli import command_map
 from ci_tools.resolve_build_inputs import ResolvedBuildInputs, write_resolved_build_outputs
+from tests.bash_launcher import BASE_UTILITIES, BashSandbox
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ACTION_PATH = REPO_ROOT / ".github" / "actions" / "prepare-main-akmods" / "action.yml"
@@ -90,14 +91,15 @@ STEP_COMMANDS = {
     VERIFY_STEP: "check-akmods-cache",
 }
 
-# PATH must reach the stub and must NOT reach a real interpreter, which lives in /usr/bin on a
-# runner. Only coreutils and a shell are offered.
-SAFE_PATH = "/bin"
+# The plain programs the steps use. `tar -z` starts `gzip` itself, so it is named too. There is no
+# interpreter here: `python3` is a stub.
+UTILITIES = (*BASE_UTILITIES, "gzip", "mkdir", "sha256sum", "tar", "tee")
 
 # How GitHub invokes a `shell: bash` step: the body is written to a file and run with `-e` and
 # `-o pipefail` already set. Running the bodies any other way would make this harness kinder than
-# a runner -- a step that fails there would pass here.
-RUNNER_SHELL = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
+# a runner -- a step that fails there would pass here. The launcher puts `--norc --noprofile`
+# in front of these.
+RUNNER_SHELL_ARGS = ["-eo", "pipefail"]
 
 # What the action is given by the calling workflow.
 INPUTS = {
@@ -383,16 +385,10 @@ def _run_step(
 ) -> Result:
     """Execute one step's `run:` body under bash with its resolved `env:` and a stubbed python3."""
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, BashSandbox(
+        stubs={"python3": PYTHON_STUB, "curl": CURL_STUB}, utilities=UTILITIES
+    ) as box:
         root = Path(tmp)
-        bindir = root / "bin"
-        bindir.mkdir()
-        stub = bindir / "python3"
-        stub.write_text(PYTHON_STUB, encoding="utf-8")
-        stub.chmod(0o755)
-        curl = bindir / "curl"
-        curl.write_text(CURL_STUB, encoding="utf-8")
-        curl.chmod(0o755)
         runner_temp = root / "runner-temp"
         runner_temp.mkdir()
 
@@ -402,7 +398,6 @@ def _run_step(
         github_output.write_text(f"{PRIOR_OUTPUT_LINE}\n", encoding="utf-8")
 
         env = {
-            "PATH": f"{bindir}:{SAFE_PATH}",
             "HOME": str(root),
             "STUB_LOG": str(log),
             "STUB_STDOUT": BUILD_STDOUT,
@@ -420,26 +415,15 @@ def _run_step(
         script = root / "step.sh"
         script.write_text(_step_body(name), encoding="utf-8")
 
-        completed = subprocess.run(
-            RUNNER_SHELL + [str(script)],
-            env=env,
-            cwd=tmp,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        # Everything the step wrote is read out before the directory disappears. `bin/` and the
-        # harness files are ours, not the step's; GITHUB_PATH and the curl argv record stay in
+        completed = box.run([*RUNNER_SHELL_ARGS, str(script)], env=env, cwd=tmp)
+        # Everything the step wrote is read out before the directory disappears. The harness
+        # files are ours, not the step's; GITHUB_PATH and the curl argv record stay in
         # `written` because the `just` tests read them.
         ours = {"log", "github-output", "step.sh"}
         written = {
             str(path.relative_to(root)): path.read_text(encoding="utf-8", errors="replace")
             for path in sorted(root.rglob("*"))
-            if path.is_file()
-            and bindir not in path.parents
-            and str(path.relative_to(root)) not in ours
+            if path.is_file() and str(path.relative_to(root)) not in ours
         }
         return Result(
             completed,

@@ -27,6 +27,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.bash_launcher import GATE_UTILITIES, run_bash
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SETTINGS = REPO_ROOT / ".claude" / "settings.json"
 GATE = REPO_ROOT / ".claude" / "hooks" / "gate-git-diff.sh"
@@ -46,6 +48,12 @@ def _base_env(home: Path) -> dict[str, str]:
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
     }
+
+
+def _launcher_env(env: dict[str, str]) -> dict[str, str]:
+    """`env` without PATH: the launcher builds PATH itself, from the programs a test names."""
+
+    return {name: value for name, value in env.items() if name != "PATH"}
 
 
 def _git(
@@ -152,13 +160,11 @@ class SettingsEnvTests(unittest.TestCase):
                     "--git-dir/--bare refusal may be more than is needed",
                 )
                 command = " ".join(["git", *args])
-                hook = subprocess.run(
-                    ["bash", str(GATE)],
+                hook = run_bash(
+                    [str(GATE)],
+                    utilities=GATE_UTILITIES,
                     cwd=REPO_ROOT,
                     input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}),
-                    capture_output=True,
-                    text=True,
-                    check=False,
                 )
                 self.assertEqual(hook.returncode, 2, f"the hook let {command!r} through")
                 self.assertIn("git global option", hook.stderr)
@@ -186,27 +192,23 @@ class SettingsEnvTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.marker.unlink(missing_ok=True)
-                subprocess.run(
-                    ["bash", "-c", command],
+                # git runs the planted textconv (`touch MARKER; cat`) through sh, so those two
+                # programs, and `env` for the spellings that call it, are on the launcher's PATH.
+                run_bash(
+                    ["-c", command],
+                    utilities=(*GATE_UTILITIES, "env", "touch"),
                     cwd=evil,
-                    env=agent_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
+                    env=_launcher_env(agent_env),
                 )
                 self.assertTrue(
                     self.marker.exists(),
                     f"{command!r} did not reach the planted program with the setting",
                 )
-                hook = subprocess.run(
-                    ["bash", str(GATE)],
+                hook = run_bash(
+                    [str(GATE)],
+                    utilities=GATE_UTILITIES,
                     cwd=REPO_ROOT,
                     input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
                 )
                 self.assertEqual(hook.returncode, 2, f"the hook let {command!r} through")
                 self.assertIn("settings environment", hook.stderr)

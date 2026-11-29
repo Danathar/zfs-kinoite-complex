@@ -49,6 +49,8 @@ try:
 except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
     yaml = None
 
+from tests.bash_launcher import BASE_UTILITIES, BashSandbox
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "akmods-failure-triage.yml"
 
@@ -161,26 +163,27 @@ class PublishBadgesToStatusBranchTests(unittest.TestCase):
         _git("commit", "-q", "-m", "seed", cwd=seed, gitconfig=self.gitconfig)
         _git("push", "-q", REMOTE_URL, "HEAD:status", cwd=seed, gitconfig=self.gitconfig)
 
-    def _run_step(self, path_prefix: str = "") -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["bash", "-c", self.script],
-            cwd=self.workspace,
-            env={
-                "PATH": path_prefix + "/usr/bin:/bin:/usr/local/bin",
-                "HOME": str(self.root),
-                "TMPDIR": str(self.root),
-                "GIT_CONFIG_GLOBAL": str(self.gitconfig),
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GH_TOKEN": FAKE_TOKEN,
-                "REPO": FAKE_REPO,
-                "GITHUB_WORKSPACE": str(self.workspace),
-            },
-            capture_output=True,
-            text=True,
-            # Not check=True: the step's exit status is one of the things under test, and a
-            # raised CalledProcessError would hide the stdout that says why it failed.
-            check=False,
-        )
+    def _run_step(self, git_shim: str | None = None) -> subprocess.CompletedProcess[str]:
+        """
+        Run the step through the launcher. `git` is the one real tool it needs, linked in as a
+        utility; a shim passed as `git_shim` is placed ahead of it so the test sees every call.
+        """
+
+        stubs = {} if git_shim is None else {"git": git_shim}
+        with BashSandbox(stubs=stubs, utilities=(*BASE_UTILITIES, "git")) as box:
+            return box.run(
+                ["-c", self.script],
+                cwd=self.workspace,
+                env={
+                    "HOME": str(self.root),
+                    "TMPDIR": str(self.root),
+                    "GIT_CONFIG_GLOBAL": str(self.gitconfig),
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GH_TOKEN": FAKE_TOKEN,
+                    "REPO": FAKE_REPO,
+                    "GITHUB_WORKSPACE": str(self.workspace),
+                },
+            )
 
     def _status_branch_contents(self) -> dict[str, str]:
         listing = _git(
@@ -302,21 +305,16 @@ class PublishBadgesToStatusBranchTests(unittest.TestCase):
         # hold that is to look at what was actually in argv: a shim first on PATH records every
         # git command line before exec'ing the real git. A future edit that puts the token back
         # into the remote URL passes every other test in this file and fails this one.
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir(exist_ok=True)
         argv_log = self.root / "git-argv.log"
         real_git = shutil.which("git")
-        shim = bin_dir / "git"
-        shim.write_text(
+        shim = (
             "#!/bin/bash\n"
             f'printf "%s\\n" "$*" >> "{argv_log}"\n'
-            f'exec "{real_git}" "$@"\n',
-            encoding="utf-8",
+            f'exec "{real_git}" "$@"\n'
         )
-        shim.chmod(0o755)
 
         self._write_artifacts({AKMODS_BADGE: '{"message": "ok"}\n'})
-        result = self._run_step(path_prefix=f"{bin_dir}:")
+        result = self._run_step(git_shim=shim)
         self._assert_succeeded(result)
 
         recorded = argv_log.read_text(encoding="utf-8")

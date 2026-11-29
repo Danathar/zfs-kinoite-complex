@@ -24,9 +24,10 @@ where a runner runs out of disk.
 The step's text is executed rather than copied. A renamed or deleted step, or an input this
 harness does not supply, fails loudly instead of leaving this file asserting nothing.
 
-Nothing here rechunks an image. `podman` and `sudo` are stubs and PATH deliberately omits the
-directories where the real tools live, so a step that stopped being stubbed would fail rather
-than pull quay.io/coreos/chunkah. `sudo` records what it was asked to do and does not run it, so
+Nothing here rechunks an image. The step runs through tests/bash_launcher.py, whose PATH is a
+stub directory plus the few plain utilities the step uses and nothing else. `podman` and `sudo`
+are stubs, and every other container tool prints `unexpected <tool>` and fails, so a step that
+stopped being stubbed would fail rather than pull quay.io/coreos/chunkah. `sudo` records what it was asked to do and does not run it, so
 the test never touches `/mnt`.
 
 The step buffers through the literal path `/tmp/chunkah-oci.tar`, which is not configurable from
@@ -45,6 +46,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.bash_launcher import BASE_UTILITIES, BashSandbox
+
 try:
     import yaml
 except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
@@ -54,11 +57,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ACTION_PATH = REPO_ROOT / ".github" / "actions" / "rechunk-native-image" / "action.yml"
 
 RECHUNK_STEP = "Rechunk local image with Chunkah"
-
-# PATH must reach the stubs and must NOT reach a real podman, which lives in /usr/bin on a
-# runner. Only the stub directory plus a shell is offered, so an unstubbed call fails with
-# "command not found" instead of starting a container.
-SAFE_PATH = "/usr/bin:/bin"
 
 # The buffered archive path is hard-coded in the step, so it is hard-coded here too.
 ARCHIVE = Path("/tmp/chunkah-oci.tar")
@@ -302,21 +300,16 @@ class RechunkActionStepTests(unittest.TestCase):
         # this one's output.
         ARCHIVE.unlink(missing_ok=True)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, BashSandbox(
+            stubs={"podman": PODMAN_STUB, "sudo": SUDO_STUB},
+            utilities=(*BASE_UTILITIES, "df", "id"),
+        ) as box:
             root = Path(tmp)
-            bindir = root / "bin"
-            bindir.mkdir()
-            for name, text in (("podman", PODMAN_STUB), ("sudo", SUDO_STUB)):
-                stub = bindir / name
-                stub.write_text(text, encoding="utf-8")
-                stub.chmod(0o755)
 
             log = root / "log"
             log.touch()
 
             env = {
-                "PATH": f"{bindir}:{SAFE_PATH}",
-                "HOME": str(root),
                 "STUB_LOG": str(log),
                 "STUB_INSPECT_OUTPUT": INSPECT_OUTPUT,
                 "STUB_ARCHIVE_BYTES": ARCHIVE_BYTES,
@@ -324,16 +317,7 @@ class RechunkActionStepTests(unittest.TestCase):
             }
             env.update(_step_env(RECHUNK_STEP, supplied))
 
-            completed = subprocess.run(
-                ["bash", "-c", _step_body(RECHUNK_STEP)],
-                env=env,
-                cwd=tmp,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            completed = box.run(["-c", _step_body(RECHUNK_STEP)], env=env, cwd=tmp)
             return Result(completed, log.read_text(encoding="utf-8"))
 
     def tearDown(self) -> None:

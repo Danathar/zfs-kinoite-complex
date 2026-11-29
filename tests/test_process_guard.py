@@ -72,8 +72,8 @@ def popen(program: str, argv: list[str], *, env: dict[str, str] | None = None, c
     process_guard.check_launch("subprocess.Popen", (program, argv, cwd, env))
 
 
-class GuardedProcessTestCase(unittest.TestCase):
-    """A test that starts a real process, so it must not run when the guard is absent.
+class GuardedProcessMixin:
+    """A mixin for a test that starts a real process, so it must not run when the guard is absent.
 
     `from tests import process_guard` loads the module without installing it. Run as
     `python3 -m unittest tests.test_process_guard`, or with conftest.py skipped, nothing calls
@@ -371,7 +371,7 @@ class RepositoryPythonTests(unittest.TestCase):
             popen("python3", ["python3", "x.py"], env={"PATH": other})
 
 
-class InstalledHookTests(GuardedProcessTestCase):
+class InstalledHookTests(GuardedProcessMixin, unittest.TestCase):
     """The hook that is actually installed in this process, driven by real calls."""
 
     def test_the_hook_is_installed_in_this_process(self) -> None:
@@ -487,7 +487,7 @@ class InstalledHookTests(GuardedProcessTestCase):
 
 
 @unittest.skipIf(BASH is None, "bash is not installed")
-class LauncherWithTheHookTests(GuardedProcessTestCase):
+class LauncherWithTheHookTests(GuardedProcessMixin, unittest.TestCase):
     """tests/bash_launcher.py keeps working under the hook, and is the only way through it."""
 
     def test_the_launcher_still_starts_bash(self) -> None:

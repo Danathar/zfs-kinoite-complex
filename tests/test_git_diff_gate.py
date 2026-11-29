@@ -3863,6 +3863,14 @@ CORPUS: tuple[Row, ...] = (
     ),
     Row(
         "comment",
+        "echo `cat <<E\nx'\ngit log --output=x -1\nE\n`",
+        "refused",
+        "a body bash expands is read on its own, so the backtick open on its operator line "
+        "does not leave the apostrophe of its first line open over the git command after it",
+        "bash expands",
+    ),
+    Row(
+        "comment",
         "echo `cat <<E\nx\nE\n#`; git log --output=x -1",
         "refused",
         "the backtick open before the body is still open after it, so the # is no comment and "
@@ -4500,8 +4508,10 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "reading a # that begins a token as a comment",
-        "    if ((prev_token_start && !text_mode && !redirect_pending && !brace_depth && "
-        '!reader_backtick)) &&\n      [[ -z "${raw_word}" && "${paren_kinds}" != *a* ]]; then',
+        (
+            "    if ((prev_token_start && !text_mode && !redirect_pending && !brace_depth && "
+            '!reader_backtick)) &&\n      [[ -z "${raw_word}" && "${paren_kinds}" != *a* ]]; then'
+        ),
         "    if false; then",
         "git log -1 # it's a note\ngit log --output=x -1",
     ),
@@ -4551,12 +4561,14 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         "setting the nesting aside for a here-document body",
         "  paren_kinds=''\n  brace_depth=0\n  reader_backtick=0\n  body_subst=0",
         "  body_subst=0",
-        "echo `cat <<'E'\n# it's\ngit log --output=x -1\nE\n`",
+        "echo `cat <<E\nx'\ngit log --output=x -1\nE\n`",
     ),
     (
         "restoring the nesting after a here-document body",
-        '    paren_kinds="${saved_parens}"\n    brace_depth="${saved_braces}"\n'
-        '    reader_backtick="${saved_backtick}"',
+        (
+            '    paren_kinds="${saved_parens}"\n    brace_depth="${saved_braces}"\n'
+            '    reader_backtick="${saved_backtick}"'
+        ),
         "    :",
         "echo `cat <<E\nx\nE\n#`; git log --output=x -1",
     ),
@@ -4570,8 +4582,10 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         "reading quotes inside a $(...) of a body bash expands",
         "      ((heredoc_literal)) && ((body_subst++))",
         "      :",
-        "git log -1 <<EOF\necho it's\nx $(git diff --src-prefix='x|' /dev/null .env >&2)\n"
-        "it's\nEOF",
+        (
+            "git log -1 <<EOF\necho it's\nx $(git diff --src-prefix='x|' /dev/null .env >&2)\n"
+            "it's\nEOF"
+        ),
     ),
     (
         "refusing unshare -w in front of git",

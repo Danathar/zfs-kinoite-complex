@@ -289,13 +289,18 @@ missing from denied: the copy step's probe of the tag before the first copy trea
 `denied` as "no copy yet" and goes on to copy. The gate treats missing, `denied`, 401 and 403 alike as "the
 copy is not confirmed readable": it builds with `kernel-held-copy-missing`, and
 never skips or raises on it. The copy step ends by asking
-`held_base_copy_exists`, the same function the gate calls, with the same kind of
-token, and fails the run loudly if it cannot see the copy. Otherwise the gate
-could keep seeing "missing" while the main job saw "present", and every night
-would rebuild and look green. The copy step is also handed the gate's reason
-(`GATE_REASON`): when the gate said `kernel-held-copy-missing` but this job's token
-read a copy that already existed before the run, the two tokens disagree, and the run
-fails naming the package. After a successful copy the next scheduled run
+`held_base_copy_exists`, the same function the gate calls, with the main job's token,
+and fails the run loudly if it cannot see the copy. That check cannot catch a copy the
+gate's own read token cannot see, so the copy step is also handed what the gate saw
+(`GATE_REASON` and `GATE_COPY_REF`, the copy of `:latest`'s base the gate checked): when
+the gate said `kernel-held-copy-missing` for a copy that this run finds already there
+before it made anything, the two tokens disagree, and the run fails naming the package.
+Otherwise the gate could keep seeing "missing" while the main job saw "present", and
+every night would rebuild and look green. A single refused read by the gate looks the
+same, so the message says to ignore it if the next scheduled run passes. The check
+applies only to that same copy, because a run that resolves a different held base says
+nothing about the gate's, and it is skipped from the second attempt of a run, because
+"Re-run failed jobs" reuses the gate's answer from before this step made the copy. After a successful copy the next scheduled run
 skips. When resolution does need a copy and cannot read it, it fails and names
 the package and the token. A pull request from a fork has no package token, so
 it cannot read the copy; that matters only once no supported upstream base is

@@ -143,7 +143,8 @@ This page defines terms used across this repository's docs and workflow comments
 - `LOCK_FILE`: input-lock path passed into the resolver.
 - `LOCK_FILE_PATH`: input-lock path recorded in the build-inputs manifest.
 - `KERNEL_HELD_FROM`: the newest base image's kernel when input resolution held the run on an older base because OpenZFS does not support that kernel yet; empty otherwise. Recorded in the build-inputs manifest as `kernel_held_from` and on the image as the `org.zfs-kinoite-complex.kernel-held-from` label (see "Kernel Hold" in [`architecture-overview.md`](./architecture-overview.md)).
-- `GATE_REASON`: the scheduled-build gate's reason for this run (for example `kernel-held-copy-missing`), passed to the held-base copy step so it can tell when the gate said the copy was missing but this job's token finds it already readable; empty outside a scheduled run.
+- `GATE_REASON`: the scheduled-build gate's reason for this run (for example `kernel-held-copy-missing`), passed to the held-base copy step so it can tell when the gate said the copy was missing but this job's token finds it already readable; `not-schedule-event` for a push or a manual run, which have no copy check.
+- `GATE_COPY_REF`: the copy of `:latest`'s held base that the gate checked when it said `kernel-held-copy-missing`, empty for any other reason. The copy step fails the run only when the copy it keeps is this same one and it already existed, and skips the check on a re-run (`GITHUB_RUN_ATTEMPT` above 1).
 - `AKMODS_FAILURE_LOG`: path to the captured akmods build log used for failure classification.
 - `AKMODS_FAILURE_PAYLOAD_PATH`: path where the failure classifier writes the sticky-issue payload.
 - `REQUIRE_MATCH`: when `true`, `check-akmods-cache` runs in strict mode after a rebuild, where a cache that does not carry the resolved `ZFS_VERSION` is a failure rather than a "rebuild needed" answer.

@@ -12,10 +12,13 @@ every read of the package uses the job's own token, and nothing depends on the p
 (a package this repository's workflow creates is public, like the repository).
 
 One existence function, `held_base_copy_exists`, serves the scheduled gate and the main build's
-post-copy check, each with its job's token. They cannot disagree about whether a copy exists,
-so a copy that one of them cannot see fails the run instead of rebuilding every night. The main
-build is also told the gate's reason: a gate that said the copy was missing when the main job's
-token reads a copy that was already there fails the run, because the two tokens disagree.
+post-copy check, each with its job's token. The two checks run in different jobs with different
+tokens, so they can disagree. The post-copy check catches a copy the main job cannot read back.
+A copy the gate cannot read is caught by telling the main build what the gate saw: the gate's
+reason and the copy ref it checked. When the gate said the copy was missing, and this run finds
+that same copy already there, the run fails, because the two tokens disagree about one copy. A
+copy of a different base, or a re-run of a failed run, says nothing about the gate, so neither
+fails the run.
 """
 
 from __future__ import annotations
@@ -96,6 +99,8 @@ def copy_held_base(
     image_org: str,
     creds: str,
     gate_reason: str = "",
+    gate_copy_ref: str = "",
+    run_attempt: int = 1,
 ) -> str:
     """
     Make sure this repository's copy of one held base exists, and return its ref.
@@ -108,10 +113,17 @@ def copy_held_base(
     different digest, or a copy that landed at a different digest, fails the run: nothing here
     overwrites or guesses.
 
-    `gate_reason` is the scheduled gate's reason for this run. When it is `kernel-held-copy-missing`
-    but this job's token already read the copy before this run made anything, the gate's read token
-    and this job's token disagree about a copy that exists: the run fails here, naming the package,
-    instead of the gate saying "missing" every night while each rebuild passes.
+    `gate_reason` is the scheduled gate's reason for this run, and `gate_copy_ref` is the copy the
+    gate checked to reach it (the copy of `:latest`'s base, by digest). When the reason is
+    `kernel-held-copy-missing` and this run's copy is that same copy, already there before this
+    run made anything, the gate's read token and this job's token disagree about a copy that
+    exists: the run fails here, naming the package, instead of the gate saying "missing" every
+    night while each rebuild passes. A different `gate_copy_ref` is a different base (this run may
+    resolve a newer held base than the one `:latest` stands on), so it says nothing about the
+    gate. `run_attempt` is `GITHUB_RUN_ATTEMPT`: "Re-run failed jobs" reuses the gate's outputs
+    from the first attempt, after this step may have made the copy the gate was right to miss, so
+    the check is skipped from the second attempt on. A real disagreement shows up again on the
+    next scheduled run.
 
     Last, `held_base_copy_exists` is asked about the copy by digest with the same token kind the
     scheduled gate uses. If it cannot see the copy, the run fails here, loudly, instead of the
@@ -169,15 +181,25 @@ def copy_held_base(
                 f"{copied_digest or 'no digest'}, expected {base_image_digest} from {source_ref}."
             )
 
-    if gate_reason == GATE_COPY_MISSING_REASON and existed_before_this_run:
-        raise CiToolError(
-            f"The scheduled gate reported {GATE_COPY_MISSING_REASON}, but the held base copy "
-            f"{copy_ref} in the {repository} package already existed before this run: this job's "
-            "write token read it. The gate reads with its own read token (REGISTRY_TOKEN in the "
-            "preflight job) and could not, so it would see no copy and rebuild every night while "
-            "each run passed. Check that the package is linked to this repository and readable "
-            "by this repository's workflows with packages: read."
-        )
+    if gate_reason == GATE_COPY_MISSING_REASON and gate_copy_ref and gate_copy_ref == copy_ref:
+        if run_attempt > 1:
+            print(
+                f"::notice::Skipped the check that the gate and this job agree about the held "
+                f"base copy: this is attempt {run_attempt}, and a re-run reuses the gate's answer "
+                "from the first attempt, after the copy may have been made."
+            )
+        elif existed_before_this_run:
+            raise CiToolError(
+                f"The scheduled gate reported {GATE_COPY_MISSING_REASON} for {gate_copy_ref}, "
+                f"but that copy in the {repository} package already existed before this run: "
+                "this job's write token read it. The gate reads with its own read token "
+                "(REGISTRY_TOKEN in the preflight job) and could not, so it would see no copy "
+                "and rebuild every night while each run passed. Check that the package is "
+                "linked to this repository and readable by this repository's workflows with "
+                "packages: read. The gate also reports a single refused read (denied, 401 or "
+                "403) as missing, so if the next scheduled run passes, this was one refusal "
+                "and you can ignore it."
+            )
 
     if not held_base_copy_exists(copy_ref, creds=creds):
         raise CiToolError(
@@ -188,6 +210,14 @@ def copy_held_base(
         )
     print(f"Held base copy {copy_ref}: readable with the job's token.")
     return copy_ref
+
+
+def _run_attempt(value: str) -> int:
+    """`GITHUB_RUN_ATTEMPT` as a number; 1 when it is unset or unreadable, so the check runs."""
+    try:
+        return int(value)
+    except ValueError:
+        return 1
 
 
 def main() -> None:
@@ -201,6 +231,8 @@ def main() -> None:
         image_org=normalize_owner(require_env("GITHUB_REPOSITORY_OWNER")),
         creds=registry_creds_from_env(required=True),
         gate_reason=optional_env("GATE_REASON"),
+        gate_copy_ref=optional_env("GATE_COPY_REF"),
+        run_attempt=_run_attempt(optional_env("GITHUB_RUN_ATTEMPT")),
     )
 
 

@@ -914,6 +914,7 @@ class CheckStableSignalMainTests(unittest.TestCase):
                     "stable_signal_ref": "quay.io/fedora-ostree-desktops/kinoite:44",
                     "stable_signal_digest": "sha256:same",
                     "zfs_version": "2.4.3",
+                    "held_copy_ref": "",
                 },
             )
 
@@ -944,6 +945,7 @@ class CheckStableSignalMainTests(unittest.TestCase):
                     "stable_signal_ref": "quay.io/fedora-ostree-desktops/kinoite:44",
                     "stable_signal_digest": "sha256:push-time",
                     "zfs_version": "",
+                    "held_copy_ref": "",
                 },
             )
 

@@ -41,8 +41,17 @@ inputs:
     description: >-
       The scheduled gate's reason for this run (`needs.preflight.outputs.reason`).
       The held-base copy step fails the run when it is `kernel-held-copy-missing`
-      but the copy already existed before this run, because the gate's token and
-      this job's token then disagree about a copy that exists.
+      and the copy this run keeps is the one named in `gate_copy_ref` but already
+      existed before this run, because the gate's token and this job's token then
+      disagree about a copy that exists. Skipped on a re-run of a failed run.
+    required: false
+    default: ""
+  gate_copy_ref:
+    description: >-
+      The copy of `:latest`'s held base that the gate checked
+      (`needs.preflight.outputs.held_copy_ref`), set only with
+      `kernel-held-copy-missing`. The disagreement check applies only when the
+      copy this run keeps is this same copy.
     required: false
     default: ""
 
@@ -181,9 +190,10 @@ runs:
     # run retries, and the gate's kernel-held-copy-missing reason makes sure
     # there is a next run. A base that already is the copy is verified, not
     # copied onto itself. The gate's reason is passed in too: a gate that said
-    # kernel-held-copy-missing while this job's token reads a copy that was
-    # already there fails the run, so the two tokens' disagreement is loud
-    # instead of a nightly rebuild that always passes.
+    # kernel-held-copy-missing for this same copy (GATE_COPY_REF) while this
+    # job's token reads it already there fails the run, so the two tokens'
+    # disagreement is loud instead of a nightly rebuild that always passes.
+    # A copy of a different base, or an attempt after the first, is not checked.
     - name: Keep a copy of the held base image
       if: steps.resolve.outputs.kernel_held_from != ''
       shell: bash
@@ -192,6 +202,7 @@ runs:
         BASE_IMAGE_NAME: ${{ steps.resolve.outputs.base_image_name }}
         BASE_IMAGE_DIGEST: ${{ steps.resolve.outputs.base_image_digest }}
         GATE_REASON: ${{ inputs.gate_reason }}
+        GATE_COPY_REF: ${{ inputs.gate_copy_ref }}
         REGISTRY_ACTOR: ${{ inputs.registry_actor }}
         REGISTRY_TOKEN: ${{ inputs.registry_token }}
       run: |

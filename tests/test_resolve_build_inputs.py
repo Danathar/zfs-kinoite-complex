@@ -620,7 +620,7 @@ class DetectBaseImageKernelReleasesTests(unittest.TestCase):
         self.assertIn("ghcr.io/example/base@sha256:deadbeef", argv)
         self.assertIn("/lib/modules", argv[-1])
 
-    def test_a_private_copy_is_pulled_with_an_auth_file_never_the_token_in_argv(self) -> None:
+    def test_the_copy_is_pulled_with_an_auth_file_never_the_token_in_argv(self) -> None:
         seen: dict = {}
 
         def pull(argv, **_kwargs):
@@ -1686,7 +1686,7 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         token: bool = True,
     ):
         """
-        `copies` is the private package, tag -> (kernel, version, digest). `trusted` is the
+        `copies` is the copy package, tag -> (kernel, version, digest). `trusted` is the
         version the signed `:latest` was built on; None means `:latest` does not exist.
         """
         tags = HOLD_TAGS if tags is None else tags
@@ -1941,7 +1941,7 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         self.assertIn("resolves to no digest, not " + HOLD_HELD_DIGEST, str(caught.exception))
 
     def test_a_run_on_an_upstream_base_needs_no_token(self) -> None:
-        # Only a base that is the private copy needs the job's token; everything else is
+        # Only a base that is the copy needs the job's token; everything else is
         # anonymous, so a pull request from a fork still resolves.
         inputs = self._resolve(token=False).inputs
         self.assertEqual(inputs.base_image_name, self.NAME)
@@ -2078,6 +2078,7 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
             f"{self.COPIES}:44.20261110.0",
             f"{self.COPIES}@md5:abc",
             f"{self.COPIES}:",
+            self.COPIES,
         ):
             with self.subTest(copy_ref=copy_ref), tempfile.TemporaryDirectory() as temp_dir:
                 lock_path = Path(temp_dir) / "inputs.lock.json"

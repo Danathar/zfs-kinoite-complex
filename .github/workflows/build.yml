@@ -86,6 +86,7 @@ jobs:
       stable_signal_ref: ${{ steps.gate.outputs.stable_signal_ref }}
       stable_signal_digest: ${{ steps.gate.outputs.stable_signal_digest }}
       zfs_version: ${{ steps.gate.outputs.zfs_version }}
+      held_copy_ref: ${{ steps.gate.outputs.held_copy_ref }}
     permissions:
       contents: read
       packages: read
@@ -206,6 +207,7 @@ jobs:
           registry_actor: ${{ github.actor }}
           registry_token: ${{ github.token }}
           gate_reason: ${{ needs.preflight.outputs.reason }}
+          gate_copy_ref: ${{ needs.preflight.outputs.held_copy_ref }}
 
   sign-akmods-cache:
     name: Sign Shared ZFS Akmods Cache

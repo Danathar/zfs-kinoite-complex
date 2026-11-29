@@ -115,6 +115,7 @@ class KernelHeldWiringTests(unittest.TestCase):
                 "BASE_IMAGE_NAME": f"{outputs}base_image_name }}}}",
                 "BASE_IMAGE_DIGEST": f"{outputs}base_image_digest }}}}",
                 "GATE_REASON": "${{ inputs.gate_reason }}",
+                "GATE_COPY_REF": "${{ inputs.gate_copy_ref }}",
                 "REGISTRY_ACTOR": "${{ inputs.registry_actor }}",
                 "REGISTRY_TOKEN": "${{ inputs.registry_token }}",
             },
@@ -131,6 +132,19 @@ class KernelHeldWiringTests(unittest.TestCase):
         self.assertEqual(inputs["gate_reason"]["default"], "")
         self.assertFalse(inputs["gate_reason"]["required"])
 
+    def test_the_main_job_hands_the_prepare_action_the_copy_the_gate_checked(self) -> None:
+        # The check compares this with the copy the run keeps; without it a copy of another
+        # base would read as the gate's disagreement and fail every night.
+        with_ = step_using(self.jobs["build-zfs-akmods"], PREPARE_USES)["with"]
+        self.assertEqual(with_["gate_copy_ref"], "${{ needs.preflight.outputs.held_copy_ref }}")
+        self.assertEqual(
+            self.jobs["preflight"]["outputs"]["held_copy_ref"],
+            "${{ steps.gate.outputs.held_copy_ref }}",
+        )
+        inputs = load(PREPARE_ACTION)["inputs"]
+        self.assertEqual(inputs["gate_copy_ref"]["default"], "")
+        self.assertFalse(inputs["gate_copy_ref"]["required"])
+
     def test_the_main_job_hands_the_prepare_action_the_package_write_token(self) -> None:
         job = self.jobs["build-zfs-akmods"]
         self.assertEqual(job["permissions"]["packages"], "write")
@@ -138,7 +152,7 @@ class KernelHeldWiringTests(unittest.TestCase):
         self.assertEqual(with_["registry_actor"], "${{ github.actor }}")
         self.assertEqual(with_["registry_token"], "${{ github.token }}")
 
-    def test_resolution_reads_the_private_copy_with_the_same_login(self) -> None:
+    def test_resolution_reads_the_copy_with_the_same_login(self) -> None:
         steps = load(PREPARE_ACTION)["runs"]["steps"]
         resolve = next(step for step in steps if step.get("id") == "resolve")
         self.assertEqual(resolve["env"]["REGISTRY_ACTOR"], "${{ inputs.registry_actor }}")
@@ -151,7 +165,7 @@ class KernelHeldWiringTests(unittest.TestCase):
         self.assertEqual(gate["env"]["REGISTRY_ACTOR"], "${{ github.actor }}")
         self.assertEqual(gate["env"]["REGISTRY_TOKEN"], "${{ github.token }}")
 
-    def test_both_image_builds_pass_a_token_for_the_private_base(self) -> None:
+    def test_both_image_builds_pass_a_token_for_the_copy_base(self) -> None:
         candidate = step_using(self.jobs["build-candidate-image"], BUILD_USES)["with"]
         self.assertEqual(candidate["registry_username"], "${{ github.actor }}")
         self.assertEqual(candidate["registry_password"], "${{ github.token }}")

@@ -349,8 +349,9 @@ def _held_copy_read_error(action: str, ref: str, exc: CiToolError) -> CiToolErro
     )
     return CiToolError(
         f"Could not {action} this repository's held base copy {ref}: {reason} ({exc}). "
-        "This build is held on that copy, and quay.io has deleted the upstream tag it replaces, "
-        "so there is no other base to build on."
+        "There is no other base to build on: a held build stands on this copy because quay.io "
+        "has deleted the upstream tag it replaces, and a lock-file replay of a run built on "
+        "the copy has nothing else to read."
     )
 
 
@@ -740,7 +741,10 @@ def resolve_build_inputs() -> BuildInputResolution:
     copy_creds: str | None = None
     owner = optional_env("GITHUB_REPOSITORY_OWNER")
     copy_package = held_base_repository(normalize_owner(owner)) if owner else ""
-    if copy_package and base_image_ref.startswith((f"{copy_package}:", f"{copy_package}@")):
+    if copy_package and (
+        base_image_ref == copy_package
+        or base_image_ref.startswith((f"{copy_package}:", f"{copy_package}@"))
+    ):
         if not base_image_ref.startswith(f"{copy_package}@sha256:"):
             raise CiToolError(
                 f"The base {base_image_ref} names this repository's held-base copy without a "

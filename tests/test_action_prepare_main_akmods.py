@@ -111,6 +111,7 @@ INPUTS = {
     "registry_actor": "danathar",
     "registry_token": "ghp-test-token",
     "gate_reason": "kernel-held-copy-missing",
+    "gate_copy_ref": "docker://ghcr.io/danathar/zfs-kinoite-complex-held-base@sha256:abc",
 }
 
 # What the `resolve` step would have published by the time the later steps run. The ZFS values are

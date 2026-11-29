@@ -44,12 +44,6 @@
       "reason": "Only the mutant that steps by 1 is equivalent. After a `**` it leaves the second `*` to be read as a lone `*`, and `.*[^/]*` matches exactly what `.*` matches. The only input that could tell them apart is three stars in a row, which _github_glob_regex refuses (test_unsupported_filter_syntax_is_refused), so no accepted input does. The mutant that steps by 3 is not accepted by this entry's reasoning: test_double_star_inside_a_pattern_crosses_slashes_and_keeps_the_rest fails against it. The ledger matches by (module, operator, line), so this entry would also hide the step-by-3 mutant if that test were ever weakened."
     },
     {
-      "module": "ci_tools/check_stable_signal.py",
-      "operator": "core/ExceptionReplacer",
-      "line": "except (OSError, ValueError, http.client.HTTPException) as exc:",
-      "reason": "cosmic-ray 8.7's ExceptionReplacer raises an AttributeError inside its worker on the dotted name http.client.HTTPException, so that mutant is never run and is reported. The mutant it was meant to be, dropping HTTPException from the handler, is killed by test_a_dropped_connection_mid_compare_builds_instead_of_raising, which feeds the compare read an http.client.IncompleteRead (an HTTPException, not an OSError). The ledger matches by (module, operator, line), so this entry would also hide the OSError and ValueError replacements on this line if their killing tests were ever weakened; today both run and are killed."
-    },
-    {
       "module": "ci_tools/held_base_copy.py",
       "operator": "core/NumberReplacer",
       "line": "run_attempt: int = 1,",

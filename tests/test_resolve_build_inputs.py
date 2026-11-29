@@ -1055,6 +1055,19 @@ class ResolveBuildInputsMainTests(unittest.TestCase):
         self.assertIn("OpenZFS line of :latest before this build: 2.5\n", known_out)
         self.assertIn("OpenZFS line of :latest before this build: unknown\n", unknown_out)
 
+    def test_inputs_built_without_the_locked_field_are_exported_as_not_locked(self) -> None:
+        # `_resolution` never names `zfs_version_locked`, so this reads the field's default.
+        # A default of true would export `zfs_version_locked=true` for a resolution nothing
+        # pinned, and the owner notice would then word a free line choice as a lock.
+        inputs = self._resolution().inputs
+        self.assertIs(inputs.zfs_version_locked, False)
+        outputs: dict[str, str] = {}
+        with patch(
+            "ci_tools.resolve_build_inputs.write_github_outputs", side_effect=outputs.update
+        ):
+            write_resolved_build_outputs(inputs)
+        self.assertEqual(outputs["zfs_version_locked"], "false")
+
     def test_the_resolved_inputs_are_the_object_handed_to_the_exporter(self) -> None:
         resolution = self._resolution()
 

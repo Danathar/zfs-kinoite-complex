@@ -28,13 +28,13 @@ it, so they cannot disagree.
 
 from __future__ import annotations
 
-import http.client
 import json
 import os
 import re
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
+from http.client import HTTPException
 
 from ci_tools.classify_akmods_failure import kernel_major_minor
 from ci_tools.common import CiToolError
@@ -93,7 +93,7 @@ def fetch_openzfs_releases() -> list[dict]:
         # `http.client.HTTPException` (for example `IncompleteRead`, a connection
         # dropped mid-body) is not an `OSError`, and would otherwise escape as a
         # bare traceback instead of saying which call failed.
-        except (OSError, ValueError, http.client.HTTPException) as exc:
+        except (OSError, ValueError, HTTPException) as exc:
             raise CiToolError(f"Failed to fetch OpenZFS releases from {url}: {exc}") from exc
 
         if not isinstance(page_items, list):
@@ -168,7 +168,7 @@ def fetch_openzfs_meta(zfs_version: str) -> str:
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.read().decode("utf-8")
-    except (OSError, ValueError, http.client.HTTPException) as exc:
+    except (OSError, ValueError, HTTPException) as exc:
         raise CiToolError(f"Failed to fetch OpenZFS META from {url}: {exc}") from exc
 
 

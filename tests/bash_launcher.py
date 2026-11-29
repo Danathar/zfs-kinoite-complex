@@ -41,6 +41,7 @@ import subprocess
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import Self
 
 # Where plain utilities are looked for first, so a symlink points at the same program the
 # runner's own /usr/bin would have supplied. The host PATH is the fallback for a program (a
@@ -124,7 +125,7 @@ class BashSandbox:
 
     # -- lifecycle ---------------------------------------------------------
 
-    def __enter__(self) -> "BashSandbox":
+    def __enter__(self) -> Self:
         if BASH is None:
             raise AssertionError("bash is not installed; this test cannot start a shell")
         refused = sorted((set(self._utilities) | set(self._optional)) & set(GUARDED_TOOLS))

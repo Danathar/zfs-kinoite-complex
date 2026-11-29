@@ -63,6 +63,42 @@ the CLI as a real subprocess rather than importing it — see
 [`tests/e2e/README.md`](./tests/e2e/README.md) — and moves no coverage
 number, because the code it exercises runs in a child process.
 
+**No test can start a real container, signing or network tool.** A test that
+needs a shell starts it through `tests/bash_launcher.py`, which gives the shell
+a PATH of stubs and a few plain utilities. Behind that, `tests/process_guard.py`
+is a runtime backstop for the whole test process, installed by
+`tests/conftest.py` under pytest (which is how CI and `tests/run_tests.py` run
+the suite) and by `tests/_guard/__init__.py` under
+`python3 -m unittest discover -s tests`, in both cases before any test module is
+imported. It does two things:
+
+- It puts a directory of refusing stubs for every guarded tool (`buildah`,
+  `podman`, `skopeo`, `cosign`, `docker`, `oras`, `gh`, `sudo`, `rpm-ostree`,
+  `bootc`, `curl`, `python3`) first on the test process's own PATH, so
+  `ci_tools` code that a test forgot to mock and that calls `podman` by name
+  runs a stub that prints `unexpected podman` and exits 97.
+- It adds an audit hook that looks at every process the test process is about
+  to start (`subprocess.Popen`, `os.system`, `os.exec*`, `os.posix_spawn*`,
+  `os.spawn*`) and raises `ProcessRefused`, naming the test, before anything
+  runs. It works out the program that would really run (`executable=`, else
+  `argv[0]`, looked through `env`, `timeout`, `nice`, `stdbuf` and `nohup`, with
+  a bare name resolved on the PATH the child gets and a path resolved through
+  symlinks) and refuses a guarded tool that is not a stub the launcher made, a
+  shell or a script that opens with a shell shebang that the launcher did not
+  start, `shell=True` and `os.system`, and `sys.executable` with a PATH that
+  holds a real guarded tool.
+
+What that guarantees: whatever the test code looks like (a renamed import, a
+plain string, `executable=`, an absolute path to `/usr/bin/podman`, a wrapper),
+a guarded tool or a shell that is not the launcher's does not start. What it
+does not: a program that a repository script, or a wrapper outside the list
+above, starts later is not seen, because the hook sees only what this process
+starts. A call that never starts a process is not relevant, since none of the
+guarded tools runs in-process. The static scan in `tests/test_bash_launcher.py`
+stays because it names the offending line at lint time, but the hook, not the
+scan, is the guarantee, so the scan is not extended for each new spelling. A
+test the hook refuses is fixed to go through the launcher, never exempted.
+
 ## Coverage
 
 CI reports coverage on every pull request and push to `main`. Reproduce the

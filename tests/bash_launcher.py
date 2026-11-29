@@ -33,6 +33,9 @@ What the sandbox guarantees, each pinned by tests/test_bash_launcher.py:
   * nothing but the arguments after the launch flags, the environment, the directory, the
     input and the timeout reaches `subprocess`, and the one call that starts bash is a private
     method of the sandbox, so a test cannot start bash with an environment of its own.
+  * the sandbox's stub directory is registered with tests/process_guard.py while it is open, and
+    the one call that starts bash is marked as the launcher's. That module's audit hook refuses
+    every other shell, and every real guarded tool, anywhere in the test process.
 
 A utility is a plain program the step body or a stub needs (`mktemp`, `base64`, `cat`). Naming
 a real container or network tool as a utility is refused: those are stubbed. The one exception
@@ -50,6 +53,17 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Self
 
+from tests.process_guard import (
+    GUARDED_TOOLS,
+    host_path,
+    launcher_call,
+    register_stub_dir,
+    unexpected_stub,
+    unregister_stub_dir,
+)
+# Re-exported: tests/test_bash_launcher.py reads the exit status from here.
+from tests.process_guard import UNEXPECTED_EXIT as UNEXPECTED_EXIT
+
 # Where plain utilities are looked for first, so a symlink points at the same program the
 # runner's own /usr/bin would have supplied. The host PATH is the fallback for a program (a
 # toolchain python3, say) that lives elsewhere.
@@ -64,25 +78,10 @@ if _found:
 # The arguments every launch begins with. tests/test_bash_launcher.py fails if either goes.
 LAUNCH_FLAGS = ("--norc", "--noprofile")
 
-# Every container, signing, registry, network or privileged tool a step could call. Each one
-# gets a stub in every sandbox: the test's own, or one that fails loudly. `python3` is on the
-# list because a real one could run `ci_tools/sign_image.py`, which runs `cosign sign`; a test
-# that runs the repository's own Python names it as a utility, and one that stubs it passes the
-# stub. zfs-aurora-complex guards the same twelve tools.
-GUARDED_TOOLS = (
-    "buildah",
-    "podman",
-    "skopeo",
-    "cosign",
-    "docker",
-    "oras",
-    "gh",
-    "sudo",
-    "rpm-ostree",
-    "bootc",
-    "curl",
-    "python3",
-)
+# GUARDED_TOOLS (every container, signing, registry, network or privileged tool a step could
+# call), UNEXPECTED_EXIT and `unexpected_stub` live in tests/process_guard.py, which also holds the
+# audit hook that refuses a real one anywhere in the test process. Each sandbox gives every
+# guarded tool a stub: the test's own, or one that prints `unexpected <tool>` and fails.
 
 # The only guarded tool a test may name as a utility and so run for real.
 MAY_BE_REAL = frozenset({"python3"})
@@ -96,17 +95,11 @@ BASE_UTILITIES = ("mktemp", "rm", "base64", "cat", "cp", "stat", "basename", "tr
 # so it cannot drift.
 GATE_UTILITIES = ("cat", "git", "jq", "realpath", "timeout")
 
-UNEXPECTED_EXIT = 97
-
-
-def unexpected_stub(tool: str) -> str:
-    """The stub for a tool the step under test is not expected to call."""
-
-    return f"#!/bin/sh\nprintf 'unexpected %s\\n' '{tool}' >&2\nexit {UNEXPECTED_EXIT}\n"
-
 
 def _find_program(name: str) -> str | None:
-    found = shutil.which(name, path=LOOKUP_PATH) or shutil.which(name)
+    # The fallback is the host PATH minus the process guard's stub directory, which holds a
+    # refusing `python3` that must never be what a utility symlink points at.
+    found = shutil.which(name, path=LOOKUP_PATH) or shutil.which(name, path=host_path())
     return os.path.abspath(found) if found else None
 
 
@@ -180,10 +173,13 @@ class BashSandbox:
             program = _find_program(name)
             if program is not None and not (self.utility_dir / name).exists():
                 (self.utility_dir / name).symlink_to(program)
+        # Tells the process guard that a program in this directory is a stub the test wrote.
+        register_stub_dir(self.stub_dir)
         return self
 
     def __exit__(self, *exc_info) -> None:
         if self._tmp is not None:
+            unregister_stub_dir(self.stub_dir)
             self._tmp.cleanup()
             self._tmp = None
 
@@ -289,16 +285,19 @@ class BashSandbox:
         kwargs: dict = {} if input is None else {"input": input}
         if input is None:
             kwargs["stdin"] = subprocess.DEVNULL
-        return subprocess.run(
-            [BASH, *LAUNCH_FLAGS, *args],
-            env=env,
-            cwd=str(self.home if cwd is None else cwd),
-            capture_output=True,
-            text=text,
-            timeout=timeout,
-            check=False,
-            **kwargs,
-        )
+        # The process guard refuses every shell start in the test process except the one it is
+        # told about here: this call, and only for the bash found above.
+        with launcher_call(BASH):
+            return subprocess.run(
+                [BASH, *LAUNCH_FLAGS, *args],
+                env=env,
+                cwd=str(self.home if cwd is None else cwd),
+                capture_output=True,
+                text=text,
+                timeout=timeout,
+                check=False,
+                **kwargs,
+            )
 
 
 def run_bash(

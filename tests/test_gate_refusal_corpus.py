@@ -31,7 +31,6 @@ from __future__ import annotations
 import glob
 import hashlib
 import json
-import os
 import re
 import shlex
 import shutil
@@ -40,6 +39,8 @@ import tempfile
 import unittest
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
+
+from tests.bash_launcher import GATE_UTILITIES, run_bash
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = ROOT / "tests/fixtures/gate-refusal-corpus.json"
@@ -341,14 +342,14 @@ def scratch_project(directory: Path) -> Path:
 
 def decide(command: str, hook: str, project: Path) -> tuple[str, subprocess.CompletedProcess]:
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
-    result = subprocess.run(
-        ["bash", "-c", hook],
+    # The registered command runs the hook script by path, and its `#!/usr/bin/env bash` line
+    # makes env look `bash` up on PATH, so bash is one of the launcher's utilities here.
+    result = run_bash(
+        ["-c", hook],
+        utilities=(*GATE_UTILITIES, "bash"),
         input=payload,
-        capture_output=True,
-        text=True,
         cwd=project,
-        env={**os.environ, "CLAUDE_PROJECT_DIR": str(project)},
-        check=False,
+        env={"CLAUDE_PROJECT_DIR": str(project)},
     )
     refused = result.returncode == 2 or '"deny"' in result.stdout
     return (REFUSE if refused else ALLOW), result

@@ -30,6 +30,7 @@ from ci_tools.held_base_copy import (
     main,
 )
 from ci_tools.resolve_build_inputs import HELD_BASE_PACKAGE
+from tests.bash_launcher import BashSandbox
 
 ORG = "danathar"
 CREDS = "actor:token"
@@ -538,16 +539,19 @@ class MainTests(unittest.TestCase):
 
     def test_running_the_module_directly_runs_main(self) -> None:
         # `python3 -m ci_tools.held_base_copy` reaches main() only through the __main__ guard.
-        env = {key: value for key, value in os.environ.items() if key != "KERNEL_HELD_FROM"}
-        result = subprocess.run(
-            [sys.executable, "-m", "ci_tools.held_base_copy"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-            cwd=Path(__file__).resolve().parent.parent,
-            env=env,
-        )
+        # The launcher's environment holds no KERNEL_HELD_FROM, and its PATH holds a stub for
+        # `skopeo` that fails when called: a run that took the copy branch would reach
+        # `skopeo copy` here, and it must not reach the host's real one.
+        with BashSandbox() as box:
+            result = subprocess.run(
+                [sys.executable, "-m", "ci_tools.held_base_copy"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+                cwd=Path(__file__).resolve().parent.parent,
+                env=box.env(),
+            )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("This run is not held", result.stdout)
 

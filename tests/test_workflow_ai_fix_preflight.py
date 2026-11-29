@@ -18,8 +18,9 @@ The step's text is executed rather than copied. A renamed or deleted step fails 
 extraction loudly instead of leaving this file silently asserting nothing.
 
 Nothing here reaches the network. `gh` is a stub that records its argv and prints a
-scripted `.head.repo.full_name`, and PATH deliberately omits the directory holding the
-real `gh`, so a step that stopped stubbing out would fail rather than call GitHub.
+scripted `.head.repo.full_name`, and the step runs through tests/bash_launcher.py, whose
+PATH holds the stub directory and nothing else, so a step that stopped stubbing out would
+fail rather than call GitHub.
 
 PyYAML is not a pytest dependency; CI installs it by name (see .github/workflows/test.yml,
 which installs pytest, pytest-cov, ruff and pyyaml), but the import is guarded so the suite
@@ -29,7 +30,6 @@ matching tests/test_workflow_build_container.py.
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -39,16 +39,13 @@ try:
 except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
     yaml = None
 
+from tests.bash_launcher import BashSandbox
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ai-fix.yml"
 
 JOB = "preflight"
 STEP_ID = "check"
-
-# The step calls `gh`, so PATH must reach the stub. It must NOT reach the real
-# `gh`, which on a developer machine is usually /usr/local/bin -- excluded here
-# so an unstubbed call fails instead of authenticating against github.com.
-SAFE_PATH = "/usr/bin:/bin"
 
 # A bare `gh` that answers the one query the step makes. `$1..` is recorded so a
 # test can assert the API path the step built, which is where ${REPO} and the
@@ -120,13 +117,8 @@ class AiFixPreflightStepTests(unittest.TestCase):
         gh_head_repo: str = "Danathar/zfs-kinoite-complex",
         repo: str = "Danathar/zfs-kinoite-complex",
     ) -> Result:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, BashSandbox(stubs={"gh": GH_STUB}) as box:
             root = Path(tmp)
-            bindir = root / "bin"
-            bindir.mkdir()
-            stub = bindir / "gh"
-            stub.write_text(GH_STUB, encoding="utf-8")
-            stub.chmod(0o755)
 
             output = root / "github_output"
             summary = root / "github_step_summary"
@@ -135,7 +127,6 @@ class AiFixPreflightStepTests(unittest.TestCase):
                 path.touch()
 
             env = {
-                "PATH": f"{bindir}:{SAFE_PATH}",
                 "GH_TOKEN": "ghs_stub",
                 "REPO": repo,
                 "EVENT": event,
@@ -151,15 +142,7 @@ class AiFixPreflightStepTests(unittest.TestCase):
                 "GH_HEAD_REPO": gh_head_repo,
             }
 
-            completed = subprocess.run(
-                ["bash", "-c", _preflight_step_body()],
-                env=env,
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            completed = box.run(["-c", _preflight_step_body()], env=env, cwd=tmp)
             self.assertEqual(
                 completed.returncode,
                 0,

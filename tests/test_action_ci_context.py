@@ -22,8 +22,9 @@ workflow expression and no error anywhere. It fails here instead.
 The steps' text is executed rather than copied. A renamed or deleted step fails the extraction
 loudly instead of leaving this file asserting nothing.
 
-Nothing here installs a package. `sudo` is a stub that records and returns; PATH deliberately
-omits the directories where a real `sudo` lives.
+Nothing here installs a package. Every step runs through tests/bash_launcher.py, whose PATH is the
+stub directory plus `python3` and nothing else. `sudo` is a stub that records and returns, and
+every other container or privileged tool prints `unexpected <tool>` and fails.
 
 PyYAML is not a pytest dependency; CI installs it by name (see .github/workflows/test.yml).
 The import is guarded so the suite still runs under `python3 -m unittest discover -s tests`
@@ -45,15 +46,19 @@ try:
 except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
     yaml = None
 
+from tests.bash_launcher import BashSandbox
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
 DEFAULTS_FILE = REPO_ROOT / "ci" / "defaults.json"
 
-RUNNER_SHELL = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
+# How GitHub invokes a `shell: bash` step: the body is written to a file and run with `-e` and
+# `-o pipefail` already set. The launcher puts `--norc --noprofile` in front of these.
+RUNNER_SHELL_ARGS = ["-eo", "pipefail"]
 
-# Enough PATH to reach python3 and coreutils, and nothing else. Stub directories are prepended
-# per case, so a privileged call the test forgot to stub fails rather than running for real.
-SAFE_PATH = "/usr/bin:/bin"
+# The load and registry steps run `python3 -m ci_tools.cli`, which is real here: it reads
+# ci/defaults.json and writes the output files. It is the only program besides the stubs.
+UTILITIES = ("python3",)
 
 # A line already in GITHUB_OUTPUT before the step runs. GitHub reuses one file for the whole job,
 # so a step that truncated it would silently drop an earlier step's outputs.
@@ -150,8 +155,16 @@ class _StepRun:
         self.raw_outputs = outputs
 
 
-def _run_step(body: str, *, env: dict[str, str], cwd: Path, path_prefix: Path | None = None) -> _StepRun:
-    with tempfile.TemporaryDirectory() as tmp:
+def _run_step(
+    body: str,
+    *,
+    env: dict[str, str],
+    cwd: Path,
+    stubs: dict[str, str] | None = None,
+) -> _StepRun:
+    with tempfile.TemporaryDirectory() as tmp, BashSandbox(
+        stubs=stubs, utilities=UTILITIES
+    ) as box:
         root = Path(tmp)
         output_file = root / "github-output"
         env_file = root / "github-env"
@@ -161,25 +174,14 @@ def _run_step(body: str, *, env: dict[str, str], cwd: Path, path_prefix: Path | 
         script = root / "step.sh"
         script.write_text(body, encoding="utf-8")
 
-        search_path = SAFE_PATH if path_prefix is None else f"{path_prefix}:{SAFE_PATH}"
         step_env = {
-            "PATH": search_path,
             "HOME": str(root),
             "GITHUB_OUTPUT": str(output_file),
             "GITHUB_ENV": str(env_file),
         }
         step_env.update(env)
 
-        completed = subprocess.run(
-            RUNNER_SHELL + [str(script)],
-            env=step_env,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
+        completed = box.run([*RUNNER_SHELL_ARGS, str(script)], env=step_env, cwd=cwd, timeout=120)
         return _StepRun(
             completed,
             output_file.read_text(encoding="utf-8"),
@@ -413,18 +415,13 @@ class InstallSigningToolsActionTest(unittest.TestCase):
 
         step = _only_shell_step(self.action)
         with tempfile.TemporaryDirectory() as tmp:
-            stubs = Path(tmp) / "bin"
-            stubs.mkdir()
             log = Path(tmp) / "sudo.log"
-            sudo = stubs / "sudo"
-            sudo.write_text(SUDO_STUB, encoding="utf-8")
-            sudo.chmod(0o755)
 
             run = _run_step(
                 step["run"],
                 env={"STUB_LOG": str(log)},
                 cwd=REPO_ROOT,
-                path_prefix=stubs,
+                stubs={"sudo": SUDO_STUB},
             )
             recorded = log.read_text(encoding="utf-8") if log.exists() else ""
 

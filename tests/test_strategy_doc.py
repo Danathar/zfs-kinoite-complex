@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import unittest
 
+from tests.bash_launcher import run_bash
 from tests.test_docs_consistency import REPO_ROOT, heading_slugs, workflow_paths
 from tests.test_metrics_doc import (
     fenced_blocks,
@@ -87,15 +88,10 @@ def run_local(prefix: str) -> subprocess.CompletedProcess[str]:
 
     matches = [line for line in shell_lines() if line.startswith(prefix)]
     assert len(matches) == 1, f"expected exactly one `{prefix}` command, found {matches}"
-    return subprocess.run(
-        matches[0],
-        shell=True,
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    # The page's local commands are greps and seds over files in this checkout. `gh` and the
+    # other commands it shows are never run: they are not in `matches`, and the launcher
+    # would refuse them if they were.
+    return run_bash(["-c", matches[0]], utilities=("grep", "sed"), cwd=REPO_ROOT, timeout=60)
 
 
 class LinkTargetTests(unittest.TestCase):

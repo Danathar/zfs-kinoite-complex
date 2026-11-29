@@ -383,6 +383,13 @@ class ScheduledBuildGateTableTests(unittest.TestCase):
         self.assertEqual(decision.reason, "stable-signal-advanced")
         self.assertTrue(decision.should_build)
 
+    def test_a_held_latest_builds_when_the_upstream_kernel_label_is_missing(self) -> None:
+        # No `ostree.linux` label cannot show that the upstream kernel is still too new,
+        # so the moved signal builds instead of the gate trying to parse an empty kernel.
+        decision = run_gate(_held_latest_inspect())
+        self.assertEqual(decision.reason, "stable-signal-advanced")
+        self.assertTrue(decision.should_build)
+
     def test_a_held_latest_builds_once_its_base_is_past_the_hold_window(self) -> None:
         held = _held_latest_inspect()
         held["Labels"][BASE_VERSION_LABEL] = "44.20260801.0"

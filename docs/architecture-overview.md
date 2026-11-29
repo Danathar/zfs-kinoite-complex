@@ -110,7 +110,7 @@ It returns one of:
 
 | Reason | Meaning | Builds? |
 |---|---|---|
-| `stable-signal-unchanged` | current `:latest` already reflects this exact upstream digest AND ZFS version | no |
+| `stable-signal-unchanged` | current `:latest` already reflects this exact upstream digest AND ZFS version, and the unshipped-commit check below found nothing to build | no |
 | `stable-signal-advanced` | upstream digest moved since the last promoted image | yes |
 | `zfs-version-advanced` | a newer OpenZFS release exists on the configured minor line | yes |
 | `stable-signal-image-changed` | `STABLE_SIGNAL_IMAGE` itself was reconfigured since the last promotion | yes |
@@ -146,6 +146,15 @@ consequences are intended: a push build that *failed* also leaves its commit
 unshipped, so the next scheduled run retries it and a broken main fails every
 night until it is fixed; and while the shipped commit cannot be told, every
 scheduled run builds until one promotes.
+
+Two more consequences are also intended. Re-running an old scheduled run
+builds, because `main` is behind the commit `:latest` was built from
+(`unshipped-commits-history-diverged`), and promotion then refuses that older
+run, so the re-run ends red by design. A `:latest` moved by hand to an older
+image is rebuilt forward the next night, even while held, because the commits
+after the one that image was built from are unshipped. The registry reads that
+find the shipped commit are retried, so a single transient registry error does
+not by itself cause a build.
 
 The `zfs-version` label baked onto the image is *not* sourced from this gate's
 own resolution, unlike the stable-signal labels. It comes from the real

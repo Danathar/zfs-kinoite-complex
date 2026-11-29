@@ -56,6 +56,8 @@ try:
 except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
     yaml = None
 
+from tests.bash_launcher import BASH, run_bash
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "nightly-compliance.yml"
 TEST_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "test.yml"
@@ -70,8 +72,9 @@ NIGHTLY_LINT_INSTALL_STEP = "Install test runner and linter"
 # What GitHub runs a `shell: bash` step with. The flags are not decoration: `-o pipefail` is the
 # only reason the coverage step's exit status is check_coverage.py's rather than tee's, and the
 # default shell for a `run:` step does not set it. Running the extracted body under anything
-# else would test a shell the workflow never uses.
-GITHUB_BASH = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
+# else would test a shell the workflow never uses. The launcher puts `--norc --noprofile` in front
+# of these.
+GITHUB_BASH_ARGS = ["-eo", "pipefail"]
 
 # A digest the moving tag deliberately does not resolve to, so a step that verified `${IMAGE}`
 # instead of the inspected digest cannot accidentally pass.
@@ -139,10 +142,10 @@ def _run_body(name: str, workflow_path: Path = WORKFLOW_PATH) -> str:
     return body
 
 
-def _write_stub(directory: Path, name: str, script: str) -> None:
-    path = directory / name
-    path.write_text("#!/usr/bin/env bash\n" + script, encoding="utf-8")
-    path.chmod(0o755)
+def _stub(script: str) -> str:
+    """A stub's text. The shebang names bash by path, so the stub needs nothing on PATH."""
+
+    return "#!/bin/bash\n" + script
 
 
 def _recorded(path: Path) -> list[str]:
@@ -154,7 +157,7 @@ def _recorded(path: Path) -> list[str]:
 
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
-@unittest.skipIf(shutil.which("bash") is None, "bash is not installed")
+@unittest.skipIf(BASH is None, "bash is not installed")
 class VerifyPublishedSignatureStepTests(unittest.TestCase):
     """Executes the published-image job's one shell body against recording stubs."""
 
@@ -166,8 +169,6 @@ class VerifyPublishedSignatureStepTests(unittest.TestCase):
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
 
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()
 
@@ -181,41 +182,36 @@ class VerifyPublishedSignatureStepTests(unittest.TestCase):
         self.summary = self.root / "step-summary.md"
         self.summary.touch()
 
-    def _install_stubs(self, *, skopeo_rc: int = 0, cosign_rc: int = 0) -> None:
-        _write_stub(
-            self.bin,
-            "skopeo",
-            f'printf "%s\\n" "$@" > {self.skopeo_argv}\n'
-            f'if [ "{skopeo_rc}" -ne 0 ]; then\n'
-            '  echo "skopeo: stub failure" >&2\n'
-            f"  exit {skopeo_rc}\n"
-            "fi\n"
-            f'printf "%s\\n" "{STUB_DIGEST}"\n',
-        )
-        _write_stub(
-            self.bin,
-            "cosign",
-            f'printf "%s\\n" "$@" > {self.cosign_argv}\n'
-            f'if [ "{cosign_rc}" -ne 0 ]; then\n'
-            '  echo "cosign: stub failure" >&2\n'
-            "fi\n"
-            f"exit {cosign_rc}\n",
-        )
+    def _stubs(self, *, skopeo_rc: int = 0, cosign_rc: int = 0) -> dict[str, str]:
+        return {
+            "skopeo": _stub(
+                f'printf "%s\\n" "$@" > {self.skopeo_argv}\n'
+                f'if [ "{skopeo_rc}" -ne 0 ]; then\n'
+                '  echo "skopeo: stub failure" >&2\n'
+                f"  exit {skopeo_rc}\n"
+                "fi\n"
+                f'printf "%s\\n" "{STUB_DIGEST}"\n'
+            ),
+            "cosign": _stub(
+                f'printf "%s\\n" "$@" > {self.cosign_argv}\n'
+                f'if [ "{cosign_rc}" -ne 0 ]; then\n'
+                '  echo "cosign: stub failure" >&2\n'
+                "fi\n"
+                f"exit {cosign_rc}\n"
+            ),
+        }
 
     def _run(self, *, skopeo_rc: int = 0, cosign_rc: int = 0) -> subprocess.CompletedProcess[str]:
-        self._install_stubs(skopeo_rc=skopeo_rc, cosign_rc=cosign_rc)
-        return subprocess.run(
-            [*GITHUB_BASH, "-c", self.body],
+        # The step uses skopeo and cosign, both stubs, and bash builtins; no real program.
+        return run_bash(
+            [*GITHUB_BASH_ARGS, "-c", self.body],
+            stubs=self._stubs(skopeo_rc=skopeo_rc, cosign_rc=cosign_rc),
             cwd=self.workspace,
             env={
-                "PATH": f"{self.bin}:/usr/bin:/bin",
                 "HOME": str(self.root),
                 "IMAGE": self.image,
                 "GITHUB_STEP_SUMMARY": str(self.summary),
             },
-            capture_output=True,
-            text=True,
-            check=False,
         )
 
     # -- what the step asks the registry -------------------------------------
@@ -370,7 +366,7 @@ class VerifiedImageMatchesTheRepositoryTests(unittest.TestCase):
 
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
-@unittest.skipIf(shutil.which("bash") is None, "bash is not installed")
+@unittest.skipIf(BASH is None, "bash is not installed")
 class CoverageDecisionStepTests(unittest.TestCase):
     """
     The suite job's gate step is a pipeline, and a pipeline reports the exit status of its last
@@ -384,8 +380,6 @@ class CoverageDecisionStepTests(unittest.TestCase):
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
 
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
         self.python_argv = self.root / "python3.argv"
         self.summary = self.root / "step-summary.md"
         self.summary.touch()
@@ -394,24 +388,21 @@ class CoverageDecisionStepTests(unittest.TestCase):
         # Stands in for the real gate. Nothing here needs a Python interpreter: the step's own
         # behaviour under a red gate is the thing being tested, and check_coverage.py has its own
         # tests in tests/test_check_coverage.py.
-        _write_stub(
-            self.bin,
-            "python3",
+        gate = _stub(
             f'printf "%s\\n" "$@" > {self.python_argv}\n'
             'echo "coverage decisions: 1 module below floor"\n'
-            f"exit {gate_rc}\n",
+            f"exit {gate_rc}\n"
         )
-        return subprocess.run(
-            [*GITHUB_BASH, "-c", self.body],
+        # `tee` is the one real program the step uses.
+        return run_bash(
+            [*GITHUB_BASH_ARGS, "-c", self.body],
+            stubs={"python3": gate},
+            utilities=("tee",),
             cwd=self.root,
             env={
-                "PATH": f"{self.bin}:/usr/bin:/bin",
                 "HOME": str(self.root),
                 "GITHUB_STEP_SUMMARY": str(self.summary),
             },
-            capture_output=True,
-            text=True,
-            check=False,
         )
 
     def test_the_gate_runs_the_repositorys_coverage_checker(self) -> None:

@@ -33,6 +33,7 @@ which made a security guard depend on a dependency nothing declares.
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import re
 import subprocess
@@ -42,6 +43,26 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_bash_launcher():
+    # Loaded by path, not `from tests.bash_launcher import ...`: this module must run under
+    # `python3 -I -m unittest discover -s tests` with nothing installed, where `tests` is not
+    # an importable package (docs/reflections/2026-09-04-a-guard-that-guarded-nothing.md).
+    # The launcher itself imports only the standard library; tests/test_reflections_docs.py
+    # holds it to that, so loading it here adds no dependency.
+    spec = importlib.util.spec_from_file_location(
+        "bash_launcher", Path(__file__).resolve().parent / "bash_launcher.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_bash_launcher = _load_bash_launcher()
+BASE_UTILITIES = _bash_launcher.BASE_UTILITIES
+BashSandbox = _bash_launcher.BashSandbox
 WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
 
 # The workflow whose jobs run the privileged akmods build container.
@@ -298,14 +319,12 @@ class SigningTargetTests(unittest.TestCase):
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
         temp = Path(holder.name)
-        bindir = temp / "bin"
-        bindir.mkdir()
-        python_stub = bindir / "python3"
-        python_stub.write_text('#!/bin/bash\nprintf "%s" "${IMAGE_REPO}" > "${STUB_SEEN}"\n', encoding="utf-8")
-        python_stub.chmod(0o755)
+        # python3 is a stub here: the signing step must reach `sign_image.py` only through it,
+        # so a real interpreter would run a real `cosign sign`. jq is the one real program the
+        # steps read ci/defaults.json with.
+        python_stub = '#!/bin/bash\nprintf "%s" "${IMAGE_REPO}" > "${STUB_SEEN}"\n'
         output = temp / "github_output"
         full_env = {
-            "PATH": f"{bindir}:/usr/bin:/bin",
             "GITHUB_REPOSITORY_OWNER": "Danathar",
             "GITHUB_SHA": self.SHA,
             "GITHUB_RUN_ID": "42",
@@ -313,14 +332,8 @@ class SigningTargetTests(unittest.TestCase):
             "STUB_SEEN": str(temp / "seen"),
             **env,
         }
-        result = subprocess.run(
-            ["bash", "-c", self._step_script(name)],
-            cwd=REPO_ROOT,
-            env=full_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with BashSandbox(stubs={"python3": python_stub}, utilities=("jq",)) as box:
+            result = box.run(["-c", self._step_script(name)], cwd=REPO_ROOT, env=full_env)
         return result, temp
 
     def test_the_candidate_target_comes_from_owned_inputs(self) -> None:
@@ -509,11 +522,8 @@ class ProductionSigningTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            bindir = root / "bin"
-            bindir.mkdir()
             seen = root / "seen"
-            stub = bindir / "podman"
-            stub.write_text(
+            stub = (
                 "#!/bin/bash\n"
                 'printf "%s\\n" "$@" > "${STUB_SEEN}.argv"\n'
                 'prev=""\n'
@@ -526,12 +536,9 @@ class ProductionSigningTests(unittest.TestCase):
                 '    printf "sha256:%064d" 0 > "${arg}"\n'
                 "  fi\n"
                 "  prev=${arg}\n"
-                "done\n",
-                encoding="utf-8",
+                "done\n"
             )
-            stub.chmod(0o755)
             env = {
-                "PATH": f"{bindir}:/usr/bin:/bin",
                 "HOME": str(root),
                 "TMPDIR": str(root),
                 "STUB_SEEN": str(seen),
@@ -542,13 +549,8 @@ class ProductionSigningTests(unittest.TestCase):
                 "REGISTRY_PASSWORD": token,
                 "GITHUB_OUTPUT": str(root / "github_output"),
             }
-            completed = subprocess.run(
-                ["bash", "-c", script],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            with BashSandbox(stubs={"podman": stub}, utilities=BASE_UTILITIES) as box:
+                completed = box.run(["-c", script], env=env)
             self.assertEqual(completed.returncode, 0, completed.stderr)
 
             argv = Path(f"{seen}.argv").read_text(encoding="utf-8")

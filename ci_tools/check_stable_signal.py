@@ -25,11 +25,15 @@ import json
 import os
 import re
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from time import monotonic
+from time import monotonic, sleep
+from typing import TypeVar
 
 from ci_tools.common import (
+    REGISTRY_RETRY_ATTEMPTS,
+    REGISTRY_RETRY_DELAY_SECONDS,
     CiToolError,
     normalize_owner,
     optional_env,
@@ -184,8 +188,11 @@ def _github_glob_regex(pattern: str) -> re.Pattern[str]:
     root `CHANGELOG.md` as well as `docs/a/b.md`. `fnmatch` lets `*` cross
     `/`, which would read `docs/*` as covering every nested file. Only the
     syntax `PUSH_PATHS_IGNORE` uses is translated; anything else is refused
-    rather than guessed at, so adding a pattern with `[`, `!` or `+` to the
-    list fails the tests instead of matching the wrong files.
+    rather than guessed at, so adding a pattern with `?`, `[`, `]`, `!` or `+`
+    to the list fails the tests instead of matching the wrong files. `?` is
+    refused because GitHub reads it as "zero or one of the preceding
+    character", not as one character, so translating it like a shell glob
+    would match the wrong files.
     """
     out: list[str] = []
     index = 0
@@ -199,10 +206,7 @@ def _github_glob_regex(pattern: str) -> re.Pattern[str]:
         elif pattern[index] == "*":
             out.append("[^/]*")
             index += 1
-        elif pattern[index] == "?":
-            out.append("[^/]")
-            index += 1
-        elif pattern[index] in "[]!+":
+        elif pattern[index] in "?[]!+":
             raise CiToolError(f"Unsupported path filter syntax in {pattern!r}")
         else:
             out.append(re.escape(pattern[index]))
@@ -227,6 +231,35 @@ def _list_repository_tags(repository_ref: str, *, creds: str) -> list[str]:
     return list_repository_tags(repository_ref, creds=creds)
 
 
+T = TypeVar("T")
+
+
+def _read_with_retries(read: Callable[[], T], *, deadline: float) -> T:
+    """
+    Run one registry read, retrying a `CiToolError` before giving up.
+
+    One transient registry error would otherwise read as "the shipped commit is
+    unknown" and cost a full build and a new image digest for unchanged source.
+    A retry only repeats the read: it either returns the registry's answer or
+    raises again, and the caller still turns a raise into a build. No retry
+    starts when its delay would run past `deadline`, so retries cannot stretch
+    the walk beyond the bound `AUDIT_TAG_WALK_DEADLINE_SECONDS` sets.
+    """
+    for attempt in range(1, REGISTRY_RETRY_ATTEMPTS):
+        try:
+            return read()
+        except CiToolError as exc:
+            if monotonic() + REGISTRY_RETRY_DELAY_SECONDS >= deadline:
+                raise
+            print(
+                f"Registry read attempt {attempt} of {REGISTRY_RETRY_ATTEMPTS} failed, "
+                f"retrying in {REGISTRY_RETRY_DELAY_SECONDS}s: {exc}",
+                flush=True,
+            )
+            sleep(REGISTRY_RETRY_DELAY_SECONDS)
+    return read()
+
+
 def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, creds: str) -> str:
     """
     Return the short commit `:latest` was built from, or "" if it cannot be told.
@@ -239,8 +272,9 @@ def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, 
 
     Tags are inspected from the highest run number down, and the first one
     whose digest is `:latest`'s wins. An empty `:latest` digest, no matching
-    tag among the newest `MAX_AUDIT_TAGS_INSPECTED`, any registry error, or
-    running past `AUDIT_TAG_WALK_DEADLINE_SECONDS` returns "", which the caller
+    tag among the newest `MAX_AUDIT_TAGS_INSPECTED`, any registry error that
+    survives `REGISTRY_RETRY_ATTEMPTS` attempts, or running past
+    `AUDIT_TAG_WALK_DEADLINE_SECONDS` returns "", which the caller
     turns into a build: not knowing what shipped is never read as "everything
     shipped".
     """
@@ -249,7 +283,9 @@ def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, 
     repository_ref = f"docker://ghcr.io/{image_org}/{image_name}"
     deadline = monotonic() + AUDIT_TAG_WALK_DEADLINE_SECONDS
     try:
-        tags = _list_repository_tags(repository_ref, creds=creds)
+        tags = _read_with_retries(
+            lambda: _list_repository_tags(repository_ref, creds=creds), deadline=deadline
+        )
         audit_tags = sorted(
             (tag for tag in tags if STABLE_RE.match(tag)),
             key=lambda tag: int(tag.split("-")[1]),
@@ -262,7 +298,10 @@ def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, 
                     f"{AUDIT_TAG_WALK_DEADLINE_SECONDS:.0f}s"
                 )
                 return ""
-            inspect_json = skopeo_inspect_json(f"{repository_ref}:{tag}", creds=creds)
+            inspect_json = _read_with_retries(
+                lambda tag=tag: skopeo_inspect_json(f"{repository_ref}:{tag}", creds=creds),
+                deadline=deadline,
+            )
             if str(inspect_json.get("Digest") or "") == latest_digest:
                 return tag.split("-")[2]
     except CiToolError as exc:

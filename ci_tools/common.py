@@ -226,7 +226,10 @@ def run_cmd_with_retries(
 
     Deliberately not used for anything that decides state. Callers that read a
     manifest to choose between reuse and rebuild keep their single attempt, so a
-    retry can never turn "we could not tell" into an answer.
+    retry can never turn "we could not tell" into an answer. The one exception
+    is the shipped-commit lookup in `check_stable_signal.py`, which retries its
+    own reads (`_read_with_retries`): there a failed read already means "build",
+    so a retry can only avoid a needless build, never change what a read says.
     """
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1, got {attempts}")

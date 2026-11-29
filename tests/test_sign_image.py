@@ -29,6 +29,7 @@ from ci_tools.sign_image import (
     sign_published_image,
 )
 from tests.bash_launcher import BashSandbox
+from tests.process_guard import python_c
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "ci_tools" / "sign_image.py"
@@ -138,7 +139,7 @@ class SigningCommandTests(unittest.TestCase):
 
     def test_a_failed_command_raises_with_its_output(self) -> None:
         with self.assertRaises(SigningError) as raised:
-            run_command([sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(3)"])
+            run_command(python_c("import sys; sys.stderr.write('boom'); sys.exit(3)"))
         self.assertIn("boom", str(raised.exception))
 
     def test_cosign_sign_and_verify_pass_cosign_timeout(self) -> None:
@@ -153,7 +154,7 @@ class SigningCommandTests(unittest.TestCase):
 
     def test_a_command_that_outlives_its_timeout_raises(self) -> None:
         with self.assertRaises(SigningError) as raised:
-            run_command([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.2)
+            run_command(python_c("import time; time.sleep(5)"), timeout=0.2)
         self.assertIn("timed out after 0.2s", str(raised.exception))
 
     def test_cosign_sign_prints_to_the_job_log_and_verify_is_captured(self) -> None:
@@ -168,12 +169,12 @@ class RunCommandTests(unittest.TestCase):
     def test_stderr_is_reported_before_stdout_and_stdout_when_stderr_is_empty(self) -> None:
         both = "import sys; sys.stdout.write('to-stdout'); sys.stderr.write('to-stderr'); sys.exit(3)"
         with self.assertRaises(SigningError) as raised:
-            run_command([sys.executable, "-c", both])
+            run_command(python_c(both))
         self.assertTrue(str(raised.exception).endswith("\nto-stderr"), str(raised.exception))
 
         only_stdout = "import sys; sys.stdout.write('to-stdout'); sys.exit(3)"
         with self.assertRaises(SigningError) as raised:
-            run_command([sys.executable, "-c", only_stdout])
+            run_command(python_c(only_stdout))
         self.assertTrue(str(raised.exception).endswith("\nto-stdout"), str(raised.exception))
 
     def test_env_is_added_to_the_inherited_environment(self) -> None:
@@ -182,14 +183,14 @@ class RunCommandTests(unittest.TestCase):
         # where both name the same variable.
         script = "import os; print(os.environ['ZKC_INHERITED'], os.environ['ZKC_ADDED'], os.environ['ZKC_BOTH'])"
         with unittest.mock.patch.dict(os.environ, {"ZKC_INHERITED": "job", "ZKC_BOTH": "job"}):
-            output = run_command([sys.executable, "-c", script], env={"ZKC_ADDED": "key", "ZKC_BOTH": "key"})
+            output = run_command(python_c(script), env={"ZKC_ADDED": "key", "ZKC_BOTH": "key"})
         self.assertEqual(output, "job key key")
 
     def test_without_env_the_child_sees_only_the_inherited_environment(self) -> None:
         script = "import os; print(os.environ.get('ZKC_INHERITED'), os.environ.get('COSIGN_PRIVATE_KEY'))"
         with unittest.mock.patch.dict(os.environ, {"ZKC_INHERITED": "job"}):
             os.environ.pop("COSIGN_PRIVATE_KEY", None)
-            output = run_command([sys.executable, "-c", script])
+            output = run_command(python_c(script))
         self.assertEqual(output, "job None")
 
 

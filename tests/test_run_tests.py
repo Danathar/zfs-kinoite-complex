@@ -51,6 +51,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import run_tests
+from tests.process_guard import python_c
 
 # A real TestCase, because the unittest fallback below runs what it is given
 # and reports exit code 5 when nothing was collected.
@@ -500,7 +501,7 @@ class RunnerRefusalTests(unittest.TestCase):
             "        print(*argument.names())\n"
         )
         completed = subprocess.run(
-            [sys.executable, "-c", list_options],
+            python_c(list_options),
             capture_output=True,
             text=True,
             check=False,
@@ -567,7 +568,7 @@ class OptionReviewTests(unittest.TestCase):
             "        print(*argument.names())\n"
         )
         completed = subprocess.run(
-            [sys.executable, "-c", list_options],
+            python_c(list_options),
             capture_output=True,
             text=True,
             check=False,
@@ -611,6 +612,16 @@ class UnittestFallbackTests(unittest.TestCase):
 
     def test_a_whole_directory_falls_back(self) -> None:
         self.assertEqual(run_tests.main(["tests"]), 0)
+
+    def test_it_refuses_a_subdirectory_which_would_run_without_the_process_guard(self) -> None:
+        # `unittest discover -s tests/e2e` never imports tests/_guard, so the
+        # suite under it would run with no process guard installed.
+        (self.repo / "tests" / "e2e").mkdir()
+        (self.repo / "tests" / "e2e" / "test_sub.py").write_text(CASE % "Sub")
+        git(self.repo, "add", "tests/e2e/test_sub.py")
+        with patch.object(run_tests, "run_unittest", wraps=run_tests.run_unittest) as fallback:
+            self.assertEqual(run_tests.main(["tests/e2e"]), 2)
+        fallback.assert_called_once()
 
 
 if __name__ == "__main__":

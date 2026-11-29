@@ -31,12 +31,12 @@ import ast
 import json
 import re
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import run_tests
+from tests.process_guard import python_c
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = REPO_ROOT / ".claude" / "settings.json"
@@ -206,7 +206,7 @@ def pytest_table() -> tuple[list[list[str]], str] | None:
         "print(json.dumps([names, parser.optparser.fromfile_prefix_chars or '']))\n"
     )
     completed = subprocess.run(
-        [sys.executable, "-c", program], capture_output=True, text=True, check=False
+        python_c(program), capture_output=True, text=True, check=False
     )
     if completed.returncode != 0:
         return None

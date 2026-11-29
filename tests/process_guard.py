@@ -1,7 +1,7 @@
 """
 Script: tests/process_guard.py
 What: A runtime backstop for the whole test process: no test can start a real container, signing or network tool, or a shell the launcher did not start.
-Doing: Installs an audit hook that looks at every process the test process is about to start (`subprocess.Popen`, `os.system`, `os.exec*`, `os.posix_spawn*`, `os.spawn*`), works out which program would really run, and raises before anything executes. It also puts a directory of refusing stubs for every guarded tool first on the test process's own PATH.
+Doing: Installs an audit hook that looks at every process the test process is about to start (`subprocess.Popen`, `os.system`, `os.exec*`, `os.posix_spawn*`, `pty.spawn`), works out which program would really run, and raises before anything executes. It also puts a directory of refusing stubs for every guarded tool first on the test process's own PATH. Importing this module installs both.
 Why: The static scan in tests/test_bash_launcher.py cannot be made complete: every review finds another spelling (a renamed import, a plain string as argv, `executable=`, `timeout bash`). It also cannot see `ci_tools` code that a test forgot to mock, which would run a real `buildah`, `podman` or `skopeo` with the host PATH. A hook sees the process that is about to start, whatever the test code looks like.
 Goal: Make "a test started a real tool" fail at the moment it would happen, under every way the suite is run, instead of depending on each test's author or reviewer to spot it.
 
@@ -13,12 +13,18 @@ Where it is installed, because the hook has to be in place before any test modul
     entry, so it is the first thing imported. Neither file imports this one by package name,
     because `tests` is not importable under `-I`; each loads it by path under the one name
     `tests.process_guard`, so every importer shares one hook and one set of state.
+  * Any other route, such as `python3 -m unittest tests.test_x`: importing this module installs
+    it, and tests/bash_launcher.py imports it, so a test module that imports the launcher or this
+    module has the hook before its first test runs. tests/run_tests.py refuses its pytest-less
+    fallback over a subdirectory of tests/, because `unittest discover -s tests/e2e` imports no
+    tests/_guard. A test module that imports neither helper and is run on its own by module name
+    is not covered; the tests that start a process check `is_installed()` first and fail.
 
 What the hook refuses, for each process about to start. The program is `executable=` when
 given, else `argv[0]`. A bare name is looked up on the PATH the child will get (its `env=`, else
-this process's), a path is resolved through symlinks, and `env`, `timeout`, `nice`, `stdbuf` and
-`nohup` are looked through to the program they start (`sudo` is a guarded tool, so only a stub of
-it is ever allowed, and the stub is the program):
+this process's), a path is resolved through symlinks, and the wrappers in WRAPPERS (`env`,
+`timeout`, `nice`, `stdbuf`, `nohup`, `setsid`, `ionice`) are looked through to the program they
+start (`sudo` is a guarded tool, so only a stub of it is ever allowed, and the stub is the program):
 
   * A program whose name, or whose resolved file's name, is in GUARDED_TOOLS, unless the file it
     resolves to is inside a stub directory. A stub directory is one the launcher made for a
@@ -28,14 +34,31 @@ it is ever allowed, and the stub is the program):
     names one, which is how a repository script starts a shell with no `bash` in the argv. The
     one exception is the call tests/bash_launcher.py makes, which marks itself with
     `launcher_call` for exactly the bash it found.
+  * A program in UNFOLLOWED (`xargs`, `flock`, `chrt`, `taskset`, `unshare`, `script`,
+    `systemd-run`, `busybox`, `run0`, `pkexec`, `doas`, `su`, `host-spawn`, `flatpak-spawn`,
+    `distrobox-host-exec`), whatever it is given. Each starts another program as another user, on
+    the host outside the toolbox, in a systemd unit, from a command string or its own applets, or
+    from words this hook does not read, so the hook cannot tell what would run.
   * `shell=True` and `os.system`, which start `/bin/sh`. `subprocess.getoutput` and
     `getstatusoutput` are `shell=True`.
   * `sys.executable` (python3 is guarded, and a real one could run `ci_tools/sign_image.py`) unless
     the PATH the child gets resolves every other guarded tool to a stub.
+  * `sys.executable -c CODE` unless CODE begins with CHILD_PROLOGUE, which installs this hook in
+    the child before CODE runs. `python_c` builds that argv. Without it, CODE could start
+    `/usr/bin/podman` by absolute path and nothing would see it.
 
-What it does not do, so no one reads it as more: it cannot see a program a repository script or
-a wrapper outside the list above starts later, and it cannot see an in-process library call.
-None of the guarded tools runs in-process, so the second does not matter here.
+How each way of starting a process reaches the hook. `subprocess`, `os.system`, `os.exec*` and
+`os.posix_spawn*` raise their audit event in this process, before anything starts, so the
+refusal is a ProcessRefused here. `pty.spawn` raises its own `pty.spawn` event before it forks,
+and is refused here too. On Linux `os.spawn*` raises no event of its own: it forks, and the child
+raises `os.exec`, so the refusal happens in the child, which exits 127, and the caller sees an
+exit status of 127 rather than an exception. Nothing ran in either case.
+
+What it does not do, so no one reads it as more: a child Python started with a script or `-m`
+has no hook of its own, so it is covered only by the PATH it gets (a guarded tool it starts by
+name is a stub, one it starts by absolute path is not seen). The hook also cannot see a program a
+repository script starts later, and it cannot see an in-process library call. None of the guarded
+tools runs in-process, so the last does not matter here.
 
 The error is a BaseException, not an Exception, on purpose. Code under test that wraps a
 process start in `except Exception` (and the repository's own tools do) would otherwise turn the
@@ -82,14 +105,43 @@ UNEXPECTED_EXIT = 97
 # tests/test_bash_launcher.py reads this file too.
 SHELLS = frozenset({"bash", "sh", "dash", "zsh", "ksh"})
 
-# Programs that start another program from their arguments. `sudo` is not here: it is guarded, so
-# a real one is refused outright and a stub of it is the program.
-WRAPPERS = frozenset({"env", "timeout", "nice", "stdbuf", "nohup"})
+# Programs that start another program from their arguments, and that the hook looks through.
+# `sudo` is not here: it is guarded, so a real one is refused outright and a stub of it is the
+# program. zfs-aurora-complex looks through `setsid` and `ionice` too.
+WRAPPERS = frozenset({"env", "timeout", "nice", "stdbuf", "nohup", "setsid", "ionice"})
 
-# The audit events that start a process. `subprocess.getoutput`, `os.popen` and `pty.spawn` all
-# end in one of these.
+# Programs that start another program in a way the hook does not follow, refused whatever they
+# are given. `xargs` adds words it reads from stdin, `flock`, `script`, `su` and `busybox` take a
+# command string or an applet, `chrt`, `taskset` and `unshare` take positional values and many
+# options, `systemd-run` starts the program in a unit outside this process, `run0`, `pkexec`,
+# `doas` and `su` start it as another user, and `host-spawn`, `flatpak-spawn` and
+# `distrobox-host-exec` start it on the host, outside the toolbox, with the host's PATH, where no
+# stub is. No test needs any of them, so refusing is cheaper than reading each one's options.
+UNFOLLOWED = frozenset(
+    {
+        "xargs",
+        "flock",
+        "chrt",
+        "taskset",
+        "unshare",
+        "script",
+        "systemd-run",
+        "busybox",
+        "run0",
+        "pkexec",
+        "doas",
+        "su",
+        "host-spawn",
+        "flatpak-spawn",
+        "distrobox-host-exec",
+    }
+)
+
+# The audit events that start a process. `subprocess.getoutput` and `os.popen` end in one of
+# these. `pty.spawn` raises its own event before it forks. `os.spawn*` raises none on Linux; its
+# forked child raises `os.exec`.
 EVENTS = frozenset(
-    {"subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn"}
+    {"subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "pty.spawn"}
 )
 
 # What `os.system` and `shell=True` run.
@@ -115,7 +167,29 @@ _OPTIONS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         frozenset(),
     ),
     "nohup": (frozenset(), frozenset()),
+    "setsid": (frozenset(), frozenset({"-c", "--ctty", "-f", "--fork", "-w", "--wait"})),
+    "ionice": (
+        frozenset(
+            {"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"}
+        ),
+        frozenset({"-t", "--ignore"}),
+    ),
 }
+
+# What a child Python started with `-c` runs before its own code: it loads this file by path
+# under the one name `tests.process_guard`, which installs the hook in the child. The hook
+# refuses `sys.executable -c CODE` unless CODE begins with exactly this.
+_THIS_FILE = str(Path(__file__).resolve())
+CHILD_PROLOGUE = (
+    "import importlib.util as _guard_util, sys as _guard_sys\n"
+    "_guard_spec = _guard_util.spec_from_file_location(\n"
+    f"    'tests.process_guard', {_THIS_FILE!r}\n"
+    ")\n"
+    "_guard_module = _guard_util.module_from_spec(_guard_spec)\n"
+    "_guard_sys.modules['tests.process_guard'] = _guard_module\n"
+    "_guard_spec.loader.exec_module(_guard_module)\n"
+    "del _guard_util, _guard_sys, _guard_spec, _guard_module\n"
+)
 
 
 class ProcessRefused(BaseException):
@@ -137,6 +211,12 @@ def unexpected_stub(tool: str) -> str:
     """The stub for a tool the step under test is not expected to call."""
 
     return f"#!/bin/sh\nprintf 'unexpected %s\\n' '{tool}' >&2\nexit {UNEXPECTED_EXIT}\n"
+
+
+def python_c(code: str, *options: str) -> list[str]:
+    """The argv that runs `code` in a child of this Python with the hook installed there first."""
+
+    return [sys.executable, *options, "-c", CHILD_PROLOGUE + code]
 
 
 def write_refusing_stubs(directory: str | os.PathLike[str]) -> None:
@@ -253,9 +333,9 @@ def _unpack(event: str, args: Sequence[object]) -> tuple[str, list[str], str | N
     elif event in ("os.exec", "os.posix_spawn") and len(args) == 3:
         program, argv, env = args
         cwd = None
-    elif event == "os.spawn" and len(args) == 4:
-        _, program, argv, env = args
-        cwd = None
+    elif event == "pty.spawn" and len(args) == 1:
+        argv = _words(args[0])
+        return (argv[0] if argv else ""), argv, None, None
     else:
         raise ProcessRefused(
             f"the audit event {event} reached the process guard with {len(args)} arguments, a "
@@ -301,6 +381,48 @@ def _is_this_python(resolved: str) -> bool:
     return bool(sys.executable) and resolved == os.path.realpath(sys.executable)
 
 
+def _python_code(argv: Sequence[str]) -> str | None:
+    """The code `python ... -c CODE` runs, or None when it runs a script, a module or nothing."""
+
+    index = 1
+    while index < len(argv):
+        word = argv[index]
+        if word == "--" or word == "-" or not word.startswith("-"):
+            return None
+        if word.startswith("--"):
+            index += 2 if word == "--check-hash-based-pycs" else 1
+            continue
+        letters = word[1:]
+        for position, letter in enumerate(letters):
+            if letter not in "cmWX":
+                continue
+            attached = letters[position + 1 :]
+            if letter == "c":
+                if attached:
+                    return attached
+                return argv[index + 1] if index + 1 < len(argv) else ""
+            if letter == "m":
+                return None
+            if not attached:
+                index += 1
+            break
+        index += 1
+    return None
+
+
+def _python_code_refusal(argv: Sequence[str]) -> str | None:
+    """Why a child Python's `-c` code may not run, or None when it has none or installs the hook."""
+
+    code = _python_code(argv)
+    if code is None or code.startswith(CHILD_PROLOGUE):
+        return None
+    return (
+        "it runs the repository's Python with -c code that does not install the process guard "
+        "first, so a program that code starts by absolute path would not be seen; build the argv "
+        "with process_guard.python_c"
+    )
+
+
 def _python_refusal(env: Mapping[str, str]) -> str | None:
     """Why the repository's Python may not run with `env`, or None when it may."""
 
@@ -319,14 +441,18 @@ def _python_refusal(env: Mapping[str, str]) -> str | None:
 
 
 def _judge(
-    program: str, resolved: str | None, env: Mapping[str, str], launcher_shell: str | None
+    program: str,
+    argv: Sequence[str],
+    resolved: str | None,
+    env: Mapping[str, str],
+    launcher_shell: str | None,
 ) -> str | None:
     """Why `program` may not start, or None when it may. One program, wrappers not looked through."""
 
     if resolved is not None and _in_stub_dir(resolved):
         return None
     if resolved is not None and _is_this_python(resolved):
-        return _python_refusal(env)
+        return _python_refusal(env) or _python_code_refusal(argv)
     names = {os.path.basename(program)}
     if resolved is not None:
         names.add(os.path.basename(resolved))
@@ -341,6 +467,13 @@ def _judge(
         if launcher_shell is not None and resolved == launcher_shell:
             return None
         return "it starts a shell, which only tests/bash_launcher.py may do"
+    unfollowed = sorted(names & UNFOLLOWED)
+    if unfollowed:
+        return (
+            f"{unfollowed[0]} starts another program in a way the guard does not follow (as "
+            "another user, on the host, in a systemd unit, or from words it does not read), so it "
+            "cannot tell what would run"
+        )
     if resolved is not None:
         interpreter = _shebang_shell(resolved)
         if interpreter is not None:
@@ -432,7 +565,7 @@ def _refusal(
 ) -> str | None:
     for _ in range(MAX_WRAPPER_DEPTH):
         resolved = _resolve(program, cwd, env)
-        reason = _judge(program, resolved, env, launcher_shell)
+        reason = _judge(program, argv, resolved, env, launcher_shell)
         if reason is not None:
             return reason
         if resolved is not None and _in_stub_dir(resolved):
@@ -487,8 +620,9 @@ def install() -> None:
     """
     Put the refusing stubs first on this process's PATH and add the audit hook. Idempotent.
 
-    Called from tests/conftest.py and tests/_guard/__init__.py before any test module is
-    imported. An audit hook cannot be removed, so there is no uninstall.
+    Called when this module is imported, and again (doing nothing) from tests/conftest.py and
+    tests/_guard/__init__.py before any test module is imported. An audit hook cannot be
+    removed, so there is no uninstall.
     """
 
     global _installed, _process_stub_dir
@@ -500,7 +634,15 @@ def install() -> None:
     write_refusing_stubs(directory)
     atexit.register(shutil.rmtree, directory, ignore_errors=True)
     _process_stub_dir = directory
-    register_stub_dir(directory)
+    # Not through register_stub_dir: tests/test_bash_launcher.py refuses that name, and
+    # launcher_call, anywhere but tests/bash_launcher.py, and it reads this file too.
+    with _lock:
+        _stub_dirs.add(directory)
     current = os.environ.get("PATH")
     os.environ["PATH"] = f"{directory}{os.pathsep}{current}" if current else directory
     sys.addaudithook(_audit)
+
+
+# Installed on import, so a test module that imports this module or tests/bash_launcher.py has
+# the hook however it is run, `python3 -m unittest tests.test_x` included.
+install()

@@ -50,6 +50,7 @@ from mutation_check import (
     yaml_mutants,
     yaml_tests,
 )
+from tests.process_guard import python_c
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -555,7 +556,7 @@ class CheckHookTests(unittest.TestCase):
             with self.subTest(signal=signal.Signals(number).name):
                 started.unlink(missing_ok=True)
                 self.hook.write_bytes(self.original)
-                process = subprocess.Popen([sys.executable, "-c", child])
+                process = subprocess.Popen(python_c(child))
                 self.addCleanup(process.kill)
                 deadline = time.monotonic() + 30
                 while not started.exists():

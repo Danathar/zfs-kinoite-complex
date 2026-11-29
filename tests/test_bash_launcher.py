@@ -353,6 +353,12 @@ SUBPROCESS_STARTERS = frozenset({"run", "Popen", "call", "check_call", "check_ou
 # The name of the one call that starts bash, a private method of the launcher's sandbox.
 PRIVATE_LAUNCH = "_exec_bash"
 
+# The two calls in tests/process_guard.py that tell its hook to let something through: a stub
+# directory (`register_stub_dir("/usr/bin")` would let every real tool there run) and the
+# launcher's mark (`launcher_call(BASH)` would let `bash -c "/usr/bin/buildah ..."` run). Only
+# tests/bash_launcher.py may use either.
+GUARD_SWITCHES = frozenset({"register_stub_dir", "launcher_call"})
+
 
 def _is_shell_path(value: object) -> bool:
     return isinstance(value, str) and os.path.basename(value) in SHELLS
@@ -529,8 +535,22 @@ def _private_launch_uses(source: str) -> list[str]:
     return found
 
 
+def _guard_switch_uses(source: str) -> list[str]:
+    """Each reference to a call that tells the process guard to let something through."""
+
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        named = node.name if isinstance(node, ast.alias) else _identifier(node)
+        if named in GUARD_SWITCHES:
+            found.append(
+                f"line {getattr(node, 'lineno', 0)}: uses the process guard's {named}, which only "
+                "tests/bash_launcher.py may call"
+            )
+    return found
+
+
 def _launches_outside_the_launcher(source: str) -> list[str]:
-    return _shell_launches(source) + _private_launch_uses(source)
+    return _shell_launches(source) + _private_launch_uses(source) + _guard_switch_uses(source)
 
 
 def _is_the_launcher(path: Path) -> bool:
@@ -615,6 +635,13 @@ class NoOtherShellLauncherTests(unittest.TestCase):
             'bash_launcher.BashSandbox()._exec_bash(["-c", "x"], env={})',
             'from tests.bash_launcher import _exec_bash',
             'run = _exec_bash',
+            # A test telling the process guard to trust a real directory or a real shell.
+            'process_guard.register_stub_dir("/usr/bin")',
+            'register_stub_dir(directory)',
+            'from tests.process_guard import register_stub_dir',
+            'from tests.process_guard import launcher_call as mark',
+            'with process_guard.launcher_call(path):\n    subprocess.run(argv)',
+            'trust = process_guard.register_stub_dir',
         ):
             with self.subTest(source=source):
                 self.assertTrue(_launches_outside_the_launcher(source), "a shell launch went unseen")
@@ -631,6 +658,8 @@ class NoOtherShellLauncherTests(unittest.TestCase):
             'pty.spawn(["true"])': "pty.spawn() starts a process outside the launcher",
             'subprocess.run([sys.executable, "x"], env=os.environ)': "with the host environment",
             'box._exec_bash([])': "reaches the launcher's private _exec_bash",
+            'register_stub_dir("/usr/bin")': "uses the process guard's register_stub_dir",
+            'with launcher_call(path):\n    pass': "uses the process guard's launcher_call",
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
@@ -701,6 +730,9 @@ class NoOtherShellLauncherTests(unittest.TestCase):
         )
         # Its two callers inside the sandbox: `tool_paths` and `run`.
         self.assertEqual(len(_private_launch_uses(source)), 2)
+        # The one file that may tell the process guard to let something through: each name is
+        # imported once and called once.
+        self.assertEqual(len(_guard_switch_uses(source)), 4)
 
 
 if __name__ == "__main__":

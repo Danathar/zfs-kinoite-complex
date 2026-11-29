@@ -40,6 +40,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.bash_launcher import BASH, run_bash
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOC = REPO_ROOT / "docs" / "agent-tasks" / "README.md"
 AI_FIX = REPO_ROOT / ".github" / "workflows" / "ai-fix.yml"
@@ -182,7 +184,7 @@ def _merge_lookup_command() -> str:
 
 
 @unittest.skipIf(shutil.which("git") is None, "git is not installed")
-@unittest.skipIf(shutil.which("bash") is None, "bash is not installed")
+@unittest.skipIf(BASH is None, "bash is not installed")
 class MergeLookupTests(unittest.TestCase):
     """Run the page's git-only lookup on a history shaped like this repository's.
 
@@ -235,14 +237,10 @@ class MergeLookupTests(unittest.TestCase):
 
     def lookup(self, sha: str) -> str:
         command = _merge_lookup_command().replace("<sha>", sha)
-        result = subprocess.run(
-            ["bash", "-c", command],
-            cwd=self.repo,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # The page's one-liner needs git and grep and nothing else; the launcher's PATH is
+        # built from those two, so the env keeps only what git itself reads.
+        env = {name: value for name, value in self.env.items() if name != "PATH"}
+        result = run_bash(["-c", command], utilities=("git", "grep"), cwd=self.repo, env=env)
         return result.stdout.strip()
 
     def assertNames(self, line: str, merge: str) -> None:

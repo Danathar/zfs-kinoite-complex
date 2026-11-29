@@ -22,7 +22,8 @@ The steps' text is executed rather than copied. A renamed or deleted step fails 
 loudly instead of leaving this file asserting nothing.
 
 Nothing here installs a package or touches `/mnt`. `sudo` is a stub that records and returns;
-`podman` and `crun` are stubs; PATH deliberately omits the directories where the real tools live.
+`podman` and `crun` are stubs. Both steps run through tests/bash_launcher.py, whose PATH is a stub
+directory plus the few plain utilities the steps use and nothing else, so no real tool is on it.
 `HOME` is redirected into a temporary directory, so the storage step's `rm -rf` and `ln -s`
 operate only on scratch files.
 
@@ -39,6 +40,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.bash_launcher import BASE_UTILITIES, BashSandbox
+
 try:
     import yaml
 except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
@@ -50,10 +53,10 @@ ACTION_PATH = REPO_ROOT / ".github" / "actions" / "prepare-rechunk-host" / "acti
 INSTALL_STEP = "Update Podman"
 STORAGE_STEP = "Move container storage to the large runner disk"
 
-# PATH must reach the stubs and must NOT reach a real podman or sudo, which live in /usr/bin on a
-# runner. Only the stub directory plus a shell is offered, so an unstubbed privileged call fails
-# with "command not found" instead of running.
-SAFE_PATH = "/usr/bin:/bin"
+# The plain programs the two steps use besides what their stubs need. The launcher's PATH has
+# nothing else on it, so an unstubbed privileged call fails with "command not found" instead of
+# running.
+UTILITIES = (*BASE_UTILITIES, "df", "grep", "head", "id", "ln", "mkdir")
 
 # The relocation target is hard-coded in the step and is not configurable from outside.
 STORAGE_TARGET = "/mnt/containers"
@@ -206,18 +209,11 @@ class PrepareRechunkHostStepTests(unittest.TestCase):
         crun_version: str = "1.24",
         prepare_home=None,
     ) -> Result:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, BashSandbox(
+            stubs={"sudo": SUDO_STUB, "podman": VERSION_STUB, "crun": VERSION_STUB},
+            utilities=UTILITIES,
+        ) as box:
             root = Path(tmp)
-            bindir = root / "bin"
-            bindir.mkdir()
-            for name, text in (
-                ("sudo", SUDO_STUB),
-                ("podman", VERSION_STUB),
-                ("crun", VERSION_STUB),
-            ):
-                stub = bindir / name
-                stub.write_text(text, encoding="utf-8")
-                stub.chmod(0o755)
 
             home = root / "home"
             home.mkdir()
@@ -228,23 +224,13 @@ class PrepareRechunkHostStepTests(unittest.TestCase):
             log.touch()
 
             env = {
-                "PATH": f"{bindir}:{SAFE_PATH}",
                 "HOME": str(home),
                 "STUB_LOG": str(log),
                 "STUB_PODMAN_VERSION": podman_version,
                 "STUB_CRUN_VERSION": crun_version,
             }
 
-            completed = subprocess.run(
-                ["bash", "-c", _step_body(step_name)],
-                env=env,
-                cwd=tmp,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            completed = box.run(["-c", _step_body(step_name)], env=env, cwd=tmp)
             return Result(completed, log.read_text(encoding="utf-8"), home)
 
     # -- the version-matched toolchain -------------------------------------

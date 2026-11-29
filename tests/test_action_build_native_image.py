@@ -21,9 +21,11 @@ symptom is an image that will not upgrade or whose provenance labels cannot be t
 The steps' text is executed rather than copied. A renamed or deleted step, or an input this
 harness does not supply, fails loudly instead of leaving this file asserting nothing.
 
-Nothing here builds a container. `buildah` is a stub and PATH deliberately omits the
-directories where the real tool lives, so a step that stopped being stubbed would fail rather
-than pull from ghcr.io.
+Nothing here builds a container. Every step runs through tests/bash_launcher.py, whose PATH is
+a stub directory plus a few plain utilities and nothing else, so no real container tool is on
+it. `buildah` has its own stub; `podman`, `skopeo`, `cosign` and the rest print
+`unexpected <tool>` and fail, and the stub records which tool ran, so a build that quietly
+moved to another tool fails here rather than pulling from ghcr.io.
 
 PyYAML is not a pytest dependency; CI installs it by name (see .github/workflows/test.yml).
 The import is guarded so the suite still runs under `python3 -m unittest discover -s tests`
@@ -40,6 +42,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.bash_launcher import BASE_UTILITIES, BashSandbox
+
 try:
     import yaml
 except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
@@ -53,12 +57,9 @@ ACTION_PATH = REPO_ROOT / ".github" / "actions" / "build-native-image" / "action
 ANNOUNCE_STEP = "Show pinned akmods cache input"
 BUILD_STEP = "Build image with buildah"
 
-# PATH has to keep /usr/bin and /bin because the steps need coreutils, and a real buildah
-# lives there on a runner or a developer machine. So every container tool is stubbed in a
-# directory placed first on PATH, and `_resolve_container_tools` proves each one resolves to
-# its stub before a step runs. Shells are started with `--norc --noprofile` and no stdin so a
-# developer's `~/.bashrc` cannot reorder PATH and let the real tool through.
-SAFE_PATH = "/usr/bin:/bin"
+# The shell is started by tests/bash_launcher.py, which gives it a PATH of stubs plus the plain
+# utilities in BASE_UTILITIES and proves every container tool resolves to a stub before the
+# step runs. Only buildah is expected to be called; the others fail with `unexpected <tool>`.
 CONTAINER_TOOLS = ("buildah", "podman", "skopeo", "cosign")
 
 # One realistic set of `with:` values, matching what .github/workflows/build.yml passes: the
@@ -96,8 +97,10 @@ FULL_INPUTS = {
 
 # Records argv one argument per line so an empty-valued flag is visible as an empty element
 # rather than vanishing into a joined string, then exits with $STUB_EXIT so a build failure
-# can be modelled.
+# can be modelled. The name it was called by goes to a log of its own, so the argv log keeps
+# only the arguments and a swap to another tool is still visible.
 STUB = r"""#!/bin/sh
+printf '%s\n' "${0##*/}" >> "${STUB_TOOLS}"
 previous=""
 for arg in "$@"; do
   printf '%s\n' "${arg}" >> "${STUB_ARGV}"
@@ -175,31 +178,8 @@ def _step_env(name: str, inputs: dict[str, str]) -> dict[str, str]:
     return resolved
 
 
-def _resolve_container_tools(env: dict[str, str]) -> dict[str, str]:
-    """Where a step's shell would find each container tool, resolved with the step's own env."""
-
-    resolved = subprocess.run(
-        [
-            "bash",
-            "--norc",
-            "--noprofile",
-            "-c",
-            'for tool in "$@"; do printf "%s=%s\\n" "${tool}" "$(command -v "${tool}")"; done',
-            "resolve",
-            *CONTAINER_TOOLS,
-        ],
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    return dict(line.split("=", 1) for line in resolved.stdout.splitlines())
-
-
 class Result:
-    """What a step leaves behind: its exit status, its output, and buildah's exact argv."""
+    """What a step leaves behind: its exit status, its output, buildah's exact argv, and which tools ran."""
 
     def __init__(
         self,
@@ -209,9 +189,11 @@ class Result:
         auth_mode: str | None = None,
         tool_paths: dict[str, str] | None = None,
         stub_dir: str = "",
+        tools: list[str] | None = None,
     ):
         self.tool_paths = tool_paths or {}
         self.stub_dir = stub_dir
+        self.tools = tools or []
         self.auth = auth
         self.auth_mode = auth_mode
         self.returncode = completed.returncode
@@ -244,47 +226,30 @@ class BuildActionStepTests(unittest.TestCase):
         supplied = dict(FULL_INPUTS)
         supplied.update(inputs or {})
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, BashSandbox(
+            stubs={"buildah": STUB}, utilities=BASE_UTILITIES
+        ) as box:
             root = Path(tmp)
-            bindir = root / "bin"
-            bindir.mkdir()
-            for tool in CONTAINER_TOOLS:
-                stub = bindir / tool
-                stub.write_text(STUB, encoding="utf-8")
-                stub.chmod(0o755)
 
             argv_log = root / "argv"
             argv_log.touch()
+            tools_log = root / "tools"
+            tools_log.touch()
             # The build runs in the repository checkout root on a runner, where ./Containerfile
             # exists; the stub never reads it, but the step's `-f ./Containerfile .` should be
             # exercised from a directory shaped like the real one.
             (root / "Containerfile").write_text("FROM scratch\n", encoding="utf-8")
 
             env = {
-                "PATH": f"{bindir}:{SAFE_PATH}",
                 "STUB_ARGV": str(argv_log),
+                "STUB_TOOLS": str(tools_log),
                 "STUB_EXIT": str(stub_exit),
             }
             env.update(_step_env(step_name, supplied))
 
-            # Checked before the step runs so a real tool is never reached to find out.
-            tool_paths = _resolve_container_tools(env)
-            self.assertEqual(
-                tool_paths,
-                {tool: str(bindir / tool) for tool in CONTAINER_TOOLS},
-                "a container tool resolves outside the stub directory; refusing to run the step",
-            )
-
-            completed = subprocess.run(
-                ["bash", "--norc", "--noprofile", "-c", _step_body(step_name)],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            # The launcher proves every container tool resolves to a stub before the step runs.
+            completed = box.run(["-c", _step_body(step_name)], env=env, cwd=tmp)
+            tool_paths = box.tool_paths(box.env(env), CONTAINER_TOOLS)
             recorded = argv_log.read_text(encoding="utf-8").split("\n")
             # A trailing newline from the last recorded argument, not an empty argument.
             if recorded and recorded[-1] == "":
@@ -297,7 +262,8 @@ class BuildActionStepTests(unittest.TestCase):
                 auth_file.read_text(encoding="utf-8") if auth_file.exists() else None,
                 mode_file.read_text(encoding="utf-8").strip() if mode_file.exists() else None,
                 tool_paths,
-                str(bindir),
+                str(box.stub_dir),
+                tools_log.read_text(encoding="utf-8").split(),
             )
 
     # -- the harness itself ------------------------------------------------
@@ -306,9 +272,9 @@ class BuildActionStepTests(unittest.TestCase):
         """
         A unit test must never reach a real container tool.
 
-        A developer's shell startup file can put /usr/bin ahead of the stub directory, and a
-        tool with no stub falls through to the real one. This pins that buildah, podman,
-        skopeo and cosign each resolve to the stub of that name for the build step.
+        The launcher's PATH holds only the stub directory and a few plain utilities, so a tool
+        nobody stubbed is not found rather than found in /usr/bin. This pins that buildah,
+        podman, skopeo and cosign each resolve to the stub of that name for the build step.
         """
 
         result = self._run(BUILD_STEP)
@@ -317,6 +283,37 @@ class BuildActionStepTests(unittest.TestCase):
             result.tool_paths,
             {tool: f"{result.stub_dir}/{tool}" for tool in CONTAINER_TOOLS},
         )
+
+    def test_the_build_runs_buildah_and_no_other_tool(self) -> None:
+        """
+        The tool that builds the image is part of the contract.
+
+        The argv log records arguments only, so a build that moved from `buildah build` to
+        `podman build` would keep every argument assertion below green. The stub logs the name
+        it was called by, and podman, skopeo and cosign are stubs that fail when called.
+        """
+
+        result = self._run(BUILD_STEP)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.tools, ["buildah"])
+        self.assertEqual(result.argv[0], "build")
+
+    def test_a_build_that_moved_to_another_tool_fails(self) -> None:
+        """
+        The tools nobody is meant to call refuse to run, naming themselves.
+
+        Run against a step body edited to call podman, so this proves the harness catches the
+        swap the argv assertions cannot see.
+        """
+
+        with BashSandbox(stubs={"buildah": STUB}, utilities=BASE_UTILITIES) as box:
+            body = _step_body(BUILD_STEP).replace("buildah build", "podman build")
+            self.assertIn("podman build", body)
+            completed = box.run(["-c", body], env=_step_env(BUILD_STEP, FULL_INPUTS))
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("unexpected podman", completed.stderr)
 
     # -- the build contract ------------------------------------------------
 

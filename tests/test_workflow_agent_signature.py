@@ -34,6 +34,8 @@ try:
 except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
     yaml = None
 
+from tests.bash_launcher import BASH, run_bash
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 WORKFLOW_PATH = WORKFLOWS / "agent-signature.yml"
@@ -42,8 +44,9 @@ RULESET = REPO_ROOT / ".github" / "rulesets" / "main.json"
 STEP = "Look for the signature line in the description"
 JOB_NAME = "Check the agent signature line"
 
-# A step with no `shell:` key runs under `bash -e {0}`: no pipefail unless the body sets it.
-GITHUB_BASH = ["bash", "--noprofile", "--norc", "-e"]
+# A step with no `shell:` key runs under `bash -e {0}`: no pipefail unless the body sets it. The
+# launcher puts `--norc --noprofile` in front of this.
+GITHUB_BASH_ARGS = ["-e"]
 
 SIGNATURE = "— hive: agent=quality backend=claude model=claude-opus-5-5"
 # The spelling the Hive writes since 2026-11-18 (hive v5.322.0), as on #604.
@@ -128,7 +131,7 @@ class SameSignatureTestAsTheAuditTests(unittest.TestCase):
 
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
-@unittest.skipIf(shutil.which("bash") is None, "bash is not installed")
+@unittest.skipIf(BASH is None, "bash is not installed")
 @unittest.skipIf(shutil.which("jq") is None, "jq is not installed")
 class SignatureStepTests(unittest.TestCase):
     """Executes the step's shell body with each description."""
@@ -139,12 +142,10 @@ class SignatureStepTests(unittest.TestCase):
         self.body = step["run"]
 
     def _run(self, description: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [*GITHUB_BASH, "-c", self.body],
-            env={"PATH": "/usr/bin:/bin", "PR_BODY": description},
-            capture_output=True,
-            text=True,
-            check=False,
+        return run_bash(
+            [*GITHUB_BASH_ARGS, "-c", self.body],
+            utilities=("jq",),
+            env={"PR_BODY": description},
         )
 
     def assertSigned(self, description: str, signature: str = SIGNATURE) -> None:

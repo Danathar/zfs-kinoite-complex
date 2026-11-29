@@ -18,7 +18,6 @@ import contextlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -41,6 +40,7 @@ from ci_tools.boot_test import (
     write_units,
 )
 from ci_tools.common import CiToolError
+from tests.bash_launcher import BASH, BashSandbox
 
 ALL_PASS = [{"name": name, "status": "pass", "detail": ""} for name, _ in GUEST_CHECKS]
 
@@ -79,29 +79,19 @@ exit 1
 """
 
 
-@unittest.skipIf(shutil.which("bash") is None, "bash is not installed")
+@unittest.skipIf(BASH is None, "bash is not installed")
 class GuestScriptTests(unittest.TestCase):
     """The generated script, run for real, against stub commands."""
 
     def run_script(self, overrides: dict[str, str] | None = None) -> tuple[GuestReport, str]:
-        with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = Path(tmp) / "bin"
-            bin_dir.mkdir()
-            stubs = {"rpm": STUB, "zpool": STUB, "zfs": STUB, "systemctl": STUB, **(overrides or {})}
-            for name, body in stubs.items():
-                stub = bin_dir / name
-                stub.write_text(body, encoding="utf-8")
-                stub.chmod(0o755)
+        stubs = {"rpm": STUB, "zpool": STUB, "zfs": STUB, "systemctl": STUB, **(overrides or {})}
+        # What the script itself runs besides the stubbed tools: the kernel name, the first line
+        # of a result, the module's version file and the bound on a wait. `timeout` is a real
+        # program unless a test stubs it.
+        utilities = ("basename", "cat", "head", "timeout", "uname")
+        with tempfile.TemporaryDirectory() as tmp, BashSandbox(stubs=stubs, utilities=utilities) as box:
             log = Path(tmp) / "calls.log"
-            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STUB_LOG": str(log)}
-            proc = subprocess.run(
-                ["bash", "-c", guest_script()],
-                capture_output=True,
-                text=True,
-                env=env,
-                check=False,
-                timeout=60,
-            )
+            proc = box.run(["-c", guest_script()], env={"STUB_LOG": str(log)})
             return parse_guest_output(proc.stdout), log.read_text(encoding="utf-8")
 
     def test_every_check_reports_and_the_script_finishes(self) -> None:

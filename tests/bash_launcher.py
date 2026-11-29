@@ -1,0 +1,292 @@
+"""
+Script: tests/bash_launcher.py
+What: The one place a unit test starts bash, so no test can reach a real container, signing or network tool by accident.
+Doing: Starts bash by absolute path with --norc --noprofile and stdin from /dev/null, in a fresh environment whose HOME and TMPDIR are temporary directories and whose PATH is a stub directory plus a directory of symlinks to a named handful of plain utilities, then refuses to run anything until every guarded tool resolves inside the stub directory.
+Why: A test that runs a workflow step or a script through a plain `bash` inherits the developer's shell startup files, stdin and PATH. A `~/.bashrc` that puts /usr/bin first, or a tool with no stub that falls through to the real one, lets a unit test run a real `buildah build`, `cosign sign` or `gh` call, and nothing in the test says so.
+Goal: Make "a test reached a real tool" impossible by construction rather than something each test file has to remember, and fail the test before the step runs if it ever would.
+
+How a test uses it:
+
+    with BashSandbox(stubs={"buildah": BUILDAH_STUB}, utilities=BASE_UTILITIES) as box:
+        completed = box.run(["-c", step_body], env={"IMAGE_NAME": "x"}, cwd=tmp)
+
+or, when the test has nothing to say about the sandbox afterwards, `run_bash(...)`.
+
+What the sandbox guarantees, each pinned by tests/test_bash_launcher.py:
+
+  * bash is started by absolute path, so PATH never decides which shell runs.
+  * `--norc --noprofile` are always the first arguments, so a startup file in HOME is never
+    read, whether the shell is interactive, a login shell or told it is on a network socket.
+  * stdin is /dev/null unless the test supplies `input`, so a stdin that is a socket (which
+    some bash builds treat as "a remote shell, read ~/.bashrc") is never inherited.
+  * the environment is built from nothing: PATH, HOME and TMPDIR plus what the test passes.
+    Nothing from os.environ reaches the step.
+  * PATH is the stub directory and a directory of symlinks to the utilities the test names.
+    There is no /usr/bin and no /bin on it, so a tool nobody stubbed is "command not found",
+    never the real one.
+  * every tool in GUARDED_TOOLS has a stub. One the test did not write prints
+    `unexpected <tool>` and exits 97, so a step that starts calling a different tool fails.
+  * before the step runs, every guarded or stubbed tool must resolve inside the stub
+    directory. If one does not, the test fails and the step never starts.
+
+A utility is a plain program the step body or a stub needs (`mktemp`, `base64`, `cat`). Naming
+a real container or network tool as a utility is refused: those are stubbed or absent.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Self
+
+# Where plain utilities are looked for first, so a symlink points at the same program the
+# runner's own /usr/bin would have supplied. The host PATH is the fallback for a program (a
+# toolchain python3, say) that lives elsewhere.
+LOOKUP_PATH = "/usr/bin:/bin"
+
+# Absolute path of bash, or None when this machine has none. Tests that need it skip on None.
+BASH: str | None = None
+_found = shutil.which("bash", path=LOOKUP_PATH) or shutil.which("bash")
+if _found:
+    BASH = os.path.abspath(_found)
+
+# The arguments every launch begins with. tests/test_bash_launcher.py fails if either goes.
+LAUNCH_FLAGS = ("--norc", "--noprofile")
+
+# Every container, signing, registry or privileged tool a step could call. Each one gets a stub
+# in every sandbox: the test's own, or one that fails loudly. `python3` is deliberately not
+# here: where a test needs a real one it names it as a utility, and where it stubs one it
+# passes the stub.
+GUARDED_TOOLS = (
+    "buildah",
+    "podman",
+    "skopeo",
+    "cosign",
+    "docker",
+    "oras",
+    "gh",
+    "sudo",
+    "rpm-ostree",
+    "bootc",
+)
+
+# What the step bodies and the stubs of the build and publish actions need and nothing more.
+BASE_UTILITIES = ("mktemp", "rm", "base64", "cat", "cp", "stat", "basename", "tr")
+
+# What .claude/hooks/gate-git-diff.sh runs besides bash builtins: it reads the tool call with
+# `cat`, parses it with `jq`, resolves operands with `realpath`, asks `git` for the checkout's
+# top level and bounds its own run with `timeout`. The tests that run that hook share this list
+# so it cannot drift.
+GATE_UTILITIES = ("cat", "git", "jq", "realpath", "timeout")
+
+UNEXPECTED_EXIT = 97
+
+
+def unexpected_stub(tool: str) -> str:
+    """The stub for a tool the step under test is not expected to call."""
+
+    return f"#!/bin/sh\nprintf 'unexpected %s\\n' '{tool}' >&2\nexit {UNEXPECTED_EXIT}\n"
+
+
+def _find_program(name: str) -> str | None:
+    found = shutil.which(name, path=LOOKUP_PATH) or shutil.which(name)
+    return os.path.abspath(found) if found else None
+
+
+class BashSandbox:
+    """
+    A stub directory, a utility directory and a HOME, made for one test and removed after it.
+
+    Use it as a context manager. The directories live in a temporary directory of their own,
+    not in the test's working directory, so a test that lists or counts what its working
+    directory holds never sees the sandbox.
+    """
+
+    def __init__(
+        self,
+        *,
+        stubs: Mapping[str, str] | None = None,
+        utilities: Iterable[str] = (),
+        optional_utilities: Iterable[str] = (),
+    ):
+        self._stubs = dict(stubs or {})
+        self._utilities = tuple(dict.fromkeys(utilities))
+        self._optional = tuple(dict.fromkeys(optional_utilities))
+        self._tmp: tempfile.TemporaryDirectory | None = None
+        self.root = Path()
+        self.stub_dir = Path()
+        self.utility_dir = Path()
+        self.home = Path()
+        self.tmpdir = Path()
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def __enter__(self) -> Self:
+        if BASH is None:
+            raise AssertionError("bash is not installed; this test cannot start a shell")
+        refused = sorted((set(self._utilities) | set(self._optional)) & set(GUARDED_TOOLS))
+        if refused:
+            raise AssertionError(
+                f"{refused} are container or network tools; stub them instead of linking the real ones"
+            )
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.stub_dir = self.root / "stubs"
+        self.utility_dir = self.root / "utilities"
+        self.home = self.root / "home"
+        self.tmpdir = self.root / "tmp"
+        for directory in (self.stub_dir, self.utility_dir, self.home, self.tmpdir):
+            directory.mkdir()
+
+        scripts = {tool: unexpected_stub(tool) for tool in GUARDED_TOOLS}
+        scripts.update(self._stubs)
+        for tool, script in scripts.items():
+            path = self.stub_dir / tool
+            path.write_text(script, encoding="utf-8")
+            path.chmod(0o755)
+
+        missing = []
+        for name in self._utilities:
+            program = _find_program(name)
+            if program is None:
+                missing.append(name)
+                continue
+            (self.utility_dir / name).symlink_to(program)
+        if missing:
+            self._tmp.cleanup()
+            raise AssertionError(f"utilities this test needs are not installed: {missing}")
+        for name in self._optional:
+            program = _find_program(name)
+            if program is not None and not (self.utility_dir / name).exists():
+                (self.utility_dir / name).symlink_to(program)
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        if self._tmp is not None:
+            self._tmp.cleanup()
+            self._tmp = None
+
+    # -- what the shell sees -----------------------------------------------
+
+    @property
+    def stubbed_tools(self) -> tuple[str, ...]:
+        """Every tool that must resolve inside the stub directory before a step runs."""
+
+        return tuple(dict.fromkeys((*GUARDED_TOOLS, *self._stubs)))
+
+    def env(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+        """
+        The whole environment of the shell: PATH, HOME and TMPDIR, then `extra`.
+
+        `extra` may replace HOME or TMPDIR, but not PATH: a test that needs another program on
+        the path names it as a utility.
+        """
+
+        extra = dict(extra or {})
+        if "PATH" in extra:
+            raise AssertionError("a test may not set PATH; name the programs it needs as utilities")
+        env = {
+            "PATH": f"{self.stub_dir}:{self.utility_dir}",
+            "HOME": str(self.home),
+            "TMPDIR": str(self.tmpdir),
+        }
+        env.update(extra)
+        return env
+
+    def tool_paths(self, env: Mapping[str, str], tools: Sequence[str] | None = None) -> dict[str, str]:
+        """Where a shell started with `env` would find each tool (empty when it would not)."""
+
+        names = tuple(tools) if tools is not None else self.stubbed_tools
+        resolved = _launch(
+            [
+                "-c",
+                'for tool in "$@"; do printf "%s=%s\\n" "${tool}" "$(command -v "${tool}")"; done',
+                "resolve",
+                *names,
+            ],
+            env=dict(env),
+        )
+        return dict(line.split("=", 1) for line in resolved.stdout.splitlines())
+
+    def assert_stubbed(self, env: Mapping[str, str]) -> dict[str, str]:
+        """Fail unless every guarded or stubbed tool resolves to its file in the stub directory."""
+
+        expected = {tool: str(self.stub_dir / tool) for tool in self.stubbed_tools}
+        found = self.tool_paths(env, self.stubbed_tools)
+        if found != expected:
+            raise AssertionError(
+                "a container or network tool resolves outside the stub directory; refusing to "
+                f"run the step. expected {expected}, found {found}"
+            )
+        return found
+
+    def run(
+        self,
+        args: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
+        input: str | bytes | None = None,
+        timeout: float = 60,
+        text: bool = True,
+    ) -> subprocess.CompletedProcess:
+        """
+        Run bash with `args` after the launch flags, once every guarded tool is proved stubbed.
+
+        `args` is what follows `bash --norc --noprofile`: `["-c", body]`, `["-eo", "pipefail",
+        script]` and so on.
+        """
+
+        full_env = self.env(env)
+        self.assert_stubbed(full_env)
+        return _launch(args, env=full_env, cwd=cwd, input=input, timeout=timeout, text=text)
+
+
+def _launch(
+    args: Sequence[str],
+    *,
+    env: dict[str, str],
+    cwd: str | os.PathLike[str] | None = None,
+    input: str | bytes | None = None,
+    timeout: float = 60,
+    text: bool = True,
+) -> subprocess.CompletedProcess:
+    """The single subprocess call in the test suite that starts bash."""
+
+    if BASH is None:
+        raise AssertionError("bash is not installed; this test cannot start a shell")
+    kwargs: dict = {} if input is None else {"input": input}
+    if input is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    return subprocess.run(
+        [BASH, *LAUNCH_FLAGS, *args],
+        env=env,
+        cwd=None if cwd is None else str(cwd),
+        capture_output=True,
+        text=text,
+        timeout=timeout,
+        check=False,
+        **kwargs,
+    )
+
+
+def run_bash(
+    args: Sequence[str],
+    *,
+    stubs: Mapping[str, str] | None = None,
+    utilities: Iterable[str] = (),
+    optional_utilities: Iterable[str] = (),
+    env: Mapping[str, str] | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    input: str | bytes | None = None,
+    timeout: float = 60,
+    text: bool = True,
+) -> subprocess.CompletedProcess:
+    """One launch in a sandbox the caller has no further use for."""
+
+    with BashSandbox(stubs=stubs, utilities=utilities, optional_utilities=optional_utilities) as box:
+        return box.run(args, env=env, cwd=cwd, input=input, timeout=timeout, text=text)

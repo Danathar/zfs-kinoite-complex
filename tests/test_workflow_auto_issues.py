@@ -32,6 +32,8 @@ try:
 except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
     yaml = None
 
+from tests.bash_launcher import BASH, run_bash
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
 WORKFLOW_PATH = WORKFLOW_DIR / "auto-issues.yml"
@@ -47,14 +49,15 @@ UNWATCHED = {
     ),
 }
 
-GITHUB_BASH = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
+# The launcher puts `--norc --noprofile` in front of these.
+GITHUB_BASH_ARGS = ["-eo", "pipefail"]
 
 REPO = "Danathar/zfs-kinoite-complex"
 TITLE = "Scheduled run failing: Nightly compliance"
 BOT = {"login": "app/github-actions", "is_bot": True}
 HUMAN = {"login": "someone", "is_bot": False}
 
-GH_STUB = """#!/usr/bin/env bash
+GH_STUB = """#!/bin/bash
 n=$(( $(cat "$GH_LOG/count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$GH_LOG/count"
 printf '%s\\n' "$@" > "$GH_LOG/call-$n.argv"
@@ -110,7 +113,7 @@ class WatchedWorkflowsTests(unittest.TestCase):
 
 
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
-@unittest.skipIf(shutil.which("bash") is None, "bash is not installed")
+@unittest.skipIf(BASH is None, "bash is not installed")
 @unittest.skipIf(shutil.which("jq") is None, "jq is not installed")
 class TrackStepTests(unittest.TestCase):
     """Executes the step's shell body against a recording `gh`."""
@@ -129,15 +132,8 @@ class TrackStepTests(unittest.TestCase):
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
         self.log = self.root / "gh-log"
         self.log.mkdir()
-        gh = self.bin / "gh"
-        gh.write_text(GH_STUB, encoding="utf-8")
-        gh.chmod(0o755)
-        # The step finds jq on the runner's PATH; point at the real one here.
-        (self.bin / "jq").symlink_to(shutil.which("jq"))
 
     def _run(
         self,
@@ -151,10 +147,13 @@ class TrackStepTests(unittest.TestCase):
         workflow: str = "Nightly compliance",
     ) -> subprocess.CompletedProcess[str]:
         (self.log / "open-issues.json").write_text(json.dumps(open_issues or []), encoding="utf-8")
-        return subprocess.run(
-            [*GITHUB_BASH, "-c", self.body],
+        # The step finds jq on the runner's PATH; the launcher links the real one in, with the
+        # `cat` the stub reads its fixtures with. `gh` is the recording stub.
+        return run_bash(
+            [*GITHUB_BASH_ARGS, "-c", self.body],
+            stubs={"gh": GH_STUB},
+            utilities=("cat", "jq"),
             env={
-                "PATH": f"{self.bin}:/usr/bin:/bin",
                 "HOME": str(self.root),
                 "GH_LOG": str(self.log),
                 "GH_LIST_RC": str(list_rc),
@@ -169,9 +168,6 @@ class TrackStepTests(unittest.TestCase):
                 "CONCLUSION": conclusion,
                 "RUN_URL": "https://github.com/Danathar/zfs-kinoite-complex/actions/runs/42",
             },
-            capture_output=True,
-            text=True,
-            check=False,
         )
 
     def _calls(self) -> list[list[str]]:

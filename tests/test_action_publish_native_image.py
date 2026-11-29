@@ -21,9 +21,11 @@ the registry, where the only symptom is a signature that does not match what is 
 The steps' text is executed rather than copied. A renamed or deleted step fails the extraction
 loudly instead of leaving this file silently asserting nothing.
 
-Nothing here reaches a registry. `buildah`, `podman` and `skopeo` are stubs; PATH deliberately
-omits the directories where the real tools live, so a step that stopped being stubbed would fail
-rather than talk to ghcr.io. The stub registry is a directory of files mapping a reference to the
+Nothing here reaches a registry. Every step runs through tests/bash_launcher.py, whose PATH is
+a stub directory plus a few plain utilities and nothing else. `buildah`, `podman` and `skopeo`
+each have a stub of their own; `cosign`, `docker`, `oras`, `gh` and the rest print
+`unexpected <tool>` and fail, so a step that stopped being stubbed, or started calling another
+tool, would fail rather than talk to ghcr.io. The stub registry is a directory of files mapping a reference to the
 digest it resolves to, which is enough to tell "copied the digest" from "copied the tag".
 
 PyYAML is not a pytest dependency; CI installs it by name (see .github/workflows/test.yml).
@@ -41,6 +43,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.bash_launcher import BASE_UTILITIES, BashSandbox
+
 try:
     import yaml
 except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
@@ -57,12 +61,9 @@ CONFIRM_STEP = "Confirm the pushed digest"
 SIGN_STEP = "Sign candidate image"
 PROMOTE_STEP = "Point the candidate tag at the signed digest"
 
-# PATH has to keep /usr/bin and /bin because the steps need coreutils, and real container
-# tools live there on a runner or a developer machine. So every container tool is stubbed in a
-# directory placed first on PATH, and `_resolve_container_tools` proves each one resolves to
-# its stub before a step runs. Shells are started with `--norc --noprofile` and no stdin so a
-# developer's `~/.bashrc` cannot reorder PATH and let the real tool through.
-SAFE_PATH = "/usr/bin:/bin"
+# The shell is started by tests/bash_launcher.py, which gives it a PATH of stubs plus the plain
+# utilities in BASE_UTILITIES and proves every container tool resolves to a stub before the
+# step runs. Each step is expected to call one tool; the others fail with `unexpected <tool>`.
 CONTAINER_TOOLS = ("buildah", "podman", "skopeo", "cosign")
 
 REGISTRY = "ghcr.io/danathar"
@@ -81,33 +82,40 @@ REENCODED_DIGEST = "sha256:" + "c" * 64
 REGISTRY_USER = "danathar"
 REGISTRY_PASSWORD = "not-a-real-token-1234"
 
-# Records argv, then answers from $STUB_REGISTRY: one file per reference, holding the digest
-# that reference resolves to. `inspect` prints it (and fails when the reference is absent, as
-# skopeo does); `copy` resolves the source and writes the destination, which is what makes
-# "promoted the signed digest" distinguishable from "promoted whatever the tag points at now".
-# $STUB_COPY_DIGEST overrides the digest a copy lands, standing in for a manifest re-encode.
-STUB = r"""#!/bin/sh
+# Each tool the publish sequence calls has a stub of its own. All of them record the arguments
+# they were called with in $STUB_CALLS and the name they were called by in $STUB_TOOLS, so a step
+# that moved to another tool is visible. `cosign` has no stub here: no step run below signs.
+RECORD_HEAD = r"""#!/bin/sh
 printf '%s\n' "$*" >> "${STUB_CALLS}"
-key() { printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'; }
-tool=$(basename "$0")
-if [ "${tool}" != "skopeo" ]; then
-  # The push step's auth file lives in a directory it deletes on exit, so its
-  # mode and contents can only be read from inside the call it was written for.
-  # `--digestfile` is answered with $STUB_PUSH_DIGEST, the digest a registry
-  # would report having stored.
-  prev=""
-  for arg in "$@"; do
-    if [ "${prev}" = "--authfile" ]; then
-      stat -c '%a' "${arg}" > "${STUB_AUTH}"
-      cat "${arg}" >> "${STUB_AUTH}"
-    fi
-    if [ "${prev}" = "--digestfile" ]; then
-      printf '%s' "${STUB_PUSH_DIGEST}" > "${arg}"
-    fi
-    prev=${arg}
-  done
-  exit 0
-fi
+printf '%s\n' "${0##*/}" >> "${STUB_TOOLS}"
+"""
+
+# `buildah tag` has nothing to answer.
+BUILDAH_STUB = RECORD_HEAD + "exit 0\n"
+
+# The push step's auth file lives in a directory it deletes on exit, so its mode and contents
+# can only be read from inside the call it was written for. `--digestfile` is answered with
+# $STUB_PUSH_DIGEST, the digest a registry would report having stored.
+PODMAN_STUB = RECORD_HEAD + r"""prev=""
+for arg in "$@"; do
+  if [ "${prev}" = "--authfile" ]; then
+    stat -c '%a' "${arg}" > "${STUB_AUTH}"
+    cat "${arg}" >> "${STUB_AUTH}"
+  fi
+  if [ "${prev}" = "--digestfile" ]; then
+    printf '%s' "${STUB_PUSH_DIGEST}" > "${arg}"
+  fi
+  prev=${arg}
+done
+exit 0
+"""
+
+# Answers from $STUB_REGISTRY: one file per reference, holding the digest that reference
+# resolves to. `inspect` prints it (and fails when the reference is absent, as skopeo does);
+# `copy` resolves the source and writes the destination, which is what makes "promoted the
+# signed digest" distinguishable from "promoted whatever the tag points at now".
+# $STUB_COPY_DIGEST overrides the digest a copy lands, standing in for a manifest re-encode.
+SKOPEO_STUB = RECORD_HEAD + r"""key() { printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'; }
 subcmd=$1
 shift
 last=""
@@ -144,6 +152,8 @@ case "${subcmd}" in
 esac
 """
 
+STUBS = {"buildah": BUILDAH_STUB, "podman": PODMAN_STUB, "skopeo": SKOPEO_STUB}
+
 
 def _steps(where: str) -> list[dict]:
     if where == "action":
@@ -176,29 +186,6 @@ def _step_body(name: str, where: str = "action") -> str:
     return body
 
 
-def _resolve_container_tools(env: dict[str, str]) -> dict[str, str]:
-    """Where a step's shell would find each container tool, resolved with the step's own env."""
-
-    resolved = subprocess.run(
-        [
-            "bash",
-            "--norc",
-            "--noprofile",
-            "-c",
-            'for tool in "$@"; do printf "%s=%s\\n" "${tool}" "$(command -v "${tool}")"; done',
-            "resolve",
-            *CONTAINER_TOOLS,
-        ],
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    return dict(line.split("=", 1) for line in resolved.stdout.splitlines())
-
-
 class Result:
     """What a step leaves behind: its exit status, its output, and every tool call it made."""
 
@@ -210,9 +197,11 @@ class Result:
         outputs: str = "",
         tool_paths: dict[str, str] | None = None,
         stub_dir: str = "",
+        tools: list[str] | None = None,
     ):
         self.tool_paths = tool_paths or {}
         self.stub_dir = stub_dir
+        self.tools = tools or []
         self.returncode = completed.returncode
         self.outputs = outputs.splitlines()
         self.stdout = completed.stdout
@@ -244,14 +233,10 @@ class PublishActionStepTests(unittest.TestCase):
         copy_digest: str = "",
         push_digest: str = SIGNED_DIGEST,
     ) -> Result:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, BashSandbox(
+            stubs=STUBS, utilities=BASE_UTILITIES
+        ) as box:
             root = Path(tmp)
-            bindir = root / "bin"
-            bindir.mkdir()
-            for tool in CONTAINER_TOOLS:
-                stub = bindir / tool
-                stub.write_text(STUB, encoding="utf-8")
-                stub.chmod(0o755)
 
             stub_registry = root / "registry"
             stub_registry.mkdir()
@@ -262,12 +247,14 @@ class PublishActionStepTests(unittest.TestCase):
 
             calls = root / "calls"
             calls.touch()
+            tools = root / "tools"
+            tools.touch()
             auth = root / "auth"
             outputs = root / "github_output"
 
             env = {
-                "PATH": f"{bindir}:{SAFE_PATH}",
                 "STUB_CALLS": str(calls),
+                "STUB_TOOLS": str(tools),
                 "STUB_AUTH": str(auth),
                 "STUB_REGISTRY": str(stub_registry),
                 "STUB_COPY_DIGEST": copy_digest,
@@ -287,24 +274,9 @@ class PublishActionStepTests(unittest.TestCase):
                 "IMAGE_DIGEST": SIGNED_DIGEST,
             }
 
-            # Checked before the step runs so a real tool is never reached to find out.
-            tool_paths = _resolve_container_tools(env)
-            self.assertEqual(
-                tool_paths,
-                {tool: str(bindir / tool) for tool in CONTAINER_TOOLS},
-                "a container tool resolves outside the stub directory; refusing to run the step",
-            )
-
-            completed = subprocess.run(
-                ["bash", "--norc", "--noprofile", "-c", _step_body(step_name, where)],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            # The launcher proves every container tool resolves to a stub before the step runs.
+            completed = box.run(["-c", _step_body(step_name, where)], env=env, cwd=tmp)
+            tool_paths = box.tool_paths(box.env(env), CONTAINER_TOOLS)
             recorded = [
                 line
                 for line in calls.read_text(encoding="utf-8").splitlines()
@@ -312,7 +284,15 @@ class PublishActionStepTests(unittest.TestCase):
             ]
             captured = auth.read_text(encoding="utf-8") if auth.exists() else ""
             written = outputs.read_text(encoding="utf-8") if outputs.exists() else ""
-            return Result(completed, recorded, captured, written, tool_paths, str(bindir))
+            return Result(
+                completed,
+                recorded,
+                captured,
+                written,
+                tool_paths,
+                str(box.stub_dir),
+                tools.read_text(encoding="utf-8").split(),
+            )
 
     def _promote(self, **kwargs) -> Result:
         """Promote against a registry that already holds the pushed transient tag."""
@@ -330,9 +310,9 @@ class PublishActionStepTests(unittest.TestCase):
         """
         A unit test must never reach a real container tool.
 
-        A developer's shell startup file can put /usr/bin ahead of the stub directory, and a
-        tool with no stub falls through to the real one. This pins that buildah, podman,
-        skopeo and cosign each resolve to the stub of that name for a publish step.
+        The launcher's PATH holds only the stub directory and a few plain utilities, so a tool
+        nobody stubbed is not found rather than found in /usr/bin. This pins that buildah,
+        podman, skopeo and cosign each resolve to the stub of that name for a publish step.
         """
 
         result = self._run(PUSH_STEP)
@@ -341,6 +321,36 @@ class PublishActionStepTests(unittest.TestCase):
             result.tool_paths,
             {tool: f"{result.stub_dir}/{tool}" for tool in CONTAINER_TOOLS},
         )
+
+    def test_each_step_calls_the_tool_it_is_named_for(self) -> None:
+        """
+        The tool is part of the contract, and the call log records arguments only.
+
+        The retag is buildah's, the push is podman's, and the confirm and promote steps are
+        skopeo's. Moving any of them to another tool would keep the argument assertions green;
+        the stubs log the name they were called by, and the tools nobody is meant to call fail.
+        """
+
+        expected = {
+            RETAG_STEP: ("action", ["buildah"]),
+            PUSH_STEP: ("action", ["podman"]),
+            CONFIRM_STEP: ("build", ["skopeo"]),
+        }
+        for step, (where, tools) in expected.items():
+            with self.subTest(step=step):
+                result = self._run(
+                    step,
+                    where=where,
+                    registry_contents={
+                        f"docker://{REGISTRY}/{IMAGE}:{TRANSIENT_TAG}": SIGNED_DIGEST
+                    },
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.tools, tools)
+
+        promoted = self._promote()
+        self.assertEqual(promoted.returncode, 0, promoted.stderr)
+        self.assertEqual(promoted.tools, ["skopeo", "skopeo"])
 
     def test_the_transient_tag_is_cut_from_the_locally_built_image(self) -> None:
         """

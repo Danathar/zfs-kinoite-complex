@@ -430,16 +430,19 @@ jobs:
             }
 
       # Only two conclusions tell us anything new about OpenZFS/kernel compat:
-      # a classified upstream-compat failure (has_payload is only 'true' when
-      # the akmods build step actually ran and failed) or a clean success. Any
-      # other conclusion leaves the previous badge state untouched.
+      # a classified upstream-compat failure (has_payload is 'true' for any
+      # payload, including a zfs-metadata one from a run whose build never
+      # started; write-akmods-badge renders only the upstream-compat kind) or
+      # a clean success. Any other conclusion leaves the previous badge state
+      # untouched.
       #
       # A gate-skipped scheduled run also reports conclusion 'success' without
       # building anything (see steps.download.outputs.build_ran above), so the
       # 'success' half of this condition requires build_ran too -- otherwise a
       # skipped run could overwrite a real red badge with green. The 'failure'
-      # half does not need it: has_payload can only be 'true' when the akmods
-      # build step actually ran, which build_ran already implies.
+      # half does not need it: a payload of a kind the badge renders
+      # (upstream-compat) can only exist if the akmods build ran. A zfs-metadata
+      # payload exists with build_ran false, and the badge ignores it.
       # write-akmods-badge enforces this same rule internally (see
       # ci_tools/write_akmods_badge.py) so it stays correct even if this
       # condition is ever loosened by mistake.
@@ -530,6 +533,90 @@ jobs:
             git commit -q -m "Update status badges"
             git push origin HEAD:status
           fi
+
+      # The OpenZFS line-move notice is informational, so every step of it runs
+      # after the badges: an API error, a bad manifest or a failed issue call
+      # here must never skip the badge publish above or fail this job. Each step
+      # is `continue-on-error`, so a failure leaves the job green, and the
+      # `rerun-pr-builds` job below still runs after a cleared stop. None of the
+      # steps above carries a condition that depends on these.
+      #
+      # A build-inputs artifact also exists for a run that built but did not
+      # promote, so the notice needs the promote job's own result. The manifest
+      # was unzipped by "Unzip build inputs manifest" above.
+      - name: Check whether this run promoted
+        id: promoted
+        if: ${{ !cancelled() && steps.download.outputs.build_ran == 'true' }}
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.payload.workflow_run.id,
+              filter: 'latest',
+              per_page: 100,
+            });
+            const promote = jobs.find(j => j.name === 'Promote Candidate To Stable');
+            core.setOutput('promoted', promote && promote.conclusion === 'success' ? 'true' : 'false');
+
+      # Input resolution moves to a newer OpenZFS line only when the current one
+      # cannot support the newest Fedora kernel (ci_tools/zfs_release.py,
+      # select_zfs_version), so this asks for no action; it says what a line move
+      # means for pools. The trigger is exact: the manifest records the selected
+      # line (zfs_minor_version) and the line `:latest` ran before this build
+      # (latest_zfs_minor_version), and the notice fires only when the selected
+      # line is newer AND this run's promote-stable job succeeded. The wording
+      # also reads `use_input_lock` and `zfs_version_locked`, so a replay is not
+      # described as an automatic or owner-made move.
+      - name: Decide on the OpenZFS line-move notice
+        id: zfs_line
+        if: ${{ !cancelled() && steps.download.outputs.build_ran == 'true' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          BUILD_INPUTS_PATH: artifacts/build-inputs/build-inputs.json
+          PROMOTED: ${{ steps.promoted.outputs.promoted }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          python3 -m ci_tools.cli zfs-line-notice
+
+      # Matched by title and author, like the other issues here.
+      - name: Open or update the OpenZFS line-move notice
+        if: ${{ !cancelled() && steps.zfs_line.outputs.notify == 'true' }}
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NOTICE_TITLE: ${{ steps.zfs_line.outputs.title }}
+          NOTICE_BODY: ${{ steps.zfs_line.outputs.body }}
+        with:
+          script: |
+            const title = process.env.NOTICE_TITLE;
+            const body = process.env.NOTICE_BODY;
+            const open = (await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 100,
+            })).filter(i => !i.pull_request && i.title === title && i.user.login === 'github-actions[bot]');
+            if (open.length > 0) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: open[0].number,
+                body: body,
+              });
+              core.info(`Updated OpenZFS line-move issue #${open[0].number}`);
+            } else {
+              const created = await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: title,
+                body: body,
+              });
+              core.info(`Opened OpenZFS line-move issue #${created.data.number}`);
+            }
 
   # A pull request's image build checks the shared akmods image that the main
   # build publishes, so while an akmods build stop is open every pull request

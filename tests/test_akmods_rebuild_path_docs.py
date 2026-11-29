@@ -74,11 +74,14 @@ STEP_ITEMS: dict[str, tuple[int, str]] = {
     VERIFY_STEP: (6, "pinned digest carries the resolved ZFS version"),
 }
 
-# Steps the list does not describe, by name, with the reason. Both only run after the
-# rebuild has already failed, to report it; they prepare nothing the image build consumes.
+# Steps the list does not describe, by name, with the reason. The akmods pair only runs after
+# the rebuild has already failed, and the OpenZFS selection pair only after input resolution has;
+# they report that failure and prepare nothing the image build consumes.
 EXEMPT_STEPS = {
     "Classify akmods build failure": "failure reporting, not preparation",
     "Upload akmods failure payload": "failure reporting, not preparation",
+    "Classify OpenZFS release selection failure": "failure reporting, not preparation",
+    "Upload OpenZFS selection failure payload": "failure reporting, not preparation",
 }
 
 

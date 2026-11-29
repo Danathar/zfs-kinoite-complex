@@ -23,6 +23,7 @@
     "ci_tools/write_akmods_badge.py": 42,
     "ci_tools/write_build_inputs_manifest.py": 14,
     "ci_tools/write_last_good_build_badge.py": 38,
+    "ci_tools/zfs_line_notice.py": 50,
     "ci_tools/zfs_release.py": 52,
     "containerfiles/zfs-akmods/install_zfs_from_akmods_cache.py": 123,
     "files/scripts/configure_signing_policy.py": 58,
@@ -53,6 +54,7 @@
     "ci_tools/write_akmods_badge.py": 1,
     "ci_tools/write_build_inputs_manifest.py": 1,
     "ci_tools/write_last_good_build_badge.py": 1,
+    "ci_tools/zfs_line_notice.py": 1,
     "ci_tools/zfs_release.py": 1,
     "containerfiles/zfs-akmods/install_zfs_from_akmods_cache.py": 3,
     "files/scripts/configure_signing_policy.py": 1

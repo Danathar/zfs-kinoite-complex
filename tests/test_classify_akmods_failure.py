@@ -23,13 +23,22 @@ from ci_tools.classify_akmods_failure import (
     FAILURE_KIND_TRANSIENT_NETWORK,
     FAILURE_KIND_UNKNOWN,
     FAILURE_KIND_UPSTREAM_COMPAT,
+    FAILURE_KIND_ZFS_METADATA,
     ZFS_MAX_KERNEL_MISMATCH_PATTERN,
     build_failure_summary,
     build_step_summary_markdown,
     build_sticky_issue_payload,
     classify_log_text,
+    unpinned_openzfs_signing_key,
     write_step_summary,
+    zfs_meta_error_from_log,
     zfs_metadata_from_log,
+)
+from ci_tools.common import CiToolError
+from ci_tools.zfs_release import (
+    fetch_openzfs_meta,
+    resolve_linux_maximum,
+    resolve_linux_minimum,
 )
 
 
@@ -281,6 +290,60 @@ class FailureSummaryTests(unittest.TestCase):
         self.assertIn("known upstream ZFS/kernel compatibility pattern", summary)
 
 
+    def test_an_unpinned_openzfs_signing_key_is_named_and_left_to_the_owner(self) -> None:
+        log = (
+            "Verifying tar.gz signature\n"
+            "gpg: Signature made Tue 01 Dec 2026 10:00:00 UTC\n"
+            "gpg:                using RSA key 0123456789abcdef0123456789abcdef01234567\n"
+            "gpg: Can't check signature: No public key\n"
+            "ZFS tarball signature verification FAILED! See README.md for OpenZFS key updates.\n"
+        )
+        summary = build_failure_summary(
+            failure_kind=FAILURE_KIND_UNKNOWN, kernel_release="7.3.4", log_text=log
+        )
+        self.assertIn("0123456789ABCDEF0123456789ABCDEF01234567", summary)
+        self.assertIn("owner's decision", summary)
+        self.assertIn("Nothing adds a key automatically.", summary)
+
+    def test_the_unpinned_key_is_returned_exactly_and_upper_cased(self) -> None:
+        log = (
+            "gpg:                using RSA key 0123456789abcdef0123456789abcdef01234567\n"
+            "gpg: Can't check signature: No public key\n"
+            "Checksum signature verification FAILED! See README.md for OpenZFS key updates.\n"
+        )
+        self.assertEqual(
+            unpinned_openzfs_signing_key(log), "0123456789ABCDEF0123456789ABCDEF01234567"
+        )
+
+    def test_a_missing_key_with_no_key_named_returns_an_empty_string(self) -> None:
+        log = (
+            "gpg: Can't check signature: No public key\n"
+            "Checksum signature verification FAILED! See README.md for OpenZFS key updates.\n"
+        )
+        self.assertEqual(unpinned_openzfs_signing_key(log), "")
+
+    def test_a_signature_failure_without_a_named_key_still_says_so(self) -> None:
+        log = (
+            "gpg: Can't check signature: No public key\n"
+            "Checksum signature verification FAILED! See README.md for OpenZFS key updates.\n"
+        )
+        summary = build_failure_summary(
+            failure_kind=FAILURE_KIND_UNKNOWN, kernel_release="7.3.4", log_text=log
+        )
+        self.assertIn("(gpg named no key)", summary)
+        self.assertIn("owner's decision", summary)
+
+    def test_a_bad_signature_from_a_pinned_key_is_not_called_an_unpinned_key(self) -> None:
+        log = (
+            "gpg:                using RSA key 0123456789ABCDEF0123456789ABCDEF01234567\n"
+            'gpg: BAD signature from "OpenZFS"\n'
+            "ZFS tarball signature verification FAILED! See README.md for OpenZFS key updates.\n"
+        )
+        summary = build_failure_summary(
+            failure_kind=FAILURE_KIND_UNKNOWN, kernel_release="7.3.4", log_text=log
+        )
+        self.assertNotIn("owner's decision", summary)
+
     def test_transient_network_summary_says_it_is_not_a_compat_problem(self) -> None:
         summary = build_failure_summary(
             failure_kind=FAILURE_KIND_TRANSIENT_NETWORK,
@@ -292,6 +355,147 @@ class FailureSummaryTests(unittest.TestCase):
         self.assertIn("not a kernel or ZFS compatibility problem", summary)
         self.assertIn("Re-run build.yml", summary)
         self.assertNotIn("failing closed", summary)
+
+
+class ZfsMetaErrorTests(unittest.TestCase):
+    """
+    A `META` fetch or parse error in the preflight gate or the resolve step must reach the
+    sticky issue with its own text, and must stay a failure: the classifier only describes it.
+    """
+
+    FETCH_ERROR = (
+        "Failed to fetch OpenZFS META from "
+        "https://api.github.com/repos/openzfs/zfs/contents/META?ref=zfs-2.5.1: "
+        "<urlopen error [Errno -3] Temporary failure in name resolution>"
+    )
+    PARSE_ERROR = "OpenZFS 2.5.1 META has no Linux-Maximum line"
+
+    def test_both_meta_errors_are_their_own_kind(self) -> None:
+        for error in (self.FETCH_ERROR, self.PARSE_ERROR):
+            with self.subTest(error=error):
+                kind, matched = classify_log_text(
+                    f"Resolving inputs\n{error}\n", kernel_release="7.3.1-100.fc45.x86_64"
+                )
+                self.assertEqual(kind, FAILURE_KIND_ZFS_METADATA)
+                self.assertTrue(matched)
+
+    def test_the_pattern_matches_the_messages_the_real_failure_paths_raise(self) -> None:
+        # The strings above are copies. These are raised by `ci_tools/zfs_release.py`
+        # itself, so rewording a message there fails here instead of silencing detection.
+        with patch(
+            "ci_tools.zfs_release.urllib.request.urlopen", side_effect=OSError("name resolution")
+        ), self.assertRaises(CiToolError) as fetch_failure:
+            fetch_openzfs_meta("2.5.1")
+        with self.assertRaises(CiToolError) as maximum_failure:
+            resolve_linux_maximum("2.5.1", meta_fetcher=lambda _version: "Name: zfs\n")
+        with self.assertRaises(CiToolError) as minimum_failure:
+            resolve_linux_minimum("2.5.1", meta_fetcher=lambda _version: "Name: zfs\n")
+
+        for failure in (fetch_failure, maximum_failure, minimum_failure):
+            message = str(failure.exception)
+            with self.subTest(message=message):
+                kind, matched = classify_log_text(f"Resolving inputs\n{message}\n")
+                self.assertEqual(kind, FAILURE_KIND_ZFS_METADATA)
+                self.assertTrue(matched)
+                self.assertEqual(zfs_meta_error_from_log(f"x\n{message}\ny\n"), message)
+
+    def test_a_failed_fetch_is_not_read_as_a_network_outage(self) -> None:
+        # The fetch error quotes the transport's reason, which matches a network pattern.
+        kind, _ = classify_log_text(self.FETCH_ERROR + "\n")
+        self.assertNotEqual(kind, FAILURE_KIND_TRANSIENT_NETWORK)
+
+    def test_a_releases_fetch_error_is_not_a_meta_error(self) -> None:
+        kind, _ = classify_log_text(
+            "Failed to fetch OpenZFS releases from https://api.github.com/x: boom\n"
+        )
+        self.assertEqual(kind, FAILURE_KIND_UNKNOWN)
+
+    def test_a_compile_failure_keeps_its_upstream_compat_kind(self) -> None:
+        kind, _ = classify_log_text(
+            f"{self.PARSE_ERROR}\nerror: implicit declaration of function 'x'\n"
+        )
+        self.assertEqual(kind, FAILURE_KIND_UPSTREAM_COMPAT)
+
+    def test_the_error_line_is_quoted_bounded_and_safe_for_a_code_span(self) -> None:
+        found = zfs_meta_error_from_log("x\n" + self.PARSE_ERROR + "\ny\n")
+        self.assertEqual(found, self.PARSE_ERROR)
+        self.assertEqual(zfs_meta_error_from_log("nothing here"), "")
+        noisy = "Failed to fetch OpenZFS META from u: `rm -rf` " + "a" * 1000
+        line = zfs_meta_error_from_log(noisy)
+        self.assertNotIn("`", line)
+        self.assertEqual(len(line), 300)
+
+    def test_the_payload_carries_the_error_text_and_a_stable_key(self) -> None:
+        for log in (self.FETCH_ERROR, self.PARSE_ERROR):
+            summary = build_failure_summary(
+                failure_kind=FAILURE_KIND_ZFS_METADATA, kernel_release="", log_text=log
+            )
+            self.assertIn(log, summary)
+            self.assertIn("does not guess either way", summary)
+            self.assertIn("fails closed", summary)
+            payload = build_sticky_issue_payload(
+                failure_kind=FAILURE_KIND_ZFS_METADATA,
+                kernel_release="",
+                akmods_upstream_ref="",
+                fedora_version="",
+                run_id="7",
+                run_url="https://github.com/o/r/actions/runs/7",
+                matched_patterns=["p"],
+                summary=summary,
+            )
+            self.assertEqual(payload["title"], "OpenZFS release metadata could not be read")
+            self.assertEqual(payload["key"], "zfs-metadata:unknown-kernel:unknown-ref")
+            self.assertIn(log, payload["body"])
+            self.assertIn("**Failing run:**", payload["body"])
+            self.assertNotIn("Primary kernel", payload["body"])
+            markdown = build_step_summary_markdown(payload)
+            self.assertIn("OpenZFS release selection failure", markdown)
+            self.assertNotIn("Primary kernel", markdown)
+
+    def test_main_writes_the_payload_the_triage_workflow_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            work_dir = Path(temp_dir)
+            log = work_dir / "artifacts" / "zfs-selection.log"
+            log.parent.mkdir()
+            log.write_text(self.PARSE_ERROR + "\n", encoding="utf-8")
+            env = {
+                "AKMODS_FAILURE_LOG": str(log),
+                "AKMODS_FAILURE_PAYLOAD_PATH": "artifacts/akmods-failure.json",
+                "AKMODS_FAILURE_ONLY_KIND": FAILURE_KIND_ZFS_METADATA,
+                "GITHUB_RUN_ID": "9",
+                "GITHUB_REPOSITORY": "Danathar/zfs-kinoite-complex",
+            }
+            with (
+                patch.dict(os.environ, env, clear=True),
+                contextlib.chdir(work_dir),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                script.main()
+            payload = json.loads(
+                (work_dir / "artifacts" / "akmods-failure.json").read_text(encoding="utf-8")
+            )
+        self.assertEqual(payload["failure_kind"], FAILURE_KIND_ZFS_METADATA)
+        self.assertIn(self.PARSE_ERROR, payload["body"])
+
+    def test_a_failure_of_another_kind_writes_no_payload_when_one_kind_is_asked_for(self) -> None:
+        # Any other failure of the gate or resolve step already fails the run and has never
+        # had a sticky issue; this must not start one.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            work_dir = Path(temp_dir)
+            log = work_dir / "zfs-selection.log"
+            log.write_text("Failed to resolve base image digest for x\n", encoding="utf-8")
+            env = {
+                "AKMODS_FAILURE_LOG": str(log),
+                "AKMODS_FAILURE_PAYLOAD_PATH": "artifacts/akmods-failure.json",
+                "AKMODS_FAILURE_ONLY_KIND": FAILURE_KIND_ZFS_METADATA,
+            }
+            with (
+                patch.dict(os.environ, env, clear=True),
+                contextlib.chdir(work_dir),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                script.main()
+            self.assertFalse((work_dir / "artifacts" / "akmods-failure.json").exists())
 
 
 class ZfsMetadataFromLogTests(unittest.TestCase):
@@ -829,7 +1033,12 @@ class FailureKindDocsTests(unittest.TestCase):
         return [value for name, value in vars(script).items() if name.startswith("FAILURE_KIND_")]
 
     def test_the_scan_finds_every_kind_the_classifier_returns(self) -> None:
-        returned = (FAILURE_KIND_UPSTREAM_COMPAT, FAILURE_KIND_TRANSIENT_NETWORK, FAILURE_KIND_UNKNOWN)
+        returned = (
+            FAILURE_KIND_UPSTREAM_COMPAT,
+            FAILURE_KIND_ZFS_METADATA,
+            FAILURE_KIND_TRANSIENT_NETWORK,
+            FAILURE_KIND_UNKNOWN,
+        )
         for kind in returned:
             self.assertIn(kind, self._kinds())
 

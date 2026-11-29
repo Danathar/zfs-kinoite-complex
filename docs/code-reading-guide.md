@@ -118,7 +118,8 @@ Docs-only changes do not trigger image builds.
 23. [`tests/test_write_akmods_badge.py`](../tests/test_write_akmods_badge.py)
 24. [`tests/test_write_build_inputs_manifest.py`](../tests/test_write_build_inputs_manifest.py)
 25. [`tests/test_write_last_good_build_badge.py`](../tests/test_write_last_good_build_badge.py)
-26. [`tests/test_zfs_release.py`](../tests/test_zfs_release.py)
+26. [`tests/test_zfs_line_notice.py`](../tests/test_zfs_line_notice.py)
+27. [`tests/test_zfs_release.py`](../tests/test_zfs_release.py)
 
 #### Running Tests
 

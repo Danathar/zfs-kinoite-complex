@@ -5,9 +5,11 @@ Doing: Compares the current upstream stable-signal digest, and the current
 resolved ZFS patch version, against what is recorded on this repo's latest
 promoted image.
 Why: Scheduled runs should only spend build time when Kinoite stable has
-advanced OR a new OpenZFS patch is available on the configured minor line --
-otherwise a patch release (including a security fix) could sit unbuilt
-indefinitely while the base image itself stayed still.
+advanced OR the OpenZFS release this run would build has changed -- otherwise a
+patch release (including a security fix) could sit unbuilt indefinitely while
+the base image itself stayed still. That release comes from the same selection
+input resolution uses (`ci_tools.zfs_release.select_zfs_version`), so a newer
+OpenZFS line that the upstream kernel needs also builds here.
 Separately, a scheduled run builds when this repository's main branch has a
 commit that changes the image and has never shipped. Merging to main starts a
 push build, and a scheduled run that starts while that build is still running
@@ -32,6 +34,7 @@ from time import monotonic, sleep
 from typing import TypeVar
 
 from ci_tools.common import (
+    REGISTRY_METADATA_TIMEOUT,
     REGISTRY_RETRY_ATTEMPTS,
     REGISTRY_RETRY_DELAY_SECONDS,
     CiToolError,
@@ -56,7 +59,7 @@ from ci_tools.resolve_build_inputs import (
     dated_base_version_key,
     kernel_exceeds_maximum,
 )
-from ci_tools.zfs_release import resolve_latest_zfs_version, resolve_linux_maximum
+from ci_tools.zfs_release import resolve_linux_maximum, select_zfs_version
 
 STABLE_SIGNAL_IMAGE_LABEL = "org.zfs-kinoite-complex.stable-signal-image"
 STABLE_SIGNAL_DIGEST_LABEL = "org.zfs-kinoite-complex.stable-signal-digest"
@@ -102,8 +105,30 @@ MAX_AUDIT_TAGS_INSPECTED = 10
 # take up to `REGISTRY_METADATA_TIMEOUT`, so ten slow inspects alone could
 # outlast the preflight job's `timeout-minutes`. Past this deadline the walk
 # stops and reports the shipped commit as unknown, which builds. The deadline is
-# checked before each read, so the walk ends at most one read past it, still
-# well under the job limit.
+# checked before each read, and every attempt of every read (the tag listing, each
+# inspect and each retry) is given only the time left when that attempt starts,
+# never more than `REGISTRY_METADATA_TIMEOUT` (`_attempt_budget`), so the walk
+# itself never runs past it. The 5s delay before a retry is inside the walk too:
+# no retry starts when its delay would reach the deadline.
+#
+# Worst case for the whole gate, in seconds. Only the walk retries; every other
+# read is a single attempt, so there is nothing else to multiply:
+#
+#   audit-tag walk (tag list, <= 10 inspects, all retries and delays)    300
+#   signal-image inspect                       1 x REGISTRY_METADATA_TIMEOUT 120
+#   `:latest` inspect                          1 x REGISTRY_METADATA_TIMEOUT 120
+#   held-base copy inspect                     1 x REGISTRY_METADATA_TIMEOUT 120
+#   OpenZFS release pages     MAX_RELEASE_PAGES (5) x 30s GitHub call        150
+#   META reads, floor line + 4 newer lines     5 x 30s GitHub call           150
+#   META read for the held skip                1 x 30s GitHub call            30
+#   compare API                                1 x 30s GitHub call            30
+#                                                                     total 1020
+#
+# 1020s is 17 minutes, against the preflight job's 20-minute (1200s)
+# `timeout-minutes` in build.yml. The 180s left over covers checkout, the tool
+# install and up to six more META reads (a selection that tries up to eleven
+# lines). `tests/test_check_stable_signal.py` computes the sum from these
+# constants and fails when it reaches the job limit.
 AUDIT_TAG_WALK_DEADLINE_SECONDS = 300.0
 
 
@@ -112,8 +137,9 @@ class StableSignalDecision:
     """
     Resolved decision and metadata for the scheduled-build gate.
 
-    `zfs_version` is the current newest release the gate resolved on the
-    configured minor line. It is only meaningful for the schedule-event path:
+    `zfs_version` is the OpenZFS release the gate selected
+    (`ci_tools.zfs_release.select_zfs_version`). It is only meaningful for the
+    schedule-event path:
     non-schedule events leave it "" because the actual `zfs-version` image
     label is sourced from the real build's own resolution (see
     `build-zfs-akmods` in `build.yml`), not from this gate, so resolving it
@@ -223,7 +249,7 @@ def is_push_ignored_path(path: str) -> bool:
     return any(_github_glob_regex(pattern).match(path) for pattern in PUSH_PATHS_IGNORE)
 
 
-def _list_repository_tags(repository_ref: str, *, creds: str) -> list[str]:
+def _list_repository_tags(repository_ref: str, *, creds: str, timeout: float) -> list[str]:
     """
     Return every tag in `repository_ref`, through promotion's own lister.
 
@@ -232,26 +258,46 @@ def _list_repository_tags(repository_ref: str, *, creds: str) -> list[str]:
     """
     from ci_tools.promote_stable import list_repository_tags
 
-    return list_repository_tags(repository_ref, creds=creds)
+    return list_repository_tags(repository_ref, creds=creds, timeout=timeout)
 
 
 T = TypeVar("T")
 
 
-def _read_with_retries(read: Callable[[], T], *, deadline: float) -> T:
+def _attempt_budget(deadline: float) -> float:
+    """
+    Return the seconds one registry read may take if it starts now.
+
+    The time left before `deadline`, never more than `REGISTRY_METADATA_TIMEOUT`.
+    Read at the start of every attempt, so a retry that starts late gets only
+    what is left and not the budget its first attempt was given. Raises when
+    nothing is left, which the caller turns into "unknown".
+    """
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise CiToolError("The audit-tag walk reached its deadline")
+    return min(REGISTRY_METADATA_TIMEOUT, remaining)
+
+
+def _read_with_retries(read: Callable[[float], T], *, deadline: float) -> T:
     """
     Run one registry read, retrying a `CiToolError` before giving up.
+
+    `read` is called with the time budget for that one attempt, computed when
+    the attempt starts (`_attempt_budget`), and must not run longer.
 
     One transient registry error would otherwise read as "the shipped commit is
     unknown" and cost a full build and a new image digest for unchanged source.
     A retry only repeats the read: it either returns the registry's answer or
     raises again, and the caller still turns a raise into a build. No retry
-    starts when its delay would run past `deadline`, so retries cannot stretch
-    the walk beyond the bound `AUDIT_TAG_WALK_DEADLINE_SECONDS` sets.
+    starts when its delay would run past `deadline`, and no attempt runs longer
+    than the time left before it, so retries cannot stretch the walk beyond the
+    bound `AUDIT_TAG_WALK_DEADLINE_SECONDS` sets.
     """
     for attempt in range(1, REGISTRY_RETRY_ATTEMPTS):
+        budget = _attempt_budget(deadline)
         try:
-            return read()
+            return read(budget)
         except CiToolError as exc:
             if monotonic() + REGISTRY_RETRY_DELAY_SECONDS >= deadline:
                 raise
@@ -261,7 +307,7 @@ def _read_with_retries(read: Callable[[], T], *, deadline: float) -> T:
                 flush=True,
             )
             sleep(REGISTRY_RETRY_DELAY_SECONDS)
-    return read()
+    return read(_attempt_budget(deadline))
 
 
 def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, creds: str) -> str:
@@ -288,7 +334,8 @@ def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, 
     deadline = monotonic() + AUDIT_TAG_WALK_DEADLINE_SECONDS
     try:
         tags = _read_with_retries(
-            lambda: _list_repository_tags(repository_ref, creds=creds), deadline=deadline
+            lambda budget: _list_repository_tags(repository_ref, creds=creds, timeout=budget),
+            deadline=deadline,
         )
         audit_tags = sorted(
             (tag for tag in tags if STABLE_RE.match(tag)),
@@ -303,7 +350,9 @@ def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, 
                 )
                 return ""
             inspect_json = _read_with_retries(
-                lambda tag=tag: skopeo_inspect_json(f"{repository_ref}:{tag}", creds=creds),
+                lambda budget, tag=tag: (
+                    skopeo_inspect_json(f"{repository_ref}:{tag}", creds=creds, timeout=budget)
+                ),
                 deadline=deadline,
             )
             if str(inspect_json.get("Digest") or "") == latest_digest:
@@ -407,15 +456,21 @@ def evaluate_stable_signal_gate(
     today: date | None = None,
 ) -> StableSignalDecision:
     """
-    Compare upstream stable-signal state, AND the current resolved ZFS patch
-    version, against the last promoted image's labels.
+    Compare upstream stable-signal state, AND the OpenZFS release a build would
+    select now, against the last promoted image's labels.
 
     The upstream stable-signal image is authoritative for base-image cadence.
-    Independently, the newest release on the configured ZFS minor line is
-    authoritative for ZFS cadence: a scheduled run must build when either one
-    has moved, not just when the base image has. Without the ZFS check, a new
-    OpenZFS patch (including a security fix) could sit unbuilt indefinitely as
-    long as Kinoite stable itself did not move.
+    Independently, the selected OpenZFS release is authoritative for ZFS
+    cadence: a scheduled run must build when either one has moved, not just
+    when the base image has. Without the ZFS check, a new OpenZFS patch
+    (including a security fix) could sit unbuilt indefinitely as long as
+    Kinoite stable itself did not move.
+
+    The selection is made before any comparison, from the configured line,
+    the line `:latest` runs, and the kernel of the upstream signal image (never
+    `:latest`'s own kernel, which may be held). So a newer OpenZFS line that
+    the upstream kernel needs builds on `zfs-version-advanced`, and once it has
+    shipped the label equals the selection, so there is no nightly rebuild.
 
     The repo's own `:latest` image is only a provenance source for the last
     promoted values of both signals.
@@ -433,10 +488,26 @@ def evaluate_stable_signal_gate(
             f"Missing digest in skopeo inspect output for {_docker_ref(stable_signal_image)}"
         )
 
-    current_zfs_version = resolve_latest_zfs_version(zfs_minor_version)
+    # The newest upstream base's kernel. The signal image stands in for the
+    # base image: both are the same Kinoite tag in ci/defaults.json.
+    upstream_kernel = str((stable_signal_inspect.get("Labels") or {}).get("ostree.linux") or "")
 
     current_latest = f"ghcr.io/{image_org}/{image_name}:latest"
     current_latest_inspect = skopeo_inspect_json_optional(_docker_ref(current_latest), creds=creds)
+    selection = select_zfs_version(
+        configured_line=zfs_minor_version,
+        latest_zfs_version=str(
+            ((current_latest_inspect or {}).get("Labels") or {}).get(ZFS_VERSION_LABEL) or ""
+        ),
+        kernel_release=upstream_kernel,
+    )
+    current_zfs_version = selection.version
+    if selection.moved:
+        print(
+            f"OpenZFS {selection.floor_line} does not support the upstream kernel "
+            f"{upstream_kernel}; selected OpenZFS {current_zfs_version} on the newer "
+            f"{selection.line} line."
+        )
     if current_latest_inspect is None:
         return StableSignalDecision(
             should_build=True,
@@ -491,9 +562,9 @@ def evaluate_stable_signal_gate(
     # build for, so a rebuild would resolve the same held base again. Skip
     # until the upstream kernel is supported (the hold then lifts) or the held
     # base passes the hold window (the build then runs and fails, as it did
-    # before holds existed). This reads the stable-signal image's kernel, which
-    # stands in for the base image's because both are the same Kinoite tag in
-    # ci/defaults.json.
+    # before holds existed). It asks whether the *selected* release supports the
+    # upstream kernel. A newer line that does was already selected above and
+    # built on `zfs-version-advanced`; this is the second guard.
     #
     # A held `:latest` past the window builds whether or not upstream moved,
     # so the run fails and says so instead of the gate skipping forever.
@@ -536,7 +607,6 @@ def evaluate_stable_signal_gate(
             )
     held_upstream_kernel_unsupported = False
     if previous_signal_digest != stable_signal_digest and previous_kernel_held_from:
-        upstream_kernel = str((stable_signal_inspect.get("Labels") or {}).get("ostree.linux") or "")
         held_upstream_kernel_unsupported = bool(upstream_kernel) and kernel_exceeds_maximum(
             upstream_kernel, resolve_linux_maximum(current_zfs_version)
         )

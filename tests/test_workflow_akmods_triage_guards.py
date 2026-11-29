@@ -47,6 +47,7 @@ CONTEXTS = {
     "steps.download.outputs.build_ran": "build_ran",
     "steps.badge.outputs.updated": "badge_updated",
     "steps.last_good_build.outputs.updated": "last_good_build_updated",
+    "steps.zfs_line.outputs.notify": "zfs_line_notify",
 }
 
 # The repository a run of this repository's own workflows reports as its head.
@@ -63,6 +64,11 @@ def evaluate(expression: str, **scenario: str) -> bool:
     tokens: list[tuple[str, str]] = []
     pos = 0
     text = expression.strip()
+    # `${{ ... }}` is only a wrapper. `!cancelled()` is true for every scenario this file models:
+    # the notice steps' tests below also pin that the call is present.
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    text = text.replace("!cancelled()", "true")
     while pos < len(text):
         match = TOKEN.match(text, pos)
         if not match or match.end() == pos:
@@ -231,6 +237,96 @@ class TriageGuardTests(unittest.TestCase):
             ],
         )
 
+    # The notice steps, in the order the workflow runs them: the last three steps of the job.
+    NOTICE_STEPS = (
+        "Check whether this run promoted",
+        "Decide on the OpenZFS line-move notice",
+        "Open or update the OpenZFS line-move notice",
+    )
+
+    def test_the_openzfs_line_notice_steps_run_only_after_a_real_build(self) -> None:
+        # A gate-skipped run has no build-inputs manifest; the notice steps need one. The step
+        # itself asks whether promote-stable succeeded, so a run whose later job failed after
+        # promotion still announces the move it shipped.
+        for step in self.NOTICE_STEPS[:2]:
+            with self.subTest(step=step):
+                self.check(
+                    self.condition(step),
+                    [
+                        ({"build_ran": "true", "conclusion": "success"}, True),
+                        ({"build_ran": "true", "conclusion": "failure"}, True),
+                        ({"build_ran": "false", "conclusion": "success"}, False),
+                        ({}, False),
+                    ],
+                )
+
+    def test_the_openzfs_line_notice_steps_come_after_everything_that_matters(self) -> None:
+        # The notice is informational. A failed jobs-API call, Python step or issue call in it
+        # must never skip the sticky-issue update, the close on the first green build, the
+        # kernel-held issue or the badges, so those steps all run first, and none of the notice
+        # steps can fail the job (which would also skip the rerun-pr-builds job that needs it).
+        names = [step.get("name") for step in self.job["steps"]]
+        notice = list(self.NOTICE_STEPS)
+        first_notice = min(names.index(name) for name in notice)
+        for earlier in (
+            "Open or update sticky issue on failed run",
+            "Close stale sticky issues on successful run",
+            "Open, refresh or close the kernel-held issue",
+            "Build OpenZFS/kernel badge payload",
+            "Build last-good-build badge payload",
+            "Publish badges to status branch",
+        ):
+            with self.subTest(earlier=earlier):
+                self.assertLess(names.index(earlier), first_notice)
+        self.assertEqual(names[first_notice:], notice, "the notice steps are the last three, in order")
+        for name in notice:
+            with self.subTest(step=name):
+                self.assertIn("!cancelled()", self.condition(name))
+                self.assertIs(self.steps[name].get("continue-on-error"), True)
+
+    def test_no_earlier_step_depends_on_a_notice_step(self) -> None:
+        # Every step before the notice keeps a condition that reads nothing from it, so a
+        # failure in the notice can never skip an earlier-defined step's follow-up.
+        names = [step.get("name") for step in self.job["steps"]]
+        first_notice = min(names.index(name) for name in self.NOTICE_STEPS)
+        for step in self.job["steps"][:first_notice]:
+            with self.subTest(step=step.get("name")):
+                condition = str(step.get("if", ""))
+                self.assertNotIn("steps.promoted", condition)
+                self.assertNotIn("steps.zfs_line", condition)
+
+    def test_the_openzfs_line_notice_is_handed_its_inputs(self) -> None:
+        # Dropping or blanking one of these leaves the notice with no run link, title or body.
+        decide = self.steps["Decide on the OpenZFS line-move notice"]["env"]
+        self.assertEqual(decide["RUN_URL"], "${{ github.event.workflow_run.html_url }}")
+        self.assertEqual(decide["BUILD_INPUTS_PATH"], "artifacts/build-inputs/build-inputs.json")
+        send = self.steps["Open or update the OpenZFS line-move notice"]["env"]
+        self.assertEqual(send["NOTICE_TITLE"], "${{ steps.zfs_line.outputs.title }}")
+        self.assertEqual(send["NOTICE_BODY"], "${{ steps.zfs_line.outputs.body }}")
+
+    def test_the_openzfs_line_notice_is_sent_only_when_the_decision_says_so(self) -> None:
+        self.check(
+            self.condition("Open or update the OpenZFS line-move notice"),
+            [
+                ({"zfs_line_notify": "true"}, True),
+                ({"zfs_line_notify": "false", "build_ran": "true", "conclusion": "success"}, False),
+                ({}, False),
+            ],
+        )
+
+    def test_the_openzfs_line_decision_reads_the_promote_jobs_result(self) -> None:
+        # A build-inputs artifact exists for runs that never promoted, so the
+        # decision must be handed the promote job's own result.
+        decide = self.steps["Decide on the OpenZFS line-move notice"]
+        self.assertEqual(decide["env"]["PROMOTED"], "${{ steps.promoted.outputs.promoted }}")
+        self.assertIn("ci_tools.cli zfs-line-notice", decide["run"])
+        promoted = self.steps["Check whether this run promoted"]["with"]["script"]
+        self.assertIn("listJobsForWorkflowRun", promoted)
+        self.assertIn("'Promote Candidate To Stable'", promoted)
+        self.assertIn("promote.conclusion === 'success'", promoted)
+        build = (REPO_ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        self.assertIn("    name: Promote Candidate To Stable\n", build)
+
     def test_a_sticky_issue_is_opened_only_for_a_failed_run_with_a_payload(self) -> None:
         # The step reads artifacts/akmods-failure.json; a failure in any other step has none.
         self.check(
@@ -318,6 +414,9 @@ class TriageGuardTests(unittest.TestCase):
                 "Open, refresh or close the kernel-held issue",
                 "Build OpenZFS/kernel badge payload",
                 "Publish badges to status branch",
+                "Check whether this run promoted",
+                "Decide on the OpenZFS line-move notice",
+                "Open or update the OpenZFS line-move notice",
             },
             "a step gained or lost an if: guard; add or remove its test above",
         )

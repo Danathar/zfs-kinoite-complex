@@ -12,13 +12,14 @@ answer, and why no coverage number moves because of it.
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from tests.bash_launcher import BashSandbox
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GITHUB_DIR = REPO_ROOT / ".github"
@@ -46,20 +47,23 @@ def _run_cli(
     The environment is built from scratch rather than copied from os.environ:
     a developer machine or a GitHub runner already exports GITHUB_SHA,
     GITHUB_ACTOR and friends, and inheriting them would let a test pass on a
-    value it never set.
+    value it never set. Its PATH is the launcher's, which holds a stub for every
+    container, signing and network tool that fails when called, so a command that
+    starts reaching one stops here instead of running the host's real tool.
     """
 
-    child_env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(REPO_ROOT)}
-    child_env.update(env)
-    return subprocess.run(
-        [sys.executable, "-m", "ci_tools.cli", command],
-        cwd=str(cwd or REPO_ROOT),
-        env=child_env,
-        capture_output=True,
-        text=True,
-        timeout=COMMAND_TIMEOUT_SECONDS,
-        check=False,
-    )
+    with BashSandbox() as box:
+        child_env = box.env({"PYTHONPATH": str(REPO_ROOT)})
+        child_env.update(env)
+        return subprocess.run(
+            [sys.executable, "-m", "ci_tools.cli", command],
+            cwd=str(cwd or REPO_ROOT),
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=COMMAND_TIMEOUT_SECONDS,
+            check=False,
+        )
 
 
 def _parse_github_file(path: Path) -> dict[str, str]:

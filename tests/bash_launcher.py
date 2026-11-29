@@ -28,9 +28,16 @@ What the sandbox guarantees, each pinned by tests/test_bash_launcher.py:
     `unexpected <tool>` and exits 97, so a step that starts calling a different tool fails.
   * before the step runs, every guarded or stubbed tool must resolve inside the stub
     directory. If one does not, the test fails and the step never starts.
+  * the step starts in the sandbox's temporary HOME unless the test names a directory, never
+    in the test process's own working directory, which is the repository checkout.
+  * nothing but the arguments after the launch flags, the environment, the directory, the
+    input and the timeout reaches `subprocess`, and the one call that starts bash is a private
+    method of the sandbox, so a test cannot start bash with an environment of its own.
 
 A utility is a plain program the step body or a stub needs (`mktemp`, `base64`, `cat`). Naming
-a real container or network tool as a utility is refused: those are stubbed or absent.
+a real container or network tool as a utility is refused: those are stubbed. The one exception
+is `python3`, which a test that runs the repository's own Python names as a utility; a test that
+stubs `python3` leaves it out, or names it and passes the stub, and the stub wins.
 """
 
 from __future__ import annotations
@@ -57,10 +64,11 @@ if _found:
 # The arguments every launch begins with. tests/test_bash_launcher.py fails if either goes.
 LAUNCH_FLAGS = ("--norc", "--noprofile")
 
-# Every container, signing, registry or privileged tool a step could call. Each one gets a stub
-# in every sandbox: the test's own, or one that fails loudly. `python3` is deliberately not
-# here: where a test needs a real one it names it as a utility, and where it stubs one it
-# passes the stub.
+# Every container, signing, registry, network or privileged tool a step could call. Each one
+# gets a stub in every sandbox: the test's own, or one that fails loudly. `python3` is on the
+# list because a real one could run `ci_tools/sign_image.py`, which runs `cosign sign`; a test
+# that runs the repository's own Python names it as a utility, and one that stubs it passes the
+# stub. zfs-aurora-complex guards the same twelve tools.
 GUARDED_TOOLS = (
     "buildah",
     "podman",
@@ -72,7 +80,12 @@ GUARDED_TOOLS = (
     "sudo",
     "rpm-ostree",
     "bootc",
+    "curl",
+    "python3",
 )
+
+# The only guarded tool a test may name as a utility and so run for real.
+MAY_BE_REAL = frozenset({"python3"})
 
 # What the step bodies and the stubs of the build and publish actions need and nothing more.
 BASE_UTILITIES = ("mktemp", "rm", "base64", "cat", "cp", "stat", "basename", "tr")
@@ -116,6 +129,7 @@ class BashSandbox:
         self._stubs = dict(stubs or {})
         self._utilities = tuple(dict.fromkeys(utilities))
         self._optional = tuple(dict.fromkeys(optional_utilities))
+        self._real: frozenset[str] = frozenset()
         self._tmp: tempfile.TemporaryDirectory | None = None
         self.root = Path()
         self.stub_dir = Path()
@@ -128,11 +142,14 @@ class BashSandbox:
     def __enter__(self) -> Self:
         if BASH is None:
             raise AssertionError("bash is not installed; this test cannot start a shell")
-        refused = sorted((set(self._utilities) | set(self._optional)) & set(GUARDED_TOOLS))
+        named = set(self._utilities) | set(self._optional)
+        refused = sorted(named & (set(GUARDED_TOOLS) - MAY_BE_REAL))
         if refused:
             raise AssertionError(
                 f"{refused} are container or network tools; stub them instead of linking the real ones"
             )
+        # A guarded tool the test links in for real, and did not also stub, has no stub of its own.
+        self._real = frozenset(named & (MAY_BE_REAL - set(self._stubs)))
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.stub_dir = self.root / "stubs"
@@ -142,7 +159,7 @@ class BashSandbox:
         for directory in (self.stub_dir, self.utility_dir, self.home, self.tmpdir):
             directory.mkdir()
 
-        scripts = {tool: unexpected_stub(tool) for tool in GUARDED_TOOLS}
+        scripts = {tool: unexpected_stub(tool) for tool in GUARDED_TOOLS if tool not in self._real}
         scripts.update(self._stubs)
         for tool, script in scripts.items():
             path = self.stub_dir / tool
@@ -176,7 +193,8 @@ class BashSandbox:
     def stubbed_tools(self) -> tuple[str, ...]:
         """Every tool that must resolve inside the stub directory before a step runs."""
 
-        return tuple(dict.fromkeys((*GUARDED_TOOLS, *self._stubs)))
+        wanted = (*GUARDED_TOOLS, *self._stubs)
+        return tuple(dict.fromkeys(tool for tool in wanted if tool not in self._real))
 
     def env(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
         """
@@ -201,7 +219,7 @@ class BashSandbox:
         """Where a shell started with `env` would find each tool (empty when it would not)."""
 
         names = tuple(tools) if tools is not None else self.stubbed_tools
-        resolved = _launch(
+        resolved = self._exec_bash(
             [
                 "-c",
                 'for tool in "$@"; do printf "%s=%s\\n" "${tool}" "$(command -v "${tool}")"; done',
@@ -209,6 +227,7 @@ class BashSandbox:
                 *names,
             ],
             env=dict(env),
+            cwd=self.home,
         )
         return dict(line.split("=", 1) for line in resolved.stdout.splitlines())
 
@@ -239,39 +258,47 @@ class BashSandbox:
 
         `args` is what follows `bash --norc --noprofile`: `["-c", body]`, `["-eo", "pipefail",
         script]` and so on.
+        The shell starts in `cwd`, or in the sandbox's HOME when the test names none.
         """
 
         full_env = self.env(env)
         self.assert_stubbed(full_env)
-        return _launch(args, env=full_env, cwd=cwd, input=input, timeout=timeout, text=text)
+        return self._exec_bash(args, env=full_env, cwd=cwd, input=input, timeout=timeout, text=text)
 
+    def _exec_bash(
+        self,
+        args: Sequence[str],
+        *,
+        env: dict[str, str],
+        cwd: str | os.PathLike[str] | None = None,
+        input: str | bytes | None = None,
+        timeout: float = 60,
+        text: bool = True,
+    ) -> subprocess.CompletedProcess:
+        """
+        The single subprocess call in the test suite that starts bash.
 
-def _launch(
-    args: Sequence[str],
-    *,
-    env: dict[str, str],
-    cwd: str | os.PathLike[str] | None = None,
-    input: str | bytes | None = None,
-    timeout: float = 60,
-    text: bool = True,
-) -> subprocess.CompletedProcess:
-    """The single subprocess call in the test suite that starts bash."""
+        It is private to the sandbox because it takes any `env`: `run` proves the guarded tools
+        are stubbed under the environment it builds, and a call from outside would skip that.
+        tests/test_bash_launcher.py fails on a reference to it from any other file. The step
+        starts in the sandbox's HOME unless the caller names a directory.
+        """
 
-    if BASH is None:
-        raise AssertionError("bash is not installed; this test cannot start a shell")
-    kwargs: dict = {} if input is None else {"input": input}
-    if input is None:
-        kwargs["stdin"] = subprocess.DEVNULL
-    return subprocess.run(
-        [BASH, *LAUNCH_FLAGS, *args],
-        env=env,
-        cwd=None if cwd is None else str(cwd),
-        capture_output=True,
-        text=text,
-        timeout=timeout,
-        check=False,
-        **kwargs,
-    )
+        if BASH is None:
+            raise AssertionError("bash is not installed; this test cannot start a shell")
+        kwargs: dict = {} if input is None else {"input": input}
+        if input is None:
+            kwargs["stdin"] = subprocess.DEVNULL
+        return subprocess.run(
+            [BASH, *LAUNCH_FLAGS, *args],
+            env=env,
+            cwd=str(self.home if cwd is None else cwd),
+            capture_output=True,
+            text=text,
+            timeout=timeout,
+            check=False,
+            **kwargs,
+        )
 
 
 def run_bash(

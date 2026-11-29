@@ -28,6 +28,7 @@ from ci_tools.sign_image import (
     run_command,
     sign_published_image,
 )
+from tests.bash_launcher import BashSandbox
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "ci_tools" / "sign_image.py"
@@ -236,8 +237,11 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(sorted(imported - set(sys.stdlib_module_names)), [])
 
     def test_it_runs_isolated_from_another_directory_and_refuses_bad_input(self) -> None:
-        env = {"PATH": os.environ.get("PATH", ""), "IMAGE_REPO": REPO, "IMAGE_DIGEST": "latest", "COSIGN_PRIVATE_KEY": "k"}
-        with tempfile.TemporaryDirectory() as tmp:
+        # The launcher's environment, not the host's: its PATH holds a stub for every container
+        # and signing tool that fails when called, so a change that lets this script reach
+        # `cosign sign` here cannot sign anything with the host's real cosign.
+        with tempfile.TemporaryDirectory() as tmp, BashSandbox() as box:
+            env = box.env({"IMAGE_REPO": REPO, "IMAGE_DIGEST": "latest", "COSIGN_PRIVATE_KEY": "k"})
             result = subprocess.run(
                 [sys.executable, "-I", str(SCRIPT)],
                 cwd=tmp,

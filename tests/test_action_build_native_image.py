@@ -495,16 +495,16 @@ class BuildActionStepTests(unittest.TestCase):
         # would have been split at the `;` into a truncated `-t` value and a second command.
         self.assertNotIn("pwned", result.stdout + result.stderr)
 
-    # -- the private held-base copy ----------------------------------------
+    # -- the held-base copy ----------------------------------------
 
     HELD_BASE = f"ghcr.io/danathar/{HELD_BASE_PACKAGE}@sha256:" + "6" * 64
 
-    def test_a_base_that_is_the_private_copy_is_read_with_an_auth_file(self) -> None:
+    def test_a_base_that_is_the_held_base_copy_is_read_with_an_auth_file(self) -> None:
         """
-        The copy package is private, so buildah's `FROM` needs the token, as a file.
+        The copy package is read with the token, so buildah's `FROM` gets it as a file.
 
-        The file is for ghcr.io only, readable by its owner alone, and the token never appears
-        in buildah's argv. The step removes the file when it exits.
+        The file is for the copy's repository only, readable by its owner alone, and the token never
+        appears in buildah's argv. The step removes the file when it exits.
         """
 
         result = self._run(
@@ -547,11 +547,11 @@ class BuildActionStepTests(unittest.TestCase):
                 self.assertNotIn("--authfile", result.argv)
                 self.assertIsNone(result.auth)
 
-    def test_the_private_copy_without_a_credential_fails_instead_of_going_anonymous(self) -> None:
+    def test_the_held_base_copy_without_a_credential_fails_instead_of_going_anonymous(self) -> None:
         result = self._run(BUILD_STEP, inputs={"base_image": self.HELD_BASE})
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.argv, [], "buildah must not run without the credential")
-        self.assertIn("private held-base copy", result.stderr)
+        self.assertIn("held-base copy", result.stderr)
 
     def test_the_copy_package_name_in_the_action_is_the_one_resolution_uses(self) -> None:
         self.assertIn(f'/{HELD_BASE_PACKAGE}"', _step_body(BUILD_STEP))

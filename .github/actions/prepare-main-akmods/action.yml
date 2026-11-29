@@ -37,6 +37,14 @@ inputs:
   registry_token:
     description: Registry token used for shared-cache publishing.
     required: true
+  gate_reason:
+    description: >-
+      The scheduled gate's reason for this run (`needs.preflight.outputs.reason`).
+      The held-base copy step fails the run when it is `kernel-held-copy-missing`
+      but the copy already existed before this run, because the gate's token and
+      this job's token then disagree about a copy that exists.
+    required: false
+    default: ""
 
 outputs:
   version:
@@ -149,7 +157,7 @@ runs:
         # runners share IPs, so without this the ZFS version resolution can
         # fail for reasons unrelated to this repository.
         GITHUB_TOKEN: ${{ inputs.registry_token }}
-        # Read this repository's private held-base copy package, which
+        # Read this repository's held-base copy package, which
         # resolution consults only when no supported upstream base is left.
         # Upstream bases are read anonymously.
         REGISTRY_ACTOR: ${{ inputs.registry_actor }}
@@ -158,7 +166,7 @@ runs:
         python3 -m ci_tools.cli resolve-build-inputs
 
     # A held build keeps this repository's own copy of the held base in the
-    # private zfs-kinoite-complex-held-base package. quay.io deletes a dated
+    # zfs-kinoite-complex-held-base package. quay.io deletes a dated
     # Kinoite tag after four weeks, and a hold may last up to
     # KERNEL_HOLD_MAX_DAYS (ci_tools/resolve_build_inputs.py); later runs resolve
     # the held base from the copy once the original is gone. This runs right
@@ -172,7 +180,10 @@ runs:
     # publish a new :latest every night while the copy never landed. The next
     # run retries, and the gate's kernel-held-copy-missing reason makes sure
     # there is a next run. A base that already is the copy is verified, not
-    # copied onto itself.
+    # copied onto itself. The gate's reason is passed in too: a gate that said
+    # kernel-held-copy-missing while this job's token reads a copy that was
+    # already there fails the run, so the two tokens' disagreement is loud
+    # instead of a nightly rebuild that always passes.
     - name: Keep a copy of the held base image
       if: steps.resolve.outputs.kernel_held_from != ''
       shell: bash
@@ -180,6 +191,7 @@ runs:
         KERNEL_HELD_FROM: ${{ steps.resolve.outputs.kernel_held_from }}
         BASE_IMAGE_NAME: ${{ steps.resolve.outputs.base_image_name }}
         BASE_IMAGE_DIGEST: ${{ steps.resolve.outputs.base_image_digest }}
+        GATE_REASON: ${{ inputs.gate_reason }}
         REGISTRY_ACTOR: ${{ inputs.registry_actor }}
         REGISTRY_TOKEN: ${{ inputs.registry_token }}
       run: |

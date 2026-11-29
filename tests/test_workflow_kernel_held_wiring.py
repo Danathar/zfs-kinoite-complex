@@ -114,11 +114,22 @@ class KernelHeldWiringTests(unittest.TestCase):
                 "KERNEL_HELD_FROM": f"{outputs}kernel_held_from }}}}",
                 "BASE_IMAGE_NAME": f"{outputs}base_image_name }}}}",
                 "BASE_IMAGE_DIGEST": f"{outputs}base_image_digest }}}}",
+                "GATE_REASON": "${{ inputs.gate_reason }}",
                 "REGISTRY_ACTOR": "${{ inputs.registry_actor }}",
                 "REGISTRY_TOKEN": "${{ inputs.registry_token }}",
             },
         )
         self.assertIn("python3 -m ci_tools.cli copy-held-base", copies[0]["run"])
+
+    def test_the_main_job_hands_the_prepare_action_the_gates_reason(self) -> None:
+        # The copy step compares the gate's `kernel-held-copy-missing` with what this job's
+        # token can read; without the reason it cannot tell the two tokens disagree.
+        with_ = step_using(self.jobs["build-zfs-akmods"], PREPARE_USES)["with"]
+        self.assertEqual(with_["gate_reason"], "${{ needs.preflight.outputs.reason }}")
+        self.assertIn("preflight", self.jobs["build-zfs-akmods"]["needs"])
+        inputs = load(PREPARE_ACTION)["inputs"]
+        self.assertEqual(inputs["gate_reason"]["default"], "")
+        self.assertFalse(inputs["gate_reason"]["required"])
 
     def test_the_main_job_hands_the_prepare_action_the_package_write_token(self) -> None:
         job = self.jobs["build-zfs-akmods"]

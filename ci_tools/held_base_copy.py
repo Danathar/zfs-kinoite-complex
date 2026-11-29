@@ -1,18 +1,21 @@
 """
 Script: ci_tools/held_base_copy.py
 What: Keeps this repository's own copy of the Fedora base a held build stands on.
-Doing: Copies the held base by digest into the private `zfs-kinoite-complex-held-base` GHCR
+Doing: Copies the held base by digest into this repository's `zfs-kinoite-complex-held-base` GHCR
 package, tagged with its version label, checks the copy's digest, and answers one question for
 everyone who needs it: can the job's token read this copy?
 Why: quay.io deletes a dated Kinoite tag after four weeks (`quay.expires-after=4w`), while a
 kernel hold may last up to `KERNEL_HOLD_MAX_DAYS`. Without a copy the held base disappears while
 the hold still needs it, and every build after that fails.
 Goal: A held build always has a base it can pull for the whole hold window, with no manual step:
-the package stays private and every read of it uses the job's own token.
+every read of the package uses the job's own token, and nothing depends on the package's visibility
+(a package this repository's workflow creates is public, like the repository).
 
 One existence function, `held_base_copy_exists`, serves the scheduled gate and the main build's
 post-copy check, each with its job's token. They cannot disagree about whether a copy exists,
-so a copy that one of them cannot see fails the run instead of rebuilding every night.
+so a copy that one of them cannot see fails the run instead of rebuilding every night. The main
+build is also told the gate's reason: a gate that said the copy was missing when the main job's
+token reads a copy that was already there fails the run, because the two tokens disagree.
 """
 
 from __future__ import annotations
@@ -36,6 +39,10 @@ from ci_tools.resolve_build_inputs import (
 )
 
 
+# The scheduled gate's reason for a build when it could not confirm the copy is readable.
+GATE_COPY_MISSING_REASON = "kernel-held-copy-missing"
+
+
 def held_base_copy_ref(image_org: str, base_image_pinned: str) -> str:
     """
     Return the copy's `docker://` ref by digest for a pinned base ref, or "" when it has none.
@@ -53,11 +60,10 @@ def held_base_copy_exists(copy_ref: str, *, creds: str) -> bool:
     """
     Return True when `creds` can read the copy, False when it is missing or refused.
 
-    The package is private, so every read uses the job's token. GHCR may answer even an
-    authenticated read of a package that was never created with `denied`, and an anonymous read
-    cannot tell a missing package from a private one, so "missing" and "refused" are one answer
-    here: the copy is not confirmed readable. Any other registry error (rate limit, network)
-    raises, so "could not tell" is never read as "missing".
+    Every read uses the job's token, so it works whether the package is public or private. GHCR
+    may answer even an authenticated read of a package that was never created with `denied`, so
+    "missing" and "refused" are one answer here: the copy is not confirmed readable. Any other
+    registry error (rate limit, network) raises, so "could not tell" is never read as "missing".
     """
     try:
         return skopeo_inspect_json_optional(copy_ref, creds=creds) is not None
@@ -85,7 +91,12 @@ def _existing_copy_tag(tag_ref: str, *, creds: str) -> dict | None:
 
 
 def copy_held_base(
-    *, base_image_name: str, base_image_digest: str, image_org: str, creds: str
+    *,
+    base_image_name: str,
+    base_image_digest: str,
+    image_org: str,
+    creds: str,
+    gate_reason: str = "",
 ) -> str:
     """
     Make sure this repository's copy of one held base exists, and return its ref.
@@ -97,6 +108,11 @@ def copy_held_base(
     the base's version label exactly, the tag resolution looks up. A tag that already holds a
     different digest, or a copy that landed at a different digest, fails the run: nothing here
     overwrites or guesses.
+
+    `gate_reason` is the scheduled gate's reason for this run. When it is `kernel-held-copy-missing`
+    but this job's token already read the copy before this run made anything, the gate's read token
+    and this job's token disagree about a copy that exists: the run fails here, naming the package,
+    instead of the gate saying "missing" every night while each rebuild passes.
 
     Last, `held_base_copy_exists` is asked about the copy by digest with the same token kind the
     scheduled gate uses. If it cannot see the copy, the run fails here, loudly, instead of the
@@ -120,6 +136,7 @@ def copy_held_base(
                 f"returned {'nothing' if verified is None else verified.get('Digest')!r}."
             )
         print(f"Held base is already the copy {copy_ref}; verified, not copied.")
+        existed_before_this_run = True
     else:
         source_ref = f"docker://{base_image_name}@{base_image_digest}"
         labels = skopeo_inspect_json(source_ref).get("Labels") or {}
@@ -133,6 +150,7 @@ def copy_held_base(
 
         tag_ref = f"docker://{repository}:{version}"
         existing = _existing_copy_tag(tag_ref, creds=creds)
+        existed_before_this_run = existing is not None
         if existing is None:
             skopeo_copy(
                 source_ref,
@@ -151,6 +169,16 @@ def copy_held_base(
                 f"Held base copy digest mismatch: {tag_ref} resolves to "
                 f"{copied_digest or 'no digest'}, expected {base_image_digest} from {source_ref}."
             )
+
+    if gate_reason == GATE_COPY_MISSING_REASON and existed_before_this_run:
+        raise CiToolError(
+            f"The scheduled gate reported {GATE_COPY_MISSING_REASON}, but the held base copy "
+            f"{copy_ref} in the {repository} package already existed before this run: this job's "
+            "write token read it. The gate reads with its own read token (REGISTRY_TOKEN in the "
+            "preflight job) and could not, so it would see no copy and rebuild every night while "
+            "each run passed. Check that the package is linked to this repository and readable "
+            "by this repository's workflows with packages: read."
+        )
 
     if not held_base_copy_exists(copy_ref, creds=creds):
         raise CiToolError(
@@ -173,6 +201,7 @@ def main() -> None:
         base_image_digest=require_env("BASE_IMAGE_DIGEST"),
         image_org=normalize_owner(require_env("GITHUB_REPOSITORY_OWNER")),
         creds=registry_creds_from_env(required=True),
+        gate_reason=optional_env("GATE_REASON"),
     )
 
 

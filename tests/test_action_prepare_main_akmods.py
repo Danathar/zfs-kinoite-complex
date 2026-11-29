@@ -110,6 +110,7 @@ INPUTS = {
     "allow_cache_rebuild": "true",
     "registry_actor": "danathar",
     "registry_token": "ghp-test-token",
+    "gate_reason": "kernel-held-copy-missing",
 }
 
 # What the `resolve` step would have published by the time the later steps run. The ZFS values are
@@ -928,11 +929,11 @@ class StepWiringTests(unittest.TestCase):
         env = _run_step("Resolve build inputs for this run").only_call.env
         self.assertEqual(env["GITHUB_TOKEN"], INPUTS["registry_token"])
 
-    def test_the_input_resolution_step_can_read_the_private_held_base_copies(self) -> None:
+    def test_the_input_resolution_step_can_read_the_held_base_copies(self) -> None:
         """
-        Resolution reads the private copy package with the job's own token.
+        Resolution reads the copy package with the job's own token.
 
-        Without both halves of the login the package cannot be listed, and a hold that has
+        Without both halves of the login the copy cannot be read, and a hold that has
         outlived its upstream base would fail with the package unreadable.
         """
 

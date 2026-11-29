@@ -119,7 +119,7 @@ It returns one of:
 | `current-latest-missing-zfs-version-label` | `:latest` exists but predates the `zfs-version` label | yes |
 | `not-schedule-event` | push or manual run; the gate is bypassed entirely | yes |
 | `kernel-held-past-hold-window` | `:latest` is held and its base is older than the 90-day hold window (`KERNEL_HOLD_MAX_DAYS`, or its base version cannot be read), so the run builds whether or not upstream moved, and fails if there is still no supported base | yes |
-| `kernel-held-copy-missing` | `:latest` is held inside the hold window, but this repository's copy of its base (the digest in `org.zfs-kinoite-complex.base-image`, in the private `zfs-kinoite-complex-held-base` package) is not confirmed readable with the job's token (missing, `denied`, 401 or 403), so the run builds and that build makes the copy | yes |
+| `kernel-held-copy-missing` | `:latest` is held inside the hold window, but this repository's copy of its base (the digest in `org.zfs-kinoite-complex.base-image`, in the `zfs-kinoite-complex-held-base` package) is not confirmed readable with the job's token (missing, `denied`, 401 or 403), so the run builds and that build makes the copy | yes |
 | `unshipped-commits` | no other reason built, but main has a commit since the one `:latest` was built from that changes a path outside `on.push.paths-ignore`, so the run builds it even while `:latest` is held | yes |
 | `unshipped-commits-source-unknown` | the commit `:latest` was built from cannot be told: `:latest` has no digest, the registry lookup of its audit tags failed, no `stable-*` audit tag among the newest ten shares its digest, or the walk over those tags passed its 300-second deadline. The shipped commit is matched by the 7-character SHA prefix in the audit tag. This keeps building every scheduled run until one build promotes | yes |
 | `unshipped-commits-compare-failed` | the GitHub compare call failed (including a 404 after a force-push, and a connection dropped mid-response) or returned a payload the gate cannot read | yes |
@@ -202,7 +202,7 @@ The `main` workflow now wraps that whole preparation path in one local action:
 
 That action does six things in one place:
 
-1. resolve and record build inputs, and, when the run is held on an older base, keep a private copy of that base before anything is compiled
+1. resolve and record build inputs, and, when the run is held on an older base, keep a copy of that base before anything is compiled
 2. upload the build-input manifest
 3. verify whether the shared akmods cache can be reused
 4. rebuild and republish the shared cache only when required
@@ -224,7 +224,7 @@ tags (`44.20261110.0`) of the same Fedora release, no older than
 whose kernel OpenZFS supports (`resolve_build_inputs.find_held_base`). The
 newest supported upstream tag wins while one remains, and a tag dated after today
 is ignored, upstream or copy. Only when none qualifies is this repository's own
-copy of an earlier held base used, in the private `zfs-kinoite-complex-held-base`
+copy of an earlier held base used, in the `zfs-kinoite-complex-held-base`
 GHCR package. That order is also the newest base by date: quay.io expires dated
 tags oldest first, so while any supported upstream tag remains it is at least as
 new as every copy, and promotion's `refuse_held_base_older_than_latest` is never
@@ -252,9 +252,8 @@ is missing, unsigned or unverifiable, records no base digest, or its base has no
 copy that qualifies, the run fails and says which. One case fails by design: a
 copy exists, but `:latest` was never built on it, for example because the held
 build that made it failed before promotion and quay.io then deleted the held tag.
-That copy is not trusted, and the run fails until a build reaches `:latest`. It
-takes four weeks of held builds that never reached `:latest` to get there, because
-every scheduled run in that time builds on the upstream tag again.
+That copy is not trusted, and the run fails. In that state no held build can reach
+`:latest`, so it clears when the hold lifts.
 
 The copy exists because quay.io deletes a dated Kinoite tag after four weeks
 (`quay.expires-after=4w`), and a hold may last longer. Every held main build
@@ -273,7 +272,10 @@ its base is not confirmed readable, the scheduled gate builds with
 `kernel-held-copy-missing` instead of skipping, so a hold cannot sit out the four
 weeks without a copy.
 
-The package stays private, and nobody has to make anything public. Every read of
+Nothing depends on the package's visibility: a package this repository's workflow creates is
+public, like the repository, and the copy is a byte-for-byte copy of Fedora's public image.
+Trust comes from the digest in the signed `:latest`, not from who can read the package, and
+nobody has to change the package's visibility. Every read of
 a copy uses the job's own token (`REGISTRY_ACTOR` and `REGISTRY_TOKEN`): the read
 of `:latest` and the inspect and `podman pull` of the copy in resolution, buildah's `FROM` in
 `build-native-image`, the gate's existence check and pull request validation.
@@ -290,7 +292,10 @@ never skips or raises on it. The copy step ends by asking
 `held_base_copy_exists`, the same function the gate calls, with the same kind of
 token, and fails the run loudly if it cannot see the copy. Otherwise the gate
 could keep seeing "missing" while the main job saw "present", and every night
-would rebuild and look green. After a successful copy the next scheduled run
+would rebuild and look green. The copy step is also handed the gate's reason
+(`GATE_REASON`): when the gate said `kernel-held-copy-missing` but this job's token
+read a copy that already existed before the run, the two tokens disagree, and the run
+fails naming the package. After a successful copy the next scheduled run
 skips. When resolution does need a copy and cannot read it, it fails and names
 the package and the token. A pull request from a fork has no package token, so
 it cannot read the copy; that matters only once no supported upstream base is

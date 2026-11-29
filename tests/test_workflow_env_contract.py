@@ -327,7 +327,7 @@ class WorkflowEnvContractTests(unittest.TestCase):
                 "copy-held-base",
                 "prepare-validation-build",
                 "promote-stable",
-                # Optional here: the private held-base copy is read only when no supported
+                # Optional here: the held-base copy is read only when no supported
                 # upstream base is left.
                 "resolve-build-inputs",
                 "write-last-good-build-badge",

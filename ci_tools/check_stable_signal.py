@@ -40,7 +40,11 @@ from ci_tools.common import (
     skopeo_inspect_json_optional,
     write_github_outputs,
 )
-from ci_tools.held_base_copy import held_base_copy_exists, held_base_copy_ref
+from ci_tools.held_base_copy import (
+    GATE_COPY_MISSING_REASON,
+    held_base_copy_exists,
+    held_base_copy_ref,
+)
 from ci_tools.prune_registry import STABLE_RE
 from ci_tools.resolve_build_inputs import (
     BASE_VERSION_LABEL,
@@ -451,7 +455,7 @@ def evaluate_stable_signal_gate(
     # that build makes the copy (`ci_tools/held_base_copy.py`). Without this, a
     # hold that began while the copy could not be made would skip every night
     # below and never get one, and would fail once quay.io deletes the held tag
-    # after four weeks. The copy package is private, so this asks with this
+    # after four weeks. The copy is read with a token, so this asks with this
     # job's token. "Missing", `denied`, 401 and 403 are all "not confirmed
     # readable": they build, never skip and never raise. The main build's
     # post-copy check asks the same function with the same kind of token, so a
@@ -473,7 +477,7 @@ def evaluate_stable_signal_gate(
         if not copy_ref or not held_base_copy_exists(copy_ref, creds=creds):
             return StableSignalDecision(
                 should_build=True,
-                reason="kernel-held-copy-missing",
+                reason=GATE_COPY_MISSING_REASON,
                 stable_signal_ref=stable_signal_image,
                 stable_signal_digest=stable_signal_digest,
                 zfs_version=current_zfs_version,

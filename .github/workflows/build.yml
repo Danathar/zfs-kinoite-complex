@@ -205,6 +205,7 @@ jobs:
           rebuild_akmods: ${{ github.event_name == 'schedule' || github.event.inputs.rebuild_akmods == 'true' }}
           registry_actor: ${{ github.actor }}
           registry_token: ${{ github.token }}
+          gate_reason: ${{ needs.preflight.outputs.reason }}
 
   sign-akmods-cache:
     name: Sign Shared ZFS Akmods Cache
@@ -374,7 +375,7 @@ jobs:
           kernel_held_from: ${{ needs.build-zfs-akmods.outputs.kernel_held_from }}
           image_repo: ghcr.io/${{ steps.registry.outputs.image_org }}/${{ steps.defaults.outputs.image_name }}
           signing_key_filename: ${{ steps.defaults.outputs.image_name }}.pub
-          # Reads the base when it is this repository's private held-base copy.
+          # Reads the base when it is this repository's held-base copy.
           registry_username: ${{ github.actor }}
           registry_password: ${{ github.token }}
 

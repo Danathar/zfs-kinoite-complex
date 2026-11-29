@@ -320,8 +320,8 @@ Every file in `.github/workflows/` has an entry here.
 - **First:** nothing to fix. Do not pin, patch or relabel anything to end the
   hold. Check whether OpenZFS has a release whose `Linux-Maximum` covers the
   newer kernel; until it does, the hold is correct. There is no manual step for
-  the copy of the held base: the `zfs-kinoite-complex-held-base` package stays
-  private and builds read it with their own token. If a build fails naming that
+  the copy of the held base: the `zfs-kinoite-complex-held-base` package is
+  read by builds with their own token, whatever its visibility. If a build fails naming that
   package and the token, the copy could not be read: check that the package is
   linked to this repository and readable by its workflows. A build that says it
   cannot trust a held base copy could not verify `:latest`'s cosign signature or

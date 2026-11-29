@@ -315,8 +315,9 @@ def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, 
                     f"{AUDIT_TAG_WALK_DEADLINE_SECONDS:.0f}s"
                 )
                 return ""
+            budget = min(REGISTRY_METADATA_TIMEOUT, deadline - now)
             inspect_json = _read_with_retries(
-                lambda tag=tag, budget=min(REGISTRY_METADATA_TIMEOUT, deadline - now): (
+                lambda tag=tag, budget=budget: (
                     skopeo_inspect_json(f"{repository_ref}:{tag}", creds=creds, timeout=budget)
                 ),
                 deadline=deadline,

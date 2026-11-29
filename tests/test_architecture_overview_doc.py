@@ -55,6 +55,7 @@ from ci_tools.check_stable_signal import (
     evaluate_stable_signal_gate,
 )
 from ci_tools.common import CiToolError
+from ci_tools.held_base_copy import GATE_COPY_MISSING_REASON
 from ci_tools.pin_akmods_cache import akmods_cache_image_tag, pin_akmods_cache_image
 from ci_tools.promote_stable import main as promote_main
 from ci_tools.tagging_context import build_candidate_tag
@@ -211,12 +212,12 @@ def run_gate(
     `latest` is the inspect payload for this repo's own `:latest`, or an
     exception to raise for it. The upstream signal image always answers with
     `signal_digest`, so a scenario only has to say what is different about the
-    promoted image it is compared against. `copy` is this repository's private
-    copy of the held base, which only the job's token can read: "readable",
+    promoted image it is compared against. `copy` is this repository's copy of
+    the held base, which the job's token reads: "readable",
     "missing" (the registry's "manifest unknown"), "denied" (a refusal even
     with the token, as GHCR may answer a package that was never created) or
     "other-error" (a registry failure that is neither). A read without the
-    token fails the test: the package is private. `shipped_commit` is what the
+    token fails the test: every read of the copy uses the token. `shipped_commit` is what the
     audit-tag walk finds for `:latest` ("" for none), and `comparison` is the
     GitHub compare API's answer (an exception to raise for it); with the
     default `shipped_commit` the gate never calls the API, and a call with no
@@ -242,7 +243,7 @@ def run_gate(
             return latest
         if image_ref == HELD_BASE_COPY_REF:
             if creds is None:
-                raise AssertionError("the private copy was read without the job's token")
+                raise AssertionError("the copy was read without the job's token")
             if copy == "missing":
                 raise CiToolError("manifest unknown")
             if copy == "denied":
@@ -352,6 +353,9 @@ class ScheduledBuildGateTableTests(unittest.TestCase):
         implemented = set(re.findall(r'reason="([a-z0-9-]+)"', source)) | set(
             re.findall(r'return "(unshipped-commits[a-z0-9-]*)"', source)
         )
+        # The held-copy reason is a constant shared with `ci_tools/held_base_copy.py`.
+        if "reason=GATE_COPY_MISSING_REASON" in source:
+            implemented.add(GATE_COPY_MISSING_REASON)
         self.assertEqual(documented, implemented)
 
     def test_every_documented_reason_has_a_scenario(self) -> None:
@@ -484,7 +488,7 @@ class ScheduledBuildGateTableTests(unittest.TestCase):
         registry = {"copy": False}
 
         def optional(ref: str, *, creds: str | None = None):
-            self.assertIsNotNone(creds, "the private copy was read without the job's token")
+            self.assertIsNotNone(creds, "the copy was read without the job's token")
             if ref.endswith(f":{HELD_BASE_VERSION}"):
                 return {"Digest": HELD_BASE_DIGEST} if registry["copy"] else None
             self.assertEqual(ref, HELD_BASE_COPY_REF)
@@ -534,6 +538,17 @@ class ScheduledBuildGateTableTests(unittest.TestCase):
         decision = run_gate(held, copy="missing")
         self.assertEqual(decision.reason, "kernel-held-copy-missing")
         self.assertTrue(decision.should_build)
+
+    def test_a_missing_copy_decision_names_the_copy_it_checked(self) -> None:
+        # The main build compares this with the copy it keeps, so a copy of another base never
+        # reads as the gate's disagreement. No other reason carries a ref.
+        decision = run_gate(
+            _held_latest_inspect(), signal_kernel="7.3.5-200.fc44.x86_64", copy="missing"
+        )
+        self.assertEqual(decision.reason, "kernel-held-copy-missing")
+        self.assertEqual(decision.held_copy_ref, HELD_BASE_COPY_REF)
+        readable = run_gate(_held_latest_inspect(), signal_kernel="7.3.5-200.fc44.x86_64")
+        self.assertEqual(readable.held_copy_ref, "")
 
     def test_a_held_latest_without_a_pinned_base_label_counts_as_no_copy(self) -> None:
         held = _held_latest_inspect()

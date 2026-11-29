@@ -44,7 +44,11 @@ from ci_tools.common import (
     skopeo_inspect_json_optional,
     write_github_outputs,
 )
-from ci_tools.held_base_copy import held_base_copy_exists, held_base_copy_ref
+from ci_tools.held_base_copy import (
+    GATE_COPY_MISSING_REASON,
+    held_base_copy_exists,
+    held_base_copy_ref,
+)
 from ci_tools.prune_registry import STABLE_RE
 from ci_tools.resolve_build_inputs import (
     BASE_VERSION_LABEL,
@@ -121,6 +125,10 @@ class StableSignalDecision:
     stable_signal_ref: str
     stable_signal_digest: str
     zfs_version: str
+    # The copy of `:latest`'s held base that the gate checked when it said
+    # `kernel-held-copy-missing`; "" for every other reason. The main build compares it with the
+    # copy it keeps, so a copy of a different base never reads as the gate's disagreement.
+    held_copy_ref: str = ""
 
 
 def _bypass_decision(stable_signal_image: str) -> StableSignalDecision:
@@ -490,11 +498,15 @@ def evaluate_stable_signal_gate(
     # that build makes the copy (`ci_tools/held_base_copy.py`). Without this, a
     # hold that began while the copy could not be made would skip every night
     # below and never get one, and would fail once quay.io deletes the held tag
-    # after four weeks. The copy package is private, so this asks with this
+    # after four weeks. The copy is read with a token, so this asks with this
     # job's token. "Missing", `denied`, 401 and 403 are all "not confirmed
     # readable": they build, never skip and never raise. The main build's
-    # post-copy check asks the same function with the same kind of token, so a
-    # copy this gate cannot see fails that run instead of rebuilding nightly.
+    # post-copy check uses the main job's own token, so it cannot tell that
+    # this gate's read token could not see the copy. The build is told the
+    # reason and the copy ref checked here instead (`GATE_REASON` and
+    # `GATE_COPY_REF`), and it fails when it finds that same copy already
+    # there, so a copy this gate cannot see fails that run instead of
+    # rebuilding nightly.
     previous_kernel_held_from = str(labels.get(KERNEL_HELD_FROM_LABEL) or "")
     if previous_kernel_held_from:
         held_base_version = str(labels.get(BASE_VERSION_LABEL) or "")
@@ -512,10 +524,11 @@ def evaluate_stable_signal_gate(
         if not copy_ref or not held_base_copy_exists(copy_ref, creds=creds):
             return StableSignalDecision(
                 should_build=True,
-                reason="kernel-held-copy-missing",
+                reason=GATE_COPY_MISSING_REASON,
                 stable_signal_ref=stable_signal_image,
                 stable_signal_digest=stable_signal_digest,
                 zfs_version=current_zfs_version,
+                held_copy_ref=copy_ref,
             )
     held_upstream_kernel_unsupported = False
     if previous_signal_digest != stable_signal_digest and previous_kernel_held_from:
@@ -601,6 +614,7 @@ def main() -> None:
             "stable_signal_ref": decision.stable_signal_ref,
             "stable_signal_digest": decision.stable_signal_digest,
             "zfs_version": decision.zfs_version,
+            "held_copy_ref": decision.held_copy_ref,
         }
     )
 
@@ -610,7 +624,8 @@ def main() -> None:
         f"reason={decision.reason} "
         f"stable_signal_ref={decision.stable_signal_ref} "
         f"stable_signal_digest={decision.stable_signal_digest} "
-        f"zfs_version={decision.zfs_version}"
+        f"zfs_version={decision.zfs_version} "
+        f"held_copy_ref={decision.held_copy_ref}"
     )
 
 

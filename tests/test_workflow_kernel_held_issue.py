@@ -217,7 +217,7 @@ class KernelHeldIssueTests(unittest.TestCase):
         self.assertEqual(self.run_step([issue(7)]), [])
 
     def test_the_issue_asks_the_owner_for_nothing_about_the_copy(self) -> None:
-        # The copy package stays private and builds read it with their own token, so there is
+        # Builds read the copy package with their own token whatever its visibility, so there is
         # no visibility step for the owner and no copy state for this workflow to read.
         self.write_manifest(HELD_INPUTS)
         body = self.run_step([])[1][1]["body"]
@@ -232,7 +232,7 @@ class KernelHeldIssueTests(unittest.TestCase):
         self.write_manifest(HELD_INPUTS)
         body = self.run_step([])[1][1]["body"]
         self.assertIn(f"from the last {KERNEL_HOLD_MAX_DAYS} days", body)
-        self.assertIn("private copy of held bases", body)
+        self.assertIn("copy of held bases", body)
 
     def test_the_body_does_not_promise_a_new_openzfs_line_is_manual_or_automatic(self) -> None:
         # How a newer OpenZFS minor line is adopted is decided in its own issue (#631); this

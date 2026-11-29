@@ -620,7 +620,7 @@ class DetectBaseImageKernelReleasesTests(unittest.TestCase):
         self.assertIn("ghcr.io/example/base@sha256:deadbeef", argv)
         self.assertIn("/lib/modules", argv[-1])
 
-    def test_a_private_copy_is_pulled_with_an_auth_file_never_the_token_in_argv(self) -> None:
+    def test_the_copy_is_pulled_with_an_auth_file_never_the_token_in_argv(self) -> None:
         seen: dict = {}
 
         def pull(argv, **_kwargs):
@@ -641,6 +641,26 @@ class DetectBaseImageKernelReleasesTests(unittest.TestCase):
         self.assertEqual(list(seen["auths"]), ["ghcr.io"])
         self.assertNotIn("secret-token", " ".join(seen["argv"]))
         self.assertEqual(seen["argv"][-1], "ghcr.io/example/held-base@sha256:deadbeef")
+
+    def test_a_copy_pull_that_fails_says_what_was_being_done_and_why(self) -> None:
+        ref = "ghcr.io/example/held-base@sha256:deadbeef"
+        for error, reason in (
+            (CiToolError("Command failed after 3 attempts: denied"), "cannot read the"),
+            (CiToolError("Command failed after 3 attempts: EOF"), "registry read failed"),
+        ):
+            with (
+                self.subTest(error=str(error)),
+                patch("ci_tools.resolve_build_inputs.run_cmd_with_retries", side_effect=error),
+                patch("ci_tools.resolve_build_inputs.run_cmd") as run_cmd_mock,
+                self.assertRaises(CiToolError) as caught,
+            ):
+                detect_base_image_kernel_releases(ref, creds="actor:secret-token")
+            message = str(caught.exception)
+            self.assertIn(f"Could not pull this repository's held base copy {ref}", message)
+            self.assertIn(reason, message)
+            self.assertIn(str(error), message)
+            self.assertNotIn("secret-token", message)
+            run_cmd_mock.assert_not_called()
 
     def test_an_upstream_base_is_pulled_without_any_auth_file(self) -> None:
         with (
@@ -1543,6 +1563,14 @@ class FindHeldBaseTagTests(unittest.TestCase):
         self.assertIn("did not verify against cosign.pub", message)
         self.assertIn("no signatures found", message)
 
+    def test_a_runner_without_cosign_says_so_instead_of_a_bare_file_error(self) -> None:
+        with self.assertRaises(CiToolError) as caught:
+            self._trust(cosign_error=FileNotFoundError(2, "No such file or directory", "cosign"))
+        message = str(caught.exception)
+        self.assertIn("cosign is not installed", message)
+        self.assertIn("could not be checked", message)
+        self.assertIn("ghcr.io/danathar/zfs-kinoite-complex:latest", message)
+
     def test_a_missing_latest_is_not_trusted(self) -> None:
         with self.assertRaises(CiToolError) as caught:
             self._trust(latest=None)
@@ -1651,13 +1679,14 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         cosign_error: Exception | None = None,
         copy_inspect_error: Exception | None = None,
         copy_digest_error: Exception | None = None,
+        copy_tag_inspect_error: Exception | None = None,
         linux_maximum: str = "7.2",
         installed: str = "7.2.15-200.fc44.x86_64\n",
         env: dict | None = None,
         token: bool = True,
     ):
         """
-        `copies` is the private package, tag -> (kernel, version, digest). `trusted` is the
+        `copies` is the copy package, tag -> (kernel, version, digest). `trusted` is the
         version the signed `:latest` was built on; None means `:latest` does not exist.
         """
         tags = HOLD_TAGS if tags is None else tags
@@ -1697,6 +1726,8 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
             repository, tag = ref.removeprefix("docker://").rsplit(":", 1)
             if repository == self.COPIES:
                 self.copy_reads.append((f"inspect {tag}", creds is not None))
+                if copy_tag_inspect_error is not None:
+                    raise copy_tag_inspect_error
             elif creds is not None:
                 self.upstream_reads_with_token.append(ref)
             kernel, version, digest = (copies if repository == self.COPIES else tags)[tag]
@@ -1910,7 +1941,7 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         self.assertIn("resolves to no digest, not " + HOLD_HELD_DIGEST, str(caught.exception))
 
     def test_a_run_on_an_upstream_base_needs_no_token(self) -> None:
-        # Only a base that is the private copy needs the job's token; everything else is
+        # Only a base that is the copy needs the job's token; everything else is
         # anonymous, so a pull request from a fork still resolves.
         inputs = self._resolve(token=False).inputs
         self.assertEqual(inputs.base_image_name, self.NAME)
@@ -2023,7 +2054,7 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         }
 
     def test_a_lock_file_replay_of_a_run_built_on_the_copy_reads_it_with_the_token(self) -> None:
-        copy_ref = f"{self.COPIES}:44.20261110.0"
+        copy_ref = f"{self.COPIES}@{self.HELD_DIGEST}"
         with tempfile.TemporaryDirectory() as temp_dir:
             lock_path = Path(temp_dir) / "inputs.lock.json"
             lock_path.write_text(json.dumps(self._replay_lock(copy_ref)), encoding="utf-8")
@@ -2034,14 +2065,37 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
             )
         self.assertEqual(resolution.inputs.kernel_held_from, "")
         self.assertEqual(resolution.inputs.base_image_pinned, f"{self.COPIES}@{self.HELD_DIGEST}")
-        self.assertEqual(self.copy_reads[0], ("inspect 44.20261110.0", True))
+        self.assertEqual(self.copy_reads[0], (f"inspect @{self.HELD_DIGEST[:14]}", True))
         self.assertTrue(all(credentialed for _, credentialed in self.copy_reads))
         self.assertEqual(list(self.pull_auth[0]), ["ghcr.io"])
         # A replay is never held, so it asks nothing of the signed `:latest`.
         self.assertEqual(self.latest_reads, 0)
 
+    def test_a_lock_file_replay_naming_the_copy_by_tag_is_refused(self) -> None:
+        # A tag in the copy package can be written or moved by any workflow run in this
+        # repository, so a replay must pin the copy by digest. Nothing is read to decide that.
+        for copy_ref in (
+            f"{self.COPIES}:44.20261110.0",
+            f"{self.COPIES}@md5:abc",
+            f"{self.COPIES}:",
+            self.COPIES,
+        ):
+            with self.subTest(copy_ref=copy_ref), tempfile.TemporaryDirectory() as temp_dir:
+                lock_path = Path(temp_dir) / "inputs.lock.json"
+                lock_path.write_text(json.dumps(self._replay_lock(copy_ref)), encoding="utf-8")
+                with self.assertRaises(CiToolError) as caught:
+                    self._resolve(
+                        tags=HOLD_GONE,
+                        copies=HOLD_HELD_COPY,
+                        env={"USE_INPUT_LOCK": "true", "LOCK_FILE": str(lock_path)},
+                    )
+                self.assertIn("without a digest", str(caught.exception))
+                self.assertIn("@sha256:", str(caught.exception))
+                self.assertEqual(self.copy_reads, [])
+                self.assertEqual(self.pulled, [])
+
     def test_a_lock_file_replay_of_a_copy_without_a_token_fails_naming_it(self) -> None:
-        copy_ref = f"{self.COPIES}:44.20261110.0"
+        copy_ref = f"{self.COPIES}@{self.HELD_DIGEST}"
         with tempfile.TemporaryDirectory() as temp_dir:
             lock_path = Path(temp_dir) / "inputs.lock.json"
             lock_path.write_text(json.dumps(self._replay_lock(copy_ref)), encoding="utf-8")
@@ -2054,6 +2108,24 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
                 )
         self.assertIn("REGISTRY_TOKEN", str(caught.exception))
         self.assertIn("held-base copy", str(caught.exception))
+
+    def test_a_held_copy_tag_that_cannot_be_read_says_what_was_being_done_and_why(self) -> None:
+        for error, reason in (
+            (CiToolError("denied: permission_denied"), "cannot read the"),
+            (CiToolError("connection reset by peer"), "the registry read failed"),
+        ):
+            with self.subTest(error=str(error)), self.assertRaises(CiToolError) as caught:
+                self._resolve(
+                    tags=HOLD_GONE, copies=HOLD_HELD_COPY, copy_tag_inspect_error=error
+                )
+            message = str(caught.exception)
+            self.assertIn(
+                f"Could not read this repository's held base copy docker://{self.COPIES}:", message
+            )
+            self.assertIn(reason, message)
+            self.assertIn(str(error), message)
+            self.assertIn("no other base to build on", message)
+            self.assertEqual(self.pulled, [])
 
     def test_a_held_run_says_so_and_exports_the_held_kernel(self) -> None:
         resolution = self._resolve()

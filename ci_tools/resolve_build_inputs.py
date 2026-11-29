@@ -85,8 +85,9 @@ class HeldBaseCopiesUnreadable(CiToolError):
     """
     The held-base copy package could not be read with the job's token.
 
-    The package is private. GHCR answers a read of a package that does not exist yet, and
-    sometimes a read the token is not allowed, with `denied` or a 403, so this never means
+    Every read of the package uses the job's token, so nothing depends on its visibility. GHCR
+    answers a read of a package that does not exist yet, and sometimes a read the token is not
+    allowed, with `denied` or a 403, so this never means
     "there are no copies". It means "not confirmed readable".
     """
 
@@ -333,6 +334,27 @@ def held_base_repository(image_org: str) -> str:
     return f"ghcr.io/{image_org}/{HELD_BASE_PACKAGE}"
 
 
+def _held_copy_read_error(action: str, ref: str, exc: CiToolError) -> CiToolError:
+    """
+    Name a failed read of this repository's held base copy: what was being done, why it matters.
+
+    The raw registry error alone ("denied", "unexpected EOF") does not say that the package is the
+    held base copy, or that the held build has no other base to stand on once quay.io has deleted
+    the upstream tag.
+    """
+    reason = (
+        f"the job's token (REGISTRY_TOKEN) cannot read the {HELD_BASE_PACKAGE} package"
+        if is_registry_permission_error(str(exc))
+        else "the registry read failed"
+    )
+    return CiToolError(
+        f"Could not {action} this repository's held base copy {ref}: {reason} ({exc}). "
+        "There is no other base to build on: a held build stands on this copy because quay.io "
+        "has deleted the upstream tag it replaces, and a lock-file replay of a run built on "
+        "the copy has nothing else to read."
+    )
+
+
 def trusted_held_copy_digest(
     *, image_org: str, image_name: str, creds: str | None, key_path: str | None = None
 ) -> str:
@@ -351,7 +373,7 @@ def trusted_held_copy_digest(
     """
     if not creds:
         raise HeldBaseCopiesUnreadable(
-            f"The held base copy at {held_base_repository(image_org)} is private and is trusted "
+            f"The held base copy at {held_base_repository(image_org)} is trusted "
             "only through this repository's signed :latest image, which needs the job's token "
             "to read, but REGISTRY_ACTOR and REGISTRY_TOKEN are not both set for this step. A "
             "pull request from a fork cannot read it."
@@ -374,6 +396,12 @@ def trusted_held_copy_digest(
         cosign_verify(
             pinned_latest, key_path=key_path or str(REPO_ROOT / "cosign.pub"), creds=creds
         )
+    except FileNotFoundError as exc:
+        raise CiToolError(
+            f"Cannot trust a held base copy: cosign is not installed on this runner, so the "
+            f"signature on {latest_ref} ({latest_digest}) could not be checked and the base it "
+            "records is not trusted. Install cosign before input resolution."
+        ) from exc
     except CiToolError as exc:
         raise CiToolError(
             f"Cannot trust a held base copy: the signature on {latest_ref} ({latest_digest}) "
@@ -507,18 +535,23 @@ def detect_base_image_kernel_releases(image_ref: str, *, creds: str | None = Non
     transfer timeout, so exhausting all three still leaves the 90-minute job
     time to report the failure instead of being killed during the last pull.
     """
-    # `creds` is given only when the base is this repository's private copy; the auth file
+    # `creds` is given only when the base is this repository's copy; the auth file
     # carries it for that one registry and never appears in the command line.
     with registry_auth_dir(creds, image_ref) as auth_dir:
         pull_command = ["podman", "pull", "--retry", str(REGISTRY_RETRY_ATTEMPTS)]
         if auth_dir:
             pull_command.extend(["--authfile", registry_auth_file(auth_dir)])
         pull_command.append(image_ref)
-        run_cmd_with_retries(
-            pull_command,
-            capture_output=False,
-            timeout=REGISTRY_TRANSFER_TIMEOUT / REGISTRY_RETRY_ATTEMPTS,
-        )
+        try:
+            run_cmd_with_retries(
+                pull_command,
+                capture_output=False,
+                timeout=REGISTRY_TRANSFER_TIMEOUT / REGISTRY_RETRY_ATTEMPTS,
+            )
+        except CiToolError as exc:
+            if not creds:
+                raise
+            raise _held_copy_read_error("pull", image_ref, exc) from exc
     # Now a local image; `podman run` transfers nothing and keeps its unbounded
     # runtime, which is a `find` over /lib/modules.
     output = run_cmd(
@@ -700,7 +733,7 @@ def resolve_build_inputs() -> BuildInputResolution:
     zfs_version = configured.locked_zfs_version or resolve_latest_zfs_version(zfs_minor_version)
     akmods_upstream_ref = configured.akmods_upstream_ref
 
-    # A base that is this repository's private copy, such as a lock-file replay of a run that
+    # A base that is this repository's copy, such as a lock-file replay of a run that
     # was built on it, can only be read with the job's token. Every other base is read
     # anonymously.
     kernel_held_from = ""
@@ -708,17 +741,26 @@ def resolve_build_inputs() -> BuildInputResolution:
     copy_creds: str | None = None
     owner = optional_env("GITHUB_REPOSITORY_OWNER")
     copy_package = held_base_repository(normalize_owner(owner)) if owner else ""
-    if copy_package and base_image_ref.startswith((f"{copy_package}:", f"{copy_package}@")):
+    if copy_package and (
+        base_image_ref == copy_package
+        or base_image_ref.startswith((f"{copy_package}:", f"{copy_package}@"))
+    ):
+        if not base_image_ref.startswith(f"{copy_package}@sha256:"):
+            raise CiToolError(
+                f"The base {base_image_ref} names this repository's held-base copy without a "
+                "digest. Any workflow run in this repository can write or move a tag in that "
+                "package, so a replay must pin the copy by its digest (@sha256:...)."
+            )
         copy_creds = registry_creds_from_env()
         if not copy_creds:
             raise HeldBaseCopiesUnreadable(
-                f"The base {base_image_ref} is this repository's private held-base copy, "
-                "which needs the job's token to be read, but REGISTRY_ACTOR and REGISTRY_TOKEN "
+                f"The base {base_image_ref} is this repository's held-base copy, "
+                "which is read with the job's token, but REGISTRY_ACTOR and REGISTRY_TOKEN "
                 "are not both set for this step."
             )
 
     def copy_read_options() -> dict[str, str]:
-        """The token option for a read of the private copy; nothing for any upstream read."""
+        """The token option for a read of the copy; nothing for any upstream read."""
         return {"creds": copy_creds} if copy_creds else {}
 
     # Read base image metadata from registry.
@@ -739,7 +781,7 @@ def resolve_build_inputs() -> BuildInputResolution:
     # supports, instead of building on one it cannot (the ZFS build would fail
     # there anyway). A lock-file replay is never held: it must rebuild exactly
     # the base it names. The held base may come from this repository's own
-    # private copy package; `base_image_name` then names that package, so
+    # copy package; `base_image_name` then names that package, so
     # everything below pins, pulls and tags the copy, and reads it with the
     # job's token (`copy_creds`). Upstream reads stay anonymous.
     linux_maximum = "" if use_input_lock else resolve_linux_maximum(zfs_version)
@@ -766,9 +808,13 @@ def resolve_build_inputs() -> BuildInputResolution:
         if held_repository == copy_repository:
             copy_creds = held_creds
         base_image_name = held_repository
-        held_inspect_json = skopeo_inspect_json(
-            f"docker://{base_image_name}:{held_tag}", **copy_read_options()
-        )
+        held_ref = f"docker://{base_image_name}:{held_tag}"
+        try:
+            held_inspect_json = skopeo_inspect_json(held_ref, **copy_read_options())
+        except CiToolError as exc:
+            if not copy_creds:
+                raise
+            raise _held_copy_read_error("read", held_ref, exc) from exc
         base_image_digest = str(held_inspect_json.get("Digest") or "")
         if trusted_digest and base_image_digest != trusted_digest:
             raise CiToolError(

@@ -45,13 +45,13 @@ inputs:
   registry_username:
     description: >-
       Registry user used only to read the base image when it is this
-      repository's private held-base copy. Unused for any other base.
+      repository's held-base copy. Unused for any other base.
     required: false
     default: ""
   registry_password:
     description: >-
       Registry token used only to read the base image when it is this
-      repository's private held-base copy. Unused for any other base.
+      repository's held-base copy. Unused for any other base.
     required: false
     default: ""
   image_repo:
@@ -104,7 +104,7 @@ runs:
         STABLE_SIGNAL_DIGEST: ${{ inputs.stable_signal_digest }}
         ZFS_VERSION: ${{ inputs.zfs_version }}
         KERNEL_HELD_FROM: ${{ inputs.kernel_held_from }}
-        # Read only for a base that is this repository's private held-base
+        # Read only for a base that is this repository's held-base
         # copy (see the check below). Upstream bases are always pulled
         # anonymously, so the token never goes to quay.io.
         REGISTRY_USERNAME: ${{ inputs.registry_username }}
@@ -113,7 +113,8 @@ runs:
         set -euo pipefail
         # A held build whose upstream base is gone builds `FROM` this
         # repository's copy in the zfs-kinoite-complex-held-base package. That
-        # package is private, so buildah needs an auth file for it. The token
+        # package is read with the job's token whether it is public or
+        # private, so buildah gets an auth file for it. The token
         # goes into a 0600 file in a fresh directory, never into argv, and
         # only for a base in that package (ci_tools.resolve_build_inputs
         # HELD_BASE_PACKAGE); any other base is pulled anonymously.
@@ -127,7 +128,7 @@ runs:
         held_repository="${IMAGE_REPO%/*}/zfs-kinoite-complex-held-base"
         if [[ "${BASE_IMAGE}" == "${held_repository}@"* ]]; then
           if [[ -z "${REGISTRY_USERNAME}" || -z "${REGISTRY_PASSWORD}" ]]; then
-            echo "The base image ${BASE_IMAGE} is this repository's private held-base copy, but no registry credential was passed to read it." >&2
+            echo "The base image ${BASE_IMAGE} is this repository's held-base copy, but no registry credential was passed to read it." >&2
             exit 1
           fi
           umask 077

@@ -42,6 +42,12 @@
       "operator": "core/NumberReplacer",
       "line": "index += 2",
       "reason": "Only the mutant that steps by 1 is equivalent. After a `**` it leaves the second `*` to be read as a lone `*`, and `.*[^/]*` matches exactly what `.*` matches, so no input tells them apart. The mutant that steps by 3 is not accepted by this entry's reasoning: test_double_star_inside_a_pattern_crosses_slashes_and_keeps_the_rest fails against it."
+    },
+    {
+      "module": "ci_tools/held_base_copy.py",
+      "operator": "core/NumberReplacer",
+      "line": "run_attempt: int = 1,",
+      "reason": "The check is skipped only when run_attempt is greater than 1, so a default of 0 and a default of 1 behave the same. A default of 2 or more would skip the check, and test_a_caller_that_names_no_attempt_is_treated_as_the_first kills it. The ledger entry matches by operator and line, so it accepts the equivalent default of 0 only because that test covers the rest."
     }
   ]
 }

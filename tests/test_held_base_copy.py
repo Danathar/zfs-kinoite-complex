@@ -1,6 +1,6 @@
 """
 Script: tests/test_held_base_copy.py
-What: Tests for ci_tools/held_base_copy.py, the private copy of the held base kept in this repository's GHCR.
+What: Tests for ci_tools/held_base_copy.py, the copy of the held base kept in this repo's GHCR.
 Doing: Mocks every registry call and checks the copy's options, its tag, its digest check, that the
 GitHub token never reaches quay.io, and the one existence function the gate and the post-copy check share.
 Why: A kernel hold longer than four weeks stands on this copy once quay.io deletes the held tag.
@@ -45,18 +45,21 @@ SOURCE_REF = f"docker://{SOURCE_NAME}@{DIGEST}"
 
 def registry(*, exists: bool = True, refusal: Exception | None = None):
     """
-    A fake `skopeo_inspect_json_optional` for the private copy: it answers only with the token.
+    A fake `skopeo_inspect_json_optional` for the copy: it answers only with the token.
 
     `exists` False reads as the registry's "manifest unknown"; `refusal` is raised instead.
     """
 
     def optional(ref: str, *, creds: str | None = None) -> dict | None:
-        assert creds == CREDS, f"the private copy was read without the token: {creds!r}"
+        assert creds == CREDS, f"the copy was read without the token: {creds!r}"
         if refusal is not None:
             raise refusal
         return {"Digest": DIGEST} if exists else None
 
     return optional
+
+
+MISSING = "kernel-held-copy-missing"
 
 
 class HeldBaseCopyRefTests(unittest.TestCase):
@@ -119,6 +122,9 @@ class CopyHeldBaseTests(unittest.TestCase):
         by_digest_readable: bool = True,
         by_digest_refusal: Exception | None = None,
         tag_probe_refusal: Exception | None = None,
+        gate_reason: str = "",
+        gate_copy_ref: str = "",
+        run_attempt: int | None = 1,
     ):
         """
         Run `copy_held_base` against a fake registry, with the real `held_base_copy_exists`.
@@ -127,6 +133,9 @@ class CopyHeldBaseTests(unittest.TestCase):
         `copied_digest` is what that tag holds after a copy. `by_digest_readable` and
         `by_digest_refusal` say what the token sees when it reads the copy by digest.
         `tag_probe_refusal` is raised when the copy's version tag is probed before the copy.
+        `gate_reason` is what the scheduled gate said when it started this run, and
+        `gate_copy_ref` the copy it checked to say so. `run_attempt` is `GITHUB_RUN_ATTEMPT`; None
+        leaves it out, so the function's own default applies.
         """
 
         def optional(ref: str, *, creds: str | None = None) -> dict | None:
@@ -156,11 +165,15 @@ class CopyHeldBaseTests(unittest.TestCase):
             ) as self.digest,
             redirect_stdout(io.StringIO()) as self.out,
         ):
+            attempt = {} if run_attempt is None else {"run_attempt": run_attempt}
             return copy_held_base(
                 base_image_name=base_image_name,
                 base_image_digest=DIGEST,
                 image_org=ORG,
                 creds=CREDS,
+                gate_reason=gate_reason,
+                gate_copy_ref=gate_copy_ref,
+                **attempt,
             )
 
     def test_copies_with_the_promotion_options_under_the_version_label(self) -> None:
@@ -327,6 +340,106 @@ class CopyHeldBaseTests(unittest.TestCase):
         self.digest.assert_not_called()
         self.assertIn("verified, not copied", self.out.getvalue())
 
+    def test_a_gate_that_saw_no_copy_when_this_token_reads_one_fails_the_run(self) -> None:
+        # The gate said "missing" for this copy but the main job's token reads it, already
+        # there: the two tokens disagree, and without this every night would rebuild and look
+        # green.
+        with self.assertRaises(CiToolError) as caught:
+            self.run_copy(
+                tag_digest=DIGEST,
+                gate_reason=MISSING,
+                gate_copy_ref=COPY_BY_DIGEST,
+            )
+        message = str(caught.exception)
+        self.assertIn(MISSING, message)
+        self.assertIn(COPY_REPOSITORY, message)
+        self.assertIn("already existed before this run", message)
+        self.assertIn("REGISTRY_TOKEN", message)
+        self.assertIn("single refused read", message)
+        self.assertIn("next scheduled run passes", message)
+        self.assertEqual(self.copy_calls, [])
+
+    def test_a_gate_that_saw_no_copy_while_the_run_is_already_on_it_fails_the_run(self) -> None:
+        with self.assertRaises(CiToolError) as caught:
+            self.run_copy(
+                base_image_name=COPY_REPOSITORY,
+                gate_reason=MISSING,
+                gate_copy_ref=COPY_BY_DIGEST,
+            )
+        self.assertIn("already existed before this run", str(caught.exception))
+
+    def test_a_gate_that_saw_no_copy_is_right_when_this_run_makes_the_first_one(self) -> None:
+        self.assertEqual(
+            self.run_copy(gate_reason=MISSING, gate_copy_ref=COPY_BY_DIGEST), COPY_BY_DIGEST
+        )
+        self.assertEqual(len(self.copy_calls), 1)
+
+    def test_a_gate_that_checked_another_base_says_nothing_about_this_copy(self) -> None:
+        # `:latest` is held on base X and X's copy is gone, so the gate says copy-missing for X.
+        # An earlier run copied base Y and failed before promotion, so this run resolves Y and
+        # finds Y's copy already there. That is not the gate's disagreement: `:latest` can never
+        # move to Y unless this build runs, so it must go on and promote.
+        copy_of_x = "docker://ghcr.io/danathar/zfs-kinoite-complex-held-base@sha256:" + "d" * 64
+        self.assertNotEqual(copy_of_x, COPY_BY_DIGEST)
+        self.assertEqual(
+            self.run_copy(tag_digest=DIGEST, gate_reason=MISSING, gate_copy_ref=copy_of_x),
+            COPY_BY_DIGEST,
+        )
+        self.assertEqual(
+            self.run_copy(
+                base_image_name=COPY_REPOSITORY, gate_reason=MISSING, gate_copy_ref=copy_of_x
+            ),
+            COPY_BY_DIGEST,
+        )
+
+    def test_a_gate_that_named_no_copy_cannot_disagree_with_one(self) -> None:
+        # The gate gives no ref when `:latest`'s base label is not a digest; nothing to compare.
+        self.assertEqual(
+            self.run_copy(tag_digest=DIGEST, gate_reason=MISSING, gate_copy_ref=""),
+            COPY_BY_DIGEST,
+        )
+
+    def test_a_rerun_of_failed_jobs_skips_the_check_and_says_so(self) -> None:
+        # "Re-run failed jobs" reuses the first attempt's gate output. The first attempt's copy
+        # step may have made the copy the gate was right to miss, so it now exists.
+        for attempt in (2, 3):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(
+                    self.run_copy(
+                        tag_digest=DIGEST,
+                        gate_reason=MISSING,
+                        gate_copy_ref=COPY_BY_DIGEST,
+                        run_attempt=attempt,
+                    ),
+                    COPY_BY_DIGEST,
+                )
+                self.assertIn("::notice::", self.out.getvalue())
+                self.assertIn(f"attempt {attempt}", self.out.getvalue())
+
+    def test_a_caller_that_names_no_attempt_is_treated_as_the_first(self) -> None:
+        # The default must not skip the check: a caller that leaves the attempt out still gets it.
+        with self.assertRaises(CiToolError):
+            self.run_copy(
+                tag_digest=DIGEST,
+                gate_reason=MISSING,
+                gate_copy_ref=COPY_BY_DIGEST,
+                run_attempt=None,
+            )
+
+    def test_the_first_attempt_prints_no_skip_notice(self) -> None:
+        self.run_copy(gate_reason=MISSING, gate_copy_ref=COPY_BY_DIGEST)
+        self.assertNotIn("::notice::", self.out.getvalue())
+
+    def test_any_other_gate_reason_with_a_copy_already_there_goes_on(self) -> None:
+        for reason in ("", "kernel-held-past-hold-window", "new-stable-signal"):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    self.run_copy(
+                        tag_digest=DIGEST, gate_reason=reason, gate_copy_ref=COPY_BY_DIGEST
+                    ),
+                    COPY_BY_DIGEST,
+                )
+
     def test_a_run_on_a_copy_the_registry_does_not_return_fails(self) -> None:
         with self.assertRaises(CiToolError):
             self.run_copy(base_image_name=COPY_REPOSITORY, by_digest_readable=False)
@@ -361,15 +474,57 @@ class MainTests(unittest.TestCase):
         self.assertIn("not held", out.getvalue())
 
     def test_a_held_run_copies_its_base(self) -> None:
-        env = self.ENV | {"KERNEL_HELD_FROM": "7.3.4-200.fc44.x86_64"}
+        env = self.ENV | {
+            "KERNEL_HELD_FROM": "7.3.4-200.fc44.x86_64",
+            "GATE_REASON": "",
+            "GATE_COPY_REF": "",
+            "GITHUB_RUN_ATTEMPT": "1",
+        }
         with (
             patch.dict(os.environ, env, clear=False),
             patch("ci_tools.held_base_copy.copy_held_base") as copy,
         ):
             main()
         copy.assert_called_once_with(
-            base_image_name=SOURCE_NAME, base_image_digest=DIGEST, image_org=ORG, creds=CREDS
+            base_image_name=SOURCE_NAME,
+            base_image_digest=DIGEST,
+            image_org=ORG,
+            creds=CREDS,
+            gate_reason="",
+            gate_copy_ref="",
+            run_attempt=1,
         )
+
+    def test_a_held_run_passes_the_gates_reason_to_the_copy(self) -> None:
+        env = self.ENV | {
+            "KERNEL_HELD_FROM": "7.3.4-200.fc44.x86_64",
+            "GATE_REASON": "kernel-held-copy-missing",
+            "GATE_COPY_REF": COPY_BY_DIGEST,
+            "GITHUB_RUN_ATTEMPT": "2",
+        }
+        with (
+            patch.dict(os.environ, env, clear=False),
+            patch("ci_tools.held_base_copy.copy_held_base") as copy,
+        ):
+            main()
+        self.assertEqual(copy.call_args.kwargs["gate_reason"], "kernel-held-copy-missing")
+        self.assertEqual(copy.call_args.kwargs["gate_copy_ref"], COPY_BY_DIGEST)
+        self.assertEqual(copy.call_args.kwargs["run_attempt"], 2)
+
+    def test_an_unreadable_run_attempt_counts_as_the_first(self) -> None:
+        # Unknown must not switch the check off.
+        for value in ("", "x"):
+            with self.subTest(value=value):
+                env = self.ENV | {
+                    "KERNEL_HELD_FROM": "7.3.4-200.fc44.x86_64",
+                    "GITHUB_RUN_ATTEMPT": value,
+                }
+                with (
+                    patch.dict(os.environ, env, clear=False),
+                    patch("ci_tools.held_base_copy.copy_held_base") as copy,
+                ):
+                    main()
+                self.assertEqual(copy.call_args.kwargs["run_attempt"], 1)
 
     def test_a_held_run_without_the_registry_token_fails_rather_than_going_anonymous(self) -> None:
         env = self.ENV | {"KERNEL_HELD_FROM": "7.3.4-200.fc44.x86_64"}

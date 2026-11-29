@@ -57,7 +57,7 @@ selection.
 Do not weaken fail-closed checks to make a build green. When the newest base
 image's kernel is ahead of OpenZFS support, no check is relaxed: input
 resolution holds the build on the newest base from the last 90 days whose
-kernel OpenZFS does support, upstream or in this repository's own private copy
+kernel OpenZFS does support, upstream or in this repository's own copy
 of an earlier held base (quay.io deletes a dated tag after four weeks), and a
 "Kernel held" issue stays open until the hold lifts. The hold lifts by itself
 as soon as an OpenZFS release supports the newer kernel (see "Kernel Hold" in

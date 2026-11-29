@@ -24,6 +24,12 @@
       "operator": "core/ReplaceBinaryOperator_Mul_Div",
       "line": "def detect_base_image_kernel_releases(image_ref: str, *, creds: str | None = None) -> list[str]:",
       "reason": "The mutant turns the keyword-only marker `*` into the positional-only marker `/`, so the first parameter can no longer be passed by keyword. Every caller passes `image_ref` first and `creds` by keyword, which both signatures accept, so no input tells them apart."
+    },
+    {
+      "module": "ci_tools/check_stable_signal.py",
+      "operator": "core/ReplaceBinaryOperator_Mul_Div",
+      "line": "def _read_with_retries(read: Callable[[], T], *, deadline: float) -> T:",
+      "reason": "The mutant turns the keyword-only marker `*` into the positional-only marker `/`, so `read` can no longer be passed by keyword. Both callers pass `read` first and `deadline` by keyword, which both signatures accept, so no input tells them apart."
     }
   ]
 }

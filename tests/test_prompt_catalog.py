@@ -730,6 +730,39 @@ class ReplayLockFileTests(unittest.TestCase):
         self.assertIn("`REPLACE_ME`", self.text)
         self.assertIn("REPLACE_ME", LOCK_FILE.read_text(encoding="utf-8"))
 
+    def test_an_empty_zfs_version_is_described_as_the_resolver_now_treats_it(self) -> None:
+        # Since the line-move change, a lock with no zfs_version goes through
+        # select_zfs_version like a fresh run: the replayed base's kernel decides,
+        # and `:latest`'s line is the floor. The text must not go back to saying
+        # it re-resolves the newest release on the lock's own line.
+        resolver = (REPO_ROOT / "ci_tools" / "resolve_build_inputs.py").read_text(encoding="utf-8")
+        self.assertRegex(
+            resolver,
+            r"if configured\.locked_zfs_version:\s+zfs_version = configured\.locked_zfs_version\s+"
+            r"else:\s+selection = select_zfs_version\(",
+        )
+        paragraph = " ".join(
+            self.text.split("**`zfs_version` is the one people leave empty")[1]
+            .split("**`brew_image` is optional")[0]
+            .split()
+        )
+        self.assertIn("as a fresh run would", paragraph)
+        self.assertIn("kernel", paragraph)
+        self.assertIn("`:latest`", paragraph)
+        self.assertIn("newer OpenZFS line", paragraph)
+        self.assertIn("inputs.zfs_version", paragraph)
+        stale = "re-resolves the newest release on"
+        copies = {
+            "replay prompt": self.text,
+            "replay-build command": (REPO_ROOT / ".claude" / "commands" / "replay-build.md").read_text(
+                encoding="utf-8"
+            ),
+            "lock file description": self.lock["description"],
+        }
+        for name, text in copies.items():
+            with self.subTest(copy=name):
+                self.assertNotIn(stale, " ".join(text.split()))
+
     def test_the_akmods_ref_is_still_sourced_from_defaults_not_the_lock(self) -> None:
         # "akmods_upstream_ref is not in the checked-in lock file, and this
         # table does not ask you to add it."

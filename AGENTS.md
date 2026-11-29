@@ -267,14 +267,6 @@ still apply to the pull request; this section only removes the question.
 - **Fixing a red scheduled run.** When a scheduled or nightly run fails and
   the cause is in this repository (a script, a test, a pin, a timeout), fix
   it. File for the owner only when the fix needs something in the list below.
-- **Syncing the shared command-refusal list.** Whenever the canonical
-  `tests/fixtures/gate-refusal-corpus.json` in Danathar/atomic-image-builder
-  changes, or a check flags this repository's copy as stale, copy it here,
-  update the pin in `tests/test_gate_refusal_corpus.py` and do the work,
-  without asking the owner. An allow row that fails only because the gate is
-  stricter on purpose: list it as over-refused on purpose and assert it is
-  still refused. A refuse row that fails: fix the gate. Never skip a refuse
-  row or add one to known gaps without asking the owner.
 
 **OpenZFS line bumps are the exception.** This overrides every case above,
 "Routine updates", "Repeating an earlier decision" and "Fixing a red scheduled
@@ -300,8 +292,6 @@ Always ask the owner first for:
 - a new permission, token scope, secret or repository setting;
 - turning a check off, loosening it, or adding an exception or allow-list
   entry to one;
-- adding a refuse row to known gaps, or skipping one, when syncing the shared
-  command-refusal list (see "Syncing the shared command-refusal list");
 - upstream syncs or updates that are a major release or marked breaking
   (`!`), except a major update another repository already runs (see
   "Routine updates");

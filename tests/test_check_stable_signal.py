@@ -766,6 +766,16 @@ class FindShippedCommitTests(unittest.TestCase):
         self.assertEqual(inspected, [f"{self.REPO}:stable-9-aaaaaaa"] * 2)
         self.sleep.assert_called_once_with(REGISTRY_RETRY_DELAY_SECONDS)
 
+    def test_a_retry_notice_is_flushed_before_the_sleep(self) -> None:
+        with patch("builtins.print") as printed:
+            self.run_find(
+                tags=["stable-9-aaaaaaa"],
+                digests={"stable-9-aaaaaaa": [CiToolError("503"), "sha256:latest"]},
+            )
+        notices = [call for call in printed.call_args_list if "retrying" in call.args[0]]
+        self.assertEqual(len(notices), 1)
+        self.assertIs(notices[0].kwargs.get("flush"), True)
+
     def test_a_read_that_keeps_failing_is_unknown_after_all_attempts(self) -> None:
         found, _ = self.run_find(tags=[], digests={}, list_error=CiToolError("503"))
         self.assertEqual(found, "")

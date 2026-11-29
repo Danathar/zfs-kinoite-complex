@@ -38,10 +38,10 @@ from tests.bash_launcher import (
     GUARDED_TOOLS,
     LAUNCH_FLAGS,
     MAY_BE_REAL,
-    UNEXPECTED_EXIT,
     BashSandbox,
     run_bash,
 )
+from tests.process_guard import UNEXPECTED_EXIT
 
 TESTS_DIR = Path(__file__).resolve().parent
 
@@ -533,6 +533,12 @@ def _launches_outside_the_launcher(source: str) -> list[str]:
     return _shell_launches(source) + _private_launch_uses(source)
 
 
+def _is_the_launcher(path: Path) -> bool:
+    """The one file the scan skips, by its exact path, so a file of the same name elsewhere is read."""
+
+    return path == TESTS_DIR / "bash_launcher.py"
+
+
 class NoOtherShellLauncherTests(unittest.TestCase):
     """Every test that starts bash does it through tests/bash_launcher.py."""
 
@@ -540,7 +546,7 @@ class NoOtherShellLauncherTests(unittest.TestCase):
         offenders = []
         files = sorted(TESTS_DIR.rglob("*.py"))
         for path in files:
-            if path.name == "bash_launcher.py":
+            if _is_the_launcher(path):
                 continue
             for finding in _launches_outside_the_launcher(path.read_text(encoding="utf-8")):
                 offenders.append(f"{path.relative_to(TESTS_DIR.parent)} {finding}")
@@ -658,6 +664,26 @@ class NoOtherShellLauncherTests(unittest.TestCase):
             'self.assertEqual(os.path.basename(name), "bash")',
         ):
             with self.subTest(source=source):
+                self.assertEqual(_launches_outside_the_launcher(source), [])
+
+    def test_only_the_launcher_itself_is_skipped_by_the_scan(self) -> None:
+        # Exempt by exact path: a `bash_launcher.py` in a subdirectory, or a copy beside the
+        # real one under another directory, is scanned like any other file.
+        self.assertTrue(_is_the_launcher(TESTS_DIR / "bash_launcher.py"))
+        for path in (
+            TESTS_DIR / "e2e" / "bash_launcher.py",
+            TESTS_DIR.parent / "bash_launcher.py",
+            TESTS_DIR / "bash_launcher.py.bak",
+            TESTS_DIR / "process_guard.py",
+        ):
+            with self.subTest(path=str(path)):
+                self.assertFalse(_is_the_launcher(path))
+
+    def test_the_process_guard_is_scanned_and_starts_nothing_on_its_own(self) -> None:
+        # The hook's own file is not exempt: it reads and refuses process starts, and starts none.
+        for name in ("process_guard.py", "conftest.py", "_guard/__init__.py"):
+            with self.subTest(file=name):
+                source = (TESTS_DIR / name).read_text(encoding="utf-8")
                 self.assertEqual(_launches_outside_the_launcher(source), [])
 
     def test_the_launcher_is_the_only_file_that_looks_up_bash(self) -> None:

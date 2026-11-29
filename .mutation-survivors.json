@@ -1,5 +1,5 @@
 {
-  "description": "Surviving mutants a maintainer has looked at and accepted: equivalent ones (no input can tell them apart from the original) and ones that only make a check stricter. tests/mutation_check.py leaves these out of its report. An entry matches by module (a measured Python module, .claude/hooks/gate-git-diff.sh, or a workflow or composite action under .github/), operator (cosmic-ray's, one of the bash/ operators tests/mutation_check.py makes for the hook, or one of the yaml/ operators it makes for a workflow or action) and the stripped text of the source line, so it follows the line when code above it moves and stops matching when the line itself changes. tests/test_mutation_check.py fails when an entry's line no longer exists or occurs more than once in its module, since an entry matching several lines would accept survivors its reason never looked at. Say in reason why the mutant cannot matter.",
+  "description": "Surviving mutants a maintainer has looked at and accepted: equivalent ones (no input can tell them apart from the original) and ones that only make a check stricter. tests/mutation_check.py leaves these out of its report. An entry matches by module (a measured Python module, .claude/hooks/gate-git-diff.sh, or a workflow or composite action under .github/), operator (cosmic-ray's, one of the bash/ operators tests/mutation_check.py makes for the hook, or one of the yaml/ operators it makes for a workflow or action) and the stripped text of the source line, so it follows the line when code above it moves and stops matching when the line itself changes. tests/test_mutation_check.py fails when an entry's line no longer exists or occurs more than once in its module, since an entry matching several lines would accept survivors its reason never looked at. Say in reason why the mutant cannot matter. A mutant cosmic-ray could not run (its worker raised or died, or the test command did not start) is reported the same way, since no test checked it; accept one only when the reason names the test that kills the mutant it was meant to be.",
   "accepted": [
     {
       "module": ".claude/hooks/gate-git-diff.sh",
@@ -42,6 +42,12 @@
       "operator": "core/NumberReplacer",
       "line": "index += 2",
       "reason": "Only the mutant that steps by 1 is equivalent. After a `**` it leaves the second `*` to be read as a lone `*`, and `.*[^/]*` matches exactly what `.*` matches. The only input that could tell them apart is three stars in a row, which _github_glob_regex refuses (test_unsupported_filter_syntax_is_refused), so no accepted input does. The mutant that steps by 3 is not accepted by this entry's reasoning: test_double_star_inside_a_pattern_crosses_slashes_and_keeps_the_rest fails against it. The ledger matches by (module, operator, line), so this entry would also hide the step-by-3 mutant if that test were ever weakened."
+    },
+    {
+      "module": "ci_tools/check_stable_signal.py",
+      "operator": "core/ExceptionReplacer",
+      "line": "except (OSError, ValueError, http.client.HTTPException) as exc:",
+      "reason": "cosmic-ray 8.7's ExceptionReplacer raises an AttributeError inside its worker on the dotted name http.client.HTTPException, so that mutant is never run and is reported. The mutant it was meant to be, dropping HTTPException from the handler, is killed by test_a_dropped_connection_mid_compare_builds_instead_of_raising, which feeds the compare read an http.client.IncompleteRead (an HTTPException, not an OSError). The ledger matches by (module, operator, line), so this entry would also hide the OSError and ValueError replacements on this line if their killing tests were ever weakened; today both run and are killed."
     },
     {
       "module": "ci_tools/held_base_copy.py",

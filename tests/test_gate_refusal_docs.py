@@ -34,9 +34,10 @@ SECURITY_AI = ROOT / "docs/SECURITY-AI.md"
 # A new class in the corpus has no entry here and fails until someone declares what the page
 # says about it.
 CLASS_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "comment": ("comment", "apostrophe"),
     "compound command": ("compound",),
     "configuration override": ("safe.bareRepository", "--config-env"),
-    "configuration reach": ("XDG_CONFIG_HOME", "printf -v", "mapfile", "arithmetic"),
+    "configuration reach": ("XDG_CONFIG_HOME", "printf -v", "mapfile", "arithmetic", "getopts"),
     "configuration removal": (
         "unset",
         "export -n",
@@ -47,9 +48,10 @@ CLASS_KEYWORDS: dict[str, tuple[str, ...]] = {
         "exec -c",
         "GIT_CONFIG",
     ),
-    "directory change": ("pushd",),
+    "directory change": ("pushd", "env -C"),
     "environment": ("GIT_EXTERNAL_DIFF",),
     "gh --jq environment": ("--jq",),
+    "here-document": ("here-document", "<<'EOF'"),
     "local ref": ("git branch -D",),
     "name spelling": ("extglob",),
     "named repository": ("--git-dir",),

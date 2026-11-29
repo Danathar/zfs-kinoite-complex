@@ -204,8 +204,12 @@ def _github_glob_regex(pattern: str) -> re.Pattern[str]:
     to the list fails the tests instead of matching the wrong files. `?` is
     refused because GitHub reads it as "zero or one of the preceding
     character", not as one character, so translating it like a shell glob
-    would match the wrong files.
+    would match the wrong files. Three or more stars in a row are refused for the
+    same reason: GitHub does not define them, and reading them one way or
+    another changes which paths match.
     """
+    if "***" in pattern:
+        raise CiToolError(f"Unsupported path filter syntax in {pattern!r}")
     out: list[str] = []
     index = 0
     while index < len(pattern):

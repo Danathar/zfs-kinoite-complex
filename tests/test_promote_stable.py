@@ -18,7 +18,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from ci_tools.common import COSIGN_TIMEOUT, CiToolError
+from ci_tools.common import COSIGN_TIMEOUT, REGISTRY_METADATA_TIMEOUT, CiToolError
 from ci_tools.promote_stable import (
     list_repository_tags,
     main,
@@ -570,6 +570,15 @@ class ListRepositoryTagsTests(unittest.TestCase):
         self.assertIn("--authfile", command)
         self.assertEqual(command[-1], "docker://ghcr.io/o/i")
         self.assertNotIn("actor:token", " ".join(command))
+
+    def test_the_listing_timeout_is_the_registry_ceiling_unless_a_caller_narrows_it(self) -> None:
+        with patch("ci_tools.promote_stable.run_json_cmd", return_value={"Tags": []}) as run:
+            list_repository_tags("docker://ghcr.io/o/i", creds=None)
+            list_repository_tags("docker://ghcr.io/o/i", creds=None, timeout=7.0)
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in run.call_args_list],
+            [REGISTRY_METADATA_TIMEOUT, 7.0],
+        )
 
     def test_missing_tag_list_fails_closed(self) -> None:
         with (

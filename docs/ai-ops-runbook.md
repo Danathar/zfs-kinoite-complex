@@ -290,11 +290,28 @@ Every file in `.github/workflows/` has an entry here.
 - **What they look like:** author `app/github-actions`, label `akmods-failure`,
   and a title that starts `Upstream ZFS/kernel incompatibility:` or
   `Unclassified akmods build failure:`, followed by a kernel release and an
-  akmods commit.
+  akmods commit, or the title `OpenZFS release metadata could not be read`,
+  which names neither because no build had started.
 - **Means:** the shared ZFS module cache could not be built for that kernel.
   `Upstream ZFS/kernel incompatibility` means the log matched a known pattern,
-  such as OpenZFS not yet supporting the kernel. `Unclassified` means no known
-  pattern matched. That is not evidence it is upstream. Read the log.
+  such as OpenZFS not yet supporting the kernel. `OpenZFS release metadata
+  could not be read` means the preflight gate or the resolve step could not
+  fetch or parse an OpenZFS `META` file, so it could not tell whether the
+  kernel is supported and did not guess; no akmods build ran and the run stays
+  red. The next run tries again; read the log if it fails the same way.
+  `Unclassified` means no known pattern matched. That is not evidence it is
+  upstream. Read the log.
+- **Re-running a failed run:** the failure artifact is named
+  `akmods-failure-<run_id>`, per run and not per attempt, and the triage
+  workflow lists the artifacts of the run without filtering by attempt and
+  takes the first one named `akmods-failure-*`. So after a re-run, if attempt 1
+  uploaded a payload and attempt 2 fails for another reason, triage may read
+  attempt 1's payload (for example a `zfs-metadata` issue for a run whose last
+  attempt failed elsewhere). Attempt 2's upload under the same name may also be
+  refused as a duplicate of attempt 1's; this is [unverified], not observed
+  here. If the issue's kind does not match the failing step of the latest
+  attempt, trust the attempt's log. Prefer starting a new run
+  (`workflow_dispatch`) over re-running one that already uploaded a payload.
 - **First:** open the failing run linked in the issue body and read the
   matched patterns and the failing step. Then follow
   [`upstream-change-response.md`](./upstream-change-response.md). A kernel
@@ -346,6 +363,14 @@ Every file in `.github/workflows/` has an entry here.
   informational and asks for nothing. Existing pools are untouched. A pool
   created from now on gets the new line's features and will not import on the
   previous image, and `zpool upgrade` ends rollback.
+- **Which cause:** the text (`ci_tools/zfs_line_notice.py`) names the cause the
+  build-inputs manifest can tell, from `use_input_lock` and `zfs_version_locked`:
+  a build on its own, because only the new line supports the kernel, or a line
+  change the owner merged (the manifest cannot tell these two apart, so the text
+  says either); a replay of a lock that pinned a version, whose version came from
+  the lock; or a replay whose lock names no version, so it was chosen as usual
+  for the replayed base's kernel and not taken from the lock. A replay never
+  reads as automatic or owner-made.
 - **First:** nothing to fix. Do not run `zpool upgrade`, and do not revert the
   line: promotion refuses an older line than `:latest` anyway. A Renovate pull
   request that bumps `DEFAULT_ZFS_MINOR_VERSION` to exactly this line, and

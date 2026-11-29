@@ -429,113 +429,20 @@ jobs:
               }
             }
 
-      # A promoted build on a newer OpenZFS line than the previous `:latest`
-      # opens, or updates, one informational issue. Input resolution moves to a
-      # newer line only when the current one cannot support the newest Fedora
-      # kernel (ci_tools/zfs_release.py, select_zfs_version), so this asks for
-      # no action; it says what a line move means for pools. The trigger is
-      # exact: the manifest records the selected line (zfs_minor_version) and
-      # the line `:latest` ran before this build (latest_zfs_minor_version), and
-      # the notice fires only when the selected line is newer AND this run's
-      # promote-stable job succeeded. A build-inputs artifact also exists for a
-      # run that did not promote. Matched by title and author, like the other
-      # issues here. Reads jobs with `actions: read`, which this job already has.
-      - name: Open or update the OpenZFS line-move notice
-        if: steps.download.outputs.build_ran == 'true'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            const fs = require('fs');
-            const run = context.payload.workflow_run;
-            const manifest = 'artifacts/build-inputs/build-inputs.json';
-            if (!fs.existsSync(manifest)) {
-              core.info('No build inputs manifest; no OpenZFS line-move notice.');
-              return;
-            }
-            const inputs = JSON.parse(fs.readFileSync(manifest, 'utf8')).inputs || {};
-            const line = value => {
-              const match = /^(\d+)\.(\d+)$/.exec(String(value || ''));
-              return match ? [Number(match[1]), Number(match[2])] : null;
-            };
-            const selected = line(inputs.zfs_minor_version);
-            const previous = line(inputs.latest_zfs_minor_version);
-            if (!selected || !previous) {
-              core.info('The manifest does not name both OpenZFS lines; no notice.');
-              return;
-            }
-            const newer = selected[0] > previous[0] ||
-              (selected[0] === previous[0] && selected[1] > previous[1]);
-            if (!newer) {
-              core.info('This build stayed on the OpenZFS line :latest ran; no notice.');
-              return;
-            }
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              run_id: run.id,
-              filter: 'latest',
-              per_page: 100,
-            });
-            const promoted = jobs.some(
-              j => j.name === 'Promote Candidate To Stable' && j.conclusion === 'success');
-            if (!promoted) {
-              core.info('This run did not promote; :latest is still on the previous OpenZFS line.');
-              return;
-            }
-            const from = previous.join('.');
-            const to = selected.join('.');
-            const title = `OpenZFS moved from ${from} to ${to}`;
-            // A manifest value: keep it to one plain line inside a code span.
-            const plain = v => String(v || '').replace(/[`\r\n]/g, '');
-            const body = [
-              `\`:latest\` now runs OpenZFS \`${plain(inputs.zfs_version)}\`, on the ${to} line. It ran the ${from} line before.`,
-              '',
-              `The build kernel is \`${plain(inputs.kernel_release)}\`. A build moves to a newer OpenZFS line on its own only when the current line cannot support the newest Fedora kernel, only from the newer line's first bug-fix release (x.y.1), and never back. A move the owner made in ci/defaults.json opens this notice too.`,
-              '',
-              'This is informational. Nothing needs doing.',
-              '',
-              '- Existing pools are untouched.',
-              '- Do not run `zpool upgrade` while you want to be able to roll back. Nothing here runs it.',
-              `- A pool created from now on gets the ${to} line's features and will not import on the previous image.`,
-              '',
-              `Promoted by ${run.html_url} on ${run.head_sha}.`,
-            ].join('\n');
-            const open = (await github.paginate(github.rest.issues.listForRepo, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: 'open',
-              per_page: 100,
-            })).filter(i => !i.pull_request && i.title === title && i.user.login === 'github-actions[bot]');
-            if (open.length > 0) {
-              await github.rest.issues.update({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: open[0].number,
-                body: body,
-              });
-              core.info(`Updated OpenZFS line-move issue #${open[0].number}`);
-            } else {
-              const created = await github.rest.issues.create({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                title: title,
-                body: body,
-              });
-              core.info(`Opened OpenZFS line-move issue #${created.data.number}`);
-            }
-            await core.summary.addHeading(title, 2).addRaw(body).write();
-
       # Only two conclusions tell us anything new about OpenZFS/kernel compat:
-      # a classified upstream-compat failure (has_payload is only 'true' when
-      # the akmods build step actually ran and failed) or a clean success. Any
-      # other conclusion leaves the previous badge state untouched.
+      # a classified upstream-compat failure (has_payload is 'true' for any
+      # payload, including a zfs-metadata one from a run whose build never
+      # started; write-akmods-badge renders only the upstream-compat kind) or
+      # a clean success. Any other conclusion leaves the previous badge state
+      # untouched.
       #
       # A gate-skipped scheduled run also reports conclusion 'success' without
       # building anything (see steps.download.outputs.build_ran above), so the
       # 'success' half of this condition requires build_ran too -- otherwise a
       # skipped run could overwrite a real red badge with green. The 'failure'
-      # half does not need it: has_payload can only be 'true' when the akmods
-      # build step actually ran, which build_ran already implies.
+      # half does not need it: a payload of a kind the badge renders
+      # (upstream-compat) can only exist if the akmods build ran. A zfs-metadata
+      # payload exists with build_ran false, and the badge ignores it.
       # write-akmods-badge enforces this same rule internally (see
       # ci_tools/write_akmods_badge.py) so it stays correct even if this
       # condition is ever loosened by mistake.
@@ -626,6 +533,90 @@ jobs:
             git commit -q -m "Update status badges"
             git push origin HEAD:status
           fi
+
+      # The OpenZFS line-move notice is informational, so every step of it runs
+      # after the badges: an API error, a bad manifest or a failed issue call
+      # here must never skip the badge publish above or fail this job. Each step
+      # is `continue-on-error`, so a failure leaves the job green, and the
+      # `rerun-pr-builds` job below still runs after a cleared stop. None of the
+      # steps above carries a condition that depends on these.
+      #
+      # A build-inputs artifact also exists for a run that built but did not
+      # promote, so the notice needs the promote job's own result. The manifest
+      # was unzipped by "Unzip build inputs manifest" above.
+      - name: Check whether this run promoted
+        id: promoted
+        if: ${{ !cancelled() && steps.download.outputs.build_ran == 'true' }}
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.payload.workflow_run.id,
+              filter: 'latest',
+              per_page: 100,
+            });
+            const promote = jobs.find(j => j.name === 'Promote Candidate To Stable');
+            core.setOutput('promoted', promote && promote.conclusion === 'success' ? 'true' : 'false');
+
+      # Input resolution moves to a newer OpenZFS line only when the current one
+      # cannot support the newest Fedora kernel (ci_tools/zfs_release.py,
+      # select_zfs_version), so this asks for no action; it says what a line move
+      # means for pools. The trigger is exact: the manifest records the selected
+      # line (zfs_minor_version) and the line `:latest` ran before this build
+      # (latest_zfs_minor_version), and the notice fires only when the selected
+      # line is newer AND this run's promote-stable job succeeded. The wording
+      # also reads `use_input_lock` and `zfs_version_locked`, so a replay is not
+      # described as an automatic or owner-made move.
+      - name: Decide on the OpenZFS line-move notice
+        id: zfs_line
+        if: ${{ !cancelled() && steps.download.outputs.build_ran == 'true' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          BUILD_INPUTS_PATH: artifacts/build-inputs/build-inputs.json
+          PROMOTED: ${{ steps.promoted.outputs.promoted }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          python3 -m ci_tools.cli zfs-line-notice
+
+      # Matched by title and author, like the other issues here.
+      - name: Open or update the OpenZFS line-move notice
+        if: ${{ !cancelled() && steps.zfs_line.outputs.notify == 'true' }}
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NOTICE_TITLE: ${{ steps.zfs_line.outputs.title }}
+          NOTICE_BODY: ${{ steps.zfs_line.outputs.body }}
+        with:
+          script: |
+            const title = process.env.NOTICE_TITLE;
+            const body = process.env.NOTICE_BODY;
+            const open = (await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 100,
+            })).filter(i => !i.pull_request && i.title === title && i.user.login === 'github-actions[bot]');
+            if (open.length > 0) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: open[0].number,
+                body: body,
+              });
+              core.info(`Updated OpenZFS line-move issue #${open[0].number}`);
+            } else {
+              const created = await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: title,
+                body: body,
+              });
+              core.info(`Opened OpenZFS line-move issue #${created.data.number}`);
+            }
 
   # A pull request's image build checks the shared akmods image that the main
   # build publishes, so while an akmods build stop is open every pull request

@@ -38,7 +38,8 @@ So the bar is higher than "tests pass":
   the newest upstream kernel and a newer line can, only from its `x.y.1` or
   later, never back, and with the visible "OpenZFS moved" notice. Never
   propose any other ZFS line bump without saying that out loud; it is the
-  owner's decision (AGENTS.md section 10).
+  owner's decision (AGENTS.md section 10). A red scheduled run is not a reason
+  to bump the line by hand.
 
 ## Never weaken a fail-closed check
 

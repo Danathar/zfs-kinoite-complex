@@ -34,11 +34,14 @@ If a term is unfamiliar, check the shared glossary first:
 | Build last-good-build badge payload                                        | `write-last-good-build-badge` | `ci_tools.write_last_good_build_badge` |
 | Boot the published image in a VM and check ZFS over SSH                    | `boot-test`                   | `ci_tools.boot_test`                   |
 | Compare the committed ruleset with the rules GitHub enforces on `main`     | `check-ruleset-drift`         | `ci_tools.check_ruleset_drift`         |
+| Decide whether a promoted build moved to a newer OpenZFS line              | `zfs-line-notice`             | `ci_tools.zfs_line_notice`             |
 
 ### Akmods Failure Classification
 
 `classify-akmods-failure` reads `artifacts/akmods-build.log` after the shared
-ZFS akmods build fails. It writes `artifacts/akmods-failure.json` for the
+ZFS akmods build fails, or `artifacts/zfs-selection.log` after the preflight
+gate or the resolve step fails (the kind is then limited to `zfs-metadata`). It
+writes `artifacts/akmods-failure.json` for the
 sticky-issue workflow and appends a short GitHub step summary when
 `GITHUB_STEP_SUMMARY` is available.
 
@@ -51,6 +54,12 @@ The classifier is intentionally small and fail-closed:
   not resolve, a refused connection, a timeout). It is not a kernel or ZFS
   problem: re-run the build or wait for the next scheduled run. A compatibility
   pattern always takes precedence over a network error in the same log.
+- `zfs-metadata` means an OpenZFS `META` file could not be fetched or read while
+  choosing the OpenZFS release, so the run could not tell whether the kernel is
+  supported. No akmods build ran (`build_ran` is false). The gate or resolve
+  step stays red and closed, and the next run tries again. A compatibility
+  pattern takes precedence over it, and it takes precedence over a network
+  error, because the fetch error quotes the transport's own words.
 - `unknown` means the log did not match a known compatibility pattern and needs
   manual investigation.
 

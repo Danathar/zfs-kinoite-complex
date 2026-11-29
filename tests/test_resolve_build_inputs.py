@@ -50,6 +50,7 @@ from ci_tools.resolve_build_inputs import (
     resolve_build_inputs,
     resolve_configured_inputs,
     trusted_held_copy_digest,
+    write_resolved_build_outputs,
 )
 from ci_tools.zfs_release import ZfsSelection
 
@@ -1704,7 +1705,6 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         token: bool = True,
         selected: str = "2.4.4",
         latest_zfs_version: str = "2.4.4",
-        latest_release: str = "2.4.4",
     ):
         """
         `copies` is the copy package, tag -> (kernel, version, digest). `trusted` is the
@@ -1852,10 +1852,6 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
             patch(
                 "ci_tools.resolve_build_inputs.latest_zfs_version_label",
                 return_value=latest_zfs_version,
-            ),
-            patch(
-                "ci_tools.resolve_build_inputs.resolve_latest_zfs_version",
-                return_value=latest_release,
             ),
             patch(
                 "ci_tools.resolve_build_inputs.resolve_linux_maximum", return_value=linux_maximum
@@ -2224,18 +2220,71 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         # The manifest still records which line `:latest` ran, for the line-move notice.
         self.assertEqual(resolution.inputs.latest_zfs_minor_version, "2.5")
 
-    def test_a_lock_file_replay_does_not_look_up_a_newer_release(self) -> None:
-        # The newest release on the line differs from the locked one, so a replay that
-        # re-resolved it would build a different OpenZFS than the run it reproduces.
+    def _replay(self, lock: dict, **kwargs):
         with tempfile.TemporaryDirectory() as temp_dir:
             lock_path = Path(temp_dir) / "inputs.lock.json"
-            lock_path.write_text(json.dumps(self._replay_lock(self.BASE_REF)), encoding="utf-8")
-            resolution = self._resolve(
+            lock_path.write_text(json.dumps(lock), encoding="utf-8")
+            return self._resolve(
                 env={"USE_INPUT_LOCK": "true", "LOCK_FILE": str(lock_path)},
                 installed="7.3.4-200.fc44.x86_64\n",
-                latest_release="2.4.9",
+                **kwargs,
             )
-        self.assertEqual(resolution.inputs.zfs_version, "2.4.4")
+
+    def test_a_replay_whose_lock_names_no_version_selects_with_latests_line_as_the_floor(
+        self,
+    ) -> None:
+        # An old 2.4 lock replayed while `:latest` runs 2.5: re-resolving on the lock's own
+        # line would build a whole image that promotion then refuses. The selection is made
+        # exactly as for a fresh run, against the replayed base's kernel.
+        lock = self._replay_lock(self.BASE_REF) | {"zfs_version": ""}
+        resolution = self._replay(lock, selected="2.5.1", latest_zfs_version="2.5.1")
+        self.select.assert_called_once()
+        self.assertEqual(
+            self.select.call_args.kwargs,
+            {
+                "configured_line": "2.4",
+                "latest_zfs_version": "2.5.1",
+                "kernel_release": "7.3.4-200.fc44.x86_64",
+            },
+        )
+        inputs = resolution.inputs
+        self.assertEqual(inputs.zfs_version, "2.5.1")
+        self.assertEqual(inputs.zfs_minor_version, "2.5")
+        self.assertEqual(inputs.latest_zfs_minor_version, "2.5")
+        self.assertFalse(inputs.zfs_version_locked)
+        # A replay is still never held.
+        self.linux_maximum.assert_not_called()
+        self.assertEqual(inputs.kernel_held_from, "")
+
+    def test_a_lock_that_omits_the_version_key_selects_too(self) -> None:
+        lock = self._replay_lock(self.BASE_REF)
+        del lock["zfs_version"]
+        resolution = self._replay(lock, selected="2.4.7")
+        self.select.assert_called_once()
+        self.assertEqual(resolution.inputs.zfs_version, "2.4.7")
+        self.assertFalse(resolution.inputs.zfs_version_locked)
+
+    def test_a_lock_that_pinned_a_version_is_recorded_as_locked(self) -> None:
+        resolution = self._replay(self._replay_lock(self.BASE_REF), latest_zfs_version="2.5.1")
+        self.select.assert_not_called()
+        self.assertTrue(resolution.inputs.zfs_version_locked)
+        outputs: dict[str, str] = {}
+        with patch(
+            "ci_tools.resolve_build_inputs.write_github_outputs", side_effect=outputs.update
+        ):
+            write_resolved_build_outputs(resolution.inputs)
+        self.assertEqual(outputs["zfs_version_locked"], "true")
+        self.assertEqual(outputs["use_input_lock"], "true")
+
+    def test_a_fresh_run_is_not_recorded_as_locked(self) -> None:
+        resolution = self._resolve()
+        self.assertFalse(resolution.inputs.zfs_version_locked)
+        outputs: dict[str, str] = {}
+        with patch(
+            "ci_tools.resolve_build_inputs.write_github_outputs", side_effect=outputs.update
+        ):
+            write_resolved_build_outputs(resolution.inputs)
+        self.assertEqual(outputs["zfs_version_locked"], "false")
 
 
 class LatestZfsVersionLabelTests(unittest.TestCase):
@@ -2273,11 +2322,35 @@ class LatestZfsVersionLabelTests(unittest.TestCase):
             with self.subTest(latest=latest):
                 self.assertEqual(self._read(env=self.ENV, latest=latest)[0], "")
 
-    def test_without_a_token_nothing_is_read(self) -> None:
-        label, inspect = self._read(
-            env=self.ENV | {"REGISTRY_TOKEN": ""}, latest=AssertionError("read without a token")
-        )
-        self.assertEqual(label, "")
+    def test_without_credentials_latest_is_read_anonymously(self) -> None:
+        # The floor must not quietly drop to the configured line when this step has
+        # no token: `:latest` is still read, with no credentials.
+        for env in (
+            self.ENV | {"REGISTRY_TOKEN": ""},
+            self.ENV | {"REGISTRY_ACTOR": ""},
+            self.ENV | {"REGISTRY_ACTOR": "", "REGISTRY_TOKEN": ""},
+        ):
+            with self.subTest(env=env):
+                label, inspect = self._read(
+                    env=env,
+                    latest={"Labels": {"org.zfs-kinoite-complex.zfs-version": "2.5.1"}},
+                )
+                self.assertEqual(label, "2.5.1")
+                inspect.assert_called_once_with(self.LATEST, creds=None)
+
+    def test_a_refused_token_raises_and_does_not_fall_back_to_the_configured_line(self) -> None:
+        for message in ("denied: permission_denied", "unauthorized: authentication required"):
+            with self.subTest(message=message), self.assertRaises(CiToolError):
+                self._read(env=self.ENV, latest=CiToolError(message))
+
+    def test_a_missing_repository_owner_raises(self) -> None:
+        env = {k: v for k, v in self.ENV.items() if k != "GITHUB_REPOSITORY_OWNER"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("ci_tools.resolve_build_inputs.skopeo_inspect_json_optional") as inspect,
+            self.assertRaises(CiToolError),
+        ):
+            latest_zfs_version_label()
         inspect.assert_not_called()
 
     def test_any_other_registry_failure_raises(self) -> None:

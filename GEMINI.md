@@ -38,8 +38,9 @@ point real hardware with real ZFS pools at it. The bar for changes here is highe
   activates newer pool features can make the previous image unable to import those pools.
   Surface that risk. The build moves to a newer OpenZFS line on its own only when the
   current line cannot support the newest upstream kernel and a newer line can, only from
-  its `x.y.1` or later, never back, and with the visible "OpenZFS moved" notice. Every
-  other line change is the owner's decision (AGENTS.md section 10).
+  its `x.y.1` or later, never back, and with the visible "OpenZFS moved" notice. Any
+  other line change is the owner's decision (AGENTS.md section 10); a red scheduled run
+  is not a reason to bump the line by hand.
 - **Do not push, promote, tag, or delete published artifacts on your own initiative.**
   Registry tags and git history here are outward-facing. Propose; let the maintainer decide.
 - **When unsure whether something is risky, stop and ask.** An interrupted task is cheap

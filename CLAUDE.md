@@ -70,8 +70,10 @@ So the bar for changes here is higher than "tests pass."
    current line cannot support the newest upstream kernel and a newer line can,
    only from that line's `x.y.1` or later, never back to an older line than
    `:latest` runs, and always with the visible "OpenZFS moved" notice. Every
-   other line change, a Renovate bump included, is the owner's decision
-   (AGENTS.md section 10). Nothing here runs `zpool upgrade`.
+   other line change is the owner's decision; the one exception is a Renovate
+   bump to exactly the line `:latest` already runs (AGENTS.md section 10). A red
+   scheduled run is not a reason to bump the line by hand. Nothing here runs
+   `zpool upgrade`.
 
 6. **Do not push, promote, tag, or delete published artifacts on your own
    initiative.** Registry tags and git history here are outward-facing. Propose;

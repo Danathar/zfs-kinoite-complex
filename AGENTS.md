@@ -65,9 +65,11 @@ guidance in sections 1–7 below when they conflict:
    newest upstream kernel and a newer line can, only from that line's `x.y.1` or
    later, never back to an older line than `:latest` runs, and always with the
    visible "OpenZFS moved" notice ("Choosing The OpenZFS Release" in
-   `docs/architecture-overview.md`). Every other line change, including a
-   Renovate bump of `DEFAULT_ZFS_MINOR_VERSION`, is the owner's decision (see
-   section 10). Nothing here runs `zpool upgrade` or creates pools.
+   `docs/architecture-overview.md`). Every other line change is the owner's
+   decision. The one exception is a Renovate bump of `DEFAULT_ZFS_MINOR_VERSION`
+   to exactly the line `:latest` already runs, which only records a move the
+   build already made (see section 10). A red scheduled run is not a reason to
+   bump the line by hand. Nothing here runs `zpool upgrade` or creates pools.
 6. **Do not push, promote, tag, or delete published artifacts on your own initiative.**
    Registry tags and git history here are outward-facing. Propose; let the maintainer
    decide.
@@ -262,21 +264,30 @@ still apply to the pull request; this section only removes the question.
   runs the same version (the same release, or the same pinned SHA) on its
   default branch with green CI and this repository's CI is green on it.
   Name that repository and file in the pull request.
-- **OpenZFS line bumps are never routine.** This overrides "Routine updates"
-  and "Repeating an earlier decision" above. A change to
-  `DEFAULT_ZFS_MINOR_VERSION` is never a routine update, and another
-  repository's choice never counts as approval here. The hive may merge a
-  Renovate OpenZFS line-bump pull request only when this repository's own
-  `:latest` already runs exactly that line (its
-  `org.zfs-kinoite-complex.zfs-version` label), and the diff changes only
-  `DEFAULT_ZFS_MINOR_VERSION` to that line. That merge only records a move
-  the automatic selection already made. Otherwise it waits for the owner.
 - **Fixing a red scheduled run.** When a scheduled or nightly run fails and
   the cause is in this repository (a script, a test, a pin, a timeout), fix
   it. File for the owner only when the fix needs something in the list below.
 
+**OpenZFS line bumps are the exception.** This overrides every case above,
+"Routine updates", "Repeating an earlier decision" and "Fixing a red scheduled
+run" included. `DEFAULT_ZFS_MINOR_VERSION` is a pin, but a red nightly is never
+a reason to hand-write a line bump:
+
+- An OpenZFS line bump (`DEFAULT_ZFS_MINOR_VERSION`, for example `2.4` to
+  `2.5`) is never a routine update, and another repository's choice never
+  counts as approval here.
+- The hive may merge a Renovate OpenZFS line-bump pull request only when this
+  repository's own `:latest` already runs exactly that line (its
+  `org.zfs-kinoite-complex.zfs-version` label), and the diff changes only
+  `DEFAULT_ZFS_MINOR_VERSION` to that line. That records a move the build
+  already made on its own; it changes nothing that ships.
+- Otherwise it waits for the owner.
+
 Always ask the owner first for:
 
+- the configured OpenZFS line (`DEFAULT_ZFS_MINOR_VERSION`) and the
+  line-selection rule in `ci_tools/zfs_release.py` (except the Renovate case
+  above);
 - signing keys, and anything that reads, moves or rotates a secret;
 - a new permission, token scope, secret or repository setting;
 - turning a check off, loosening it, or adding an exception or allow-list

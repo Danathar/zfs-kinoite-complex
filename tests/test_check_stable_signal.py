@@ -622,6 +622,7 @@ class FindShippedCommitTests(unittest.TestCase):
         """
         inspected: list[str] = []
         self.list_reads = 0
+        self.list_timeouts: list[float] = []
         self.sleep = MagicMock()
         self.timeouts: list[float | None] = []
 
@@ -638,10 +639,11 @@ class FindShippedCommitTests(unittest.TestCase):
                 raise digest
             return {"Digest": digest}
 
-        def list_tags(repository_ref: str, *, creds: str | None) -> list[str]:
+        def list_tags(repository_ref: str, *, creds: str | None, timeout: float) -> list[str]:
             self.assertEqual(repository_ref, self.REPO)
             self.assertEqual(creds, "actor:token")
             self.list_reads += 1
+            self.list_timeouts.append(timeout)
             if list_outcomes is not None:
                 outcome = list_outcomes.pop(0)
                 if isinstance(outcome, Exception):
@@ -710,10 +712,11 @@ class FindShippedCommitTests(unittest.TestCase):
         self.assertEqual(len(inspected), MAX_AUDIT_TAGS_INSPECTED)
 
     def test_the_walk_stops_at_its_deadline_and_is_unknown(self) -> None:
-        # A fake clock: the walk starts at 0, the first inspect happens at 1s,
-        # and the next check reads the deadline exactly, so the walk stops
-        # before reaching the tag that would have matched.
-        times = iter([0.0, 1.0, AUDIT_TAG_WALK_DEADLINE_SECONDS])
+        # A fake clock, one value per read of it: the walk starts at 0, the tag
+        # listing starts at 0.5s, the first inspect is checked and starts at 1s, and
+        # the next check reads the deadline exactly, so the walk stops before
+        # reaching the tag that would have matched.
+        times = iter([0.0, 0.5, 1.0, 1.0, AUDIT_TAG_WALK_DEADLINE_SECONDS])
         found, inspected = self.run_find(
             tags=["stable-10-bbbbbbb", "stable-9-aaaaaaa"],
             digests={"stable-10-bbbbbbb": "sha256:other", "stable-9-aaaaaaa": "sha256:latest"},
@@ -723,7 +726,16 @@ class FindShippedCommitTests(unittest.TestCase):
         self.assertEqual(inspected, [f"{self.REPO}:stable-10-bbbbbbb"])
 
     def test_the_walk_still_matches_just_before_its_deadline(self) -> None:
-        times = iter([0.0, 1.0, AUDIT_TAG_WALK_DEADLINE_SECONDS - 0.5])
+        times = iter(
+            [
+                0.0,
+                0.5,
+                1.0,
+                1.0,
+                AUDIT_TAG_WALK_DEADLINE_SECONDS - 0.5,
+                AUDIT_TAG_WALK_DEADLINE_SECONDS - 0.5,
+            ]
+        )
         found, _ = self.run_find(
             tags=["stable-10-bbbbbbb", "stable-9-aaaaaaa"],
             digests={"stable-10-bbbbbbb": "sha256:other", "stable-9-aaaaaaa": "sha256:latest"},
@@ -732,9 +744,19 @@ class FindShippedCommitTests(unittest.TestCase):
         self.assertEqual(found, "aaaaaaa")
 
     def test_each_inspect_gets_only_the_time_left_before_the_deadline(self) -> None:
-        # The first inspect starts at 1s, the second 10s before the deadline: neither may
-        # run past it, and neither gets more than the usual registry ceiling.
-        times = iter([0.0, 1.0, AUDIT_TAG_WALK_DEADLINE_SECONDS - 10.0])
+        # The tag listing starts at 0.5s, the first inspect at 1s, the second 10s
+        # before the deadline: none may run past it, and none gets more than the
+        # usual registry ceiling.
+        times = iter(
+            [
+                0.0,
+                0.5,
+                1.0,
+                1.0,
+                AUDIT_TAG_WALK_DEADLINE_SECONDS - 10.0,
+                AUDIT_TAG_WALK_DEADLINE_SECONDS - 10.0,
+            ]
+        )
         self.run_find(
             tags=["stable-10-bbbbbbb", "stable-9-aaaaaaa"],
             digests={"stable-10-bbbbbbb": "sha256:other", "stable-9-aaaaaaa": "sha256:latest"},
@@ -744,12 +766,71 @@ class FindShippedCommitTests(unittest.TestCase):
             self.timeouts,
             [min(REGISTRY_METADATA_TIMEOUT, AUDIT_TAG_WALK_DEADLINE_SECONDS - 1.0), 10.0],
         )
+        self.assertEqual(self.list_timeouts, [REGISTRY_METADATA_TIMEOUT])
 
-    def test_the_deadline_is_well_under_the_preflight_job_limit(self) -> None:
+    def test_the_tag_listing_gets_only_the_time_left_too(self) -> None:
+        times = iter([0.0, AUDIT_TAG_WALK_DEADLINE_SECONDS - 7.0])
+        self.run_find(tags=[], digests={}, clock=lambda: next(times))
+        self.assertEqual(self.list_timeouts, [7.0])
+
+    def test_a_retry_gets_the_time_left_when_it_starts_not_the_first_attempts_budget(self) -> None:
+        # 130s are left when the first inspect starts, so it gets the full 120s and
+        # fails after running 100s. The retry starts with 25s left, so it gets 25s
+        # and not another 120s, which would run 95s past the deadline.
+        start = AUDIT_TAG_WALK_DEADLINE_SECONDS - 130.0
+        times = iter(
+            [
+                0.0,  # the walk starts
+                0.5,  # the tag listing starts
+                start,  # tag check
+                start,  # first inspect starts: 130s left
+                start + 100.0,  # the retry check, after the failed attempt
+                start + 105.0,  # the retry starts, after the 5s delay: 25s left
+            ]
+        )
+        found, inspected = self.run_find(
+            tags=["stable-9-aaaaaaa"],
+            digests={"stable-9-aaaaaaa": [CiToolError("timed out"), "sha256:latest"]},
+            clock=lambda: next(times),
+        )
+        self.assertEqual(found, "aaaaaaa")
+        self.assertEqual(len(inspected), 2)
+        self.assertEqual(self.timeouts, [REGISTRY_METADATA_TIMEOUT, 25.0])
+
+    def test_a_retry_whose_delay_used_up_the_deadline_never_reads(self) -> None:
+        times = iter(
+            [
+                0.0,
+                0.5,
+                1.0,
+                1.0,
+                AUDIT_TAG_WALK_DEADLINE_SECONDS - REGISTRY_RETRY_DELAY_SECONDS - 0.5,
+                AUDIT_TAG_WALK_DEADLINE_SECONDS,  # the delay ended exactly at the deadline
+            ]
+        )
+        found, inspected = self.run_find(
+            tags=["stable-9-aaaaaaa"],
+            digests={"stable-9-aaaaaaa": [CiToolError("503"), "sha256:latest"]},
+            clock=lambda: next(times),
+        )
+        self.assertEqual(found, "")
+        self.assertEqual(len(inspected), 1)
+
+    def test_the_gates_worst_case_stays_under_the_preflight_job_limit(self) -> None:
+        # The sum the comment above `AUDIT_TAG_WALK_DEADLINE_SECONDS` shows: the
+        # walk, three single-attempt registry reads, and the 30-second GitHub
+        # calls (release pages, five META reads, one for the held skip, one compare).
+        github_call = 30.0
+        worst_case = (
+            AUDIT_TAG_WALK_DEADLINE_SECONDS
+            + 3 * REGISTRY_METADATA_TIMEOUT
+            + (zfs_release.MAX_RELEASE_PAGES + 5 + 1 + 1) * github_call
+        )
+        self.assertEqual(worst_case, 1020.0)
         text = (REPO_ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
         preflight = text.split("\n  preflight:\n", 1)[1]
         minutes = int(re.search(r"^    timeout-minutes: (\d+)$", preflight, re.MULTILINE).group(1))
-        self.assertLessEqual(AUDIT_TAG_WALK_DEADLINE_SECONDS * 2, minutes * 60)
+        self.assertLess(worst_case, minutes * 60)
 
     def test_empty_latest_digest_is_unknown_without_registry_calls(self) -> None:
         with patch("ci_tools.check_stable_signal._list_repository_tags") as list_tags:
@@ -820,10 +901,10 @@ class FindShippedCommitTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_no_retry_starts_when_its_delay_would_pass_the_deadline(self) -> None:
-        # Clock: walk start, the tag check, then the retry check, which lands
-        # exactly where the delay would reach the deadline.
+        # Clock: walk start, the listing, the tag check, the inspect start, then the
+        # retry check, which lands exactly where the delay would reach the deadline.
         times = iter(
-            [0.0, 1.0, AUDIT_TAG_WALK_DEADLINE_SECONDS - REGISTRY_RETRY_DELAY_SECONDS]
+            [0.0, 0.5, 1.0, 1.0, AUDIT_TAG_WALK_DEADLINE_SECONDS - REGISTRY_RETRY_DELAY_SECONDS]
         )
         found, inspected = self.run_find(
             tags=["stable-9-aaaaaaa"],
@@ -836,7 +917,14 @@ class FindShippedCommitTests(unittest.TestCase):
 
     def test_a_retry_starts_when_its_delay_ends_before_the_deadline(self) -> None:
         times = iter(
-            [0.0, 1.0, AUDIT_TAG_WALK_DEADLINE_SECONDS - REGISTRY_RETRY_DELAY_SECONDS - 0.5]
+            [
+                0.0,
+                0.5,
+                1.0,
+                1.0,
+                AUDIT_TAG_WALK_DEADLINE_SECONDS - REGISTRY_RETRY_DELAY_SECONDS - 0.5,
+                AUDIT_TAG_WALK_DEADLINE_SECONDS - 0.5,
+            ]
         )
         found, inspected = self.run_find(
             tags=["stable-9-aaaaaaa"],
@@ -852,8 +940,10 @@ class FindShippedCommitTests(unittest.TestCase):
         with patch(
             "ci_tools.promote_stable.list_repository_tags", return_value=["latest"]
         ) as list_tags:
-            tags = check_stable_signal._list_repository_tags(self.REPO, creds="actor:token")
-        list_tags.assert_called_once_with(self.REPO, creds="actor:token")
+            tags = check_stable_signal._list_repository_tags(
+                self.REPO, creds="actor:token", timeout=12.5
+            )
+        list_tags.assert_called_once_with(self.REPO, creds="actor:token", timeout=12.5)
         self.assertEqual(tags, ["latest"])
 
 

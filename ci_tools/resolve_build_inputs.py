@@ -45,7 +45,6 @@ from ci_tools.common import (
     write_github_outputs,
 )
 from ci_tools.zfs_release import (
-    resolve_latest_zfs_version,
     resolve_linux_maximum,
     select_zfs_version,
     zfs_line_of,
@@ -122,6 +121,9 @@ class ResolvedBuildInputs:
     - `latest_zfs_minor_version` is the line `:latest` ran before this build, or "" when it
       could not be told. The triage workflow compares it with `zfs_minor_version` to say
       when a promoted build moved to a newer OpenZFS line.
+    - `zfs_version_locked` is true only when a lock file replay pinned `zfs_version`, so
+      the version came from the lock and not from `select_zfs_version`. A replay whose
+      lock names no version selects it live, and this stays false.
     """
 
     version: str
@@ -147,6 +149,7 @@ class ResolvedBuildInputs:
     # OpenZFS does not support that kernel yet; "" when it did not.
     kernel_held_from: str = ""
     latest_zfs_minor_version: str = ""
+    zfs_version_locked: bool = False
 
 
 @dataclass(frozen=True)
@@ -522,25 +525,19 @@ def find_held_base(
 
 def latest_zfs_version_label() -> str:
     """
-    Return the `zfs-version` label of this repository's `:latest`, or "" if it cannot be told.
+    Return the `zfs-version` label of this repository's `:latest`, or "".
 
-    "" when `:latest` does not exist, has no such label, or this step has no
-    owner or token to read it with (a pull request from a fork). The selection
-    then uses the configured line as its floor, and promotion still refuses to
-    move `:latest` to an older OpenZFS line. Any other registry failure raises.
+    "" means there is no `:latest` yet, or it carries no label. The read uses the
+    job's token when `REGISTRY_ACTOR` and `REGISTRY_TOKEN` are both set and is
+    anonymous otherwise, so a step without credentials still learns the floor
+    instead of quietly dropping to the configured line. Any other registry
+    failure raises, a refused token included: an unknown floor must not be read
+    as "no floor". A caller that cannot read `:latest` fails; it does not fall
+    back to the configured line.
     """
-    owner = optional_env("GITHUB_REPOSITORY_OWNER")
-    creds = registry_creds_from_env()
-    if not owner or not creds:
-        print(
-            "Cannot read :latest's OpenZFS line without GITHUB_REPOSITORY_OWNER, "
-            "REGISTRY_ACTOR and REGISTRY_TOKEN; using the configured line as the floor."
-        )
-        return ""
-    latest_ref = (
-        f"docker://ghcr.io/{normalize_owner(owner)}/{require_env_or_default('IMAGE_NAME')}:latest"
-    )
-    latest = skopeo_inspect_json_optional(latest_ref, creds=creds)
+    image_org = normalize_owner(require_env("GITHUB_REPOSITORY_OWNER"))
+    latest_ref = f"docker://ghcr.io/{image_org}/{require_env_or_default('IMAGE_NAME')}:latest"
+    latest = skopeo_inspect_json_optional(latest_ref, creds=registry_creds_from_env())
     return str(((latest or {}).get("Labels") or {}).get(ZFS_VERSION_LABEL) or "")
 
 
@@ -642,6 +639,7 @@ def write_resolved_build_outputs(inputs: ResolvedBuildInputs) -> None:
             "lock_file_path": inputs.lock_file_path,
             "kernel_held_from": inputs.kernel_held_from,
             "latest_zfs_minor_version": inputs.latest_zfs_minor_version,
+            "zfs_version_locked": "true" if inputs.zfs_version_locked else "false",
         }
     )
 
@@ -820,10 +818,15 @@ def resolve_build_inputs() -> BuildInputResolution:
     # before any hold), with `:latest`'s line as the floor; see
     # `select_zfs_version`.
     latest_zfs_version = latest_zfs_version_label()
-    if use_input_lock:
-        zfs_version = configured.locked_zfs_version or resolve_latest_zfs_version(
-            zfs_minor_version
-        )
+    #
+    # A replay whose lock names no version selects one exactly as a fresh run
+    # does, against the replayed base's kernel and with `:latest`'s line as the
+    # floor. Re-resolving on the lock's own line, with no floor, would build a
+    # whole image from an older line than `:latest` runs, which promotion then
+    # refuses. There is no Kinoite reason to differ: the selection reads only the
+    # base's kernel label, never the base's contents.
+    if configured.locked_zfs_version:
+        zfs_version = configured.locked_zfs_version
     else:
         selection = select_zfs_version(
             configured_line=zfs_minor_version,
@@ -974,6 +977,7 @@ def resolve_build_inputs() -> BuildInputResolution:
             lock_file_path=lock_file_path,
             kernel_held_from=kernel_held_from,
             latest_zfs_minor_version=zfs_line_of(latest_zfs_version),
+            zfs_version_locked=bool(configured.locked_zfs_version),
         ),
         label_kernel_release=label_kernel_release,
         candidate_tags=tuple(candidate_tags),

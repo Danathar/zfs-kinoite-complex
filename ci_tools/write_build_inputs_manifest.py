@@ -62,6 +62,10 @@ def main() -> None:
             # zfs_minor_version to open the "OpenZFS moved" notice after a
             # promoted build moved to a newer line.
             "latest_zfs_minor_version": optional_env("LATEST_ZFS_MINOR_VERSION"),
+            # True only when a lock file replay pinned the OpenZFS version. The
+            # "OpenZFS moved" notice says the version came from the lock only
+            # then; a replay whose lock names no version selected it live.
+            "zfs_version_locked": optional_env("ZFS_VERSION_LOCKED") == "true",
         },
     }
 

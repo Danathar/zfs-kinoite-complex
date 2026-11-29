@@ -1,16 +1,17 @@
 """
 Script: tests/test_workflow_zfs_line_move_issue.py
-What: Tests the github-script step in .github/workflows/akmods-failure-triage.yml that opens or
-updates the informational `OpenZFS moved from X to Y` issue.
-Doing: Takes the step's own `script:` text from the workflow, runs it under node in a temporary
-directory holding a build-inputs manifest, with stand-ins for `github`, `context` and `core` that
-record every API call, and checks the calls made for each combination of line change and
-promote-stable result.
+What: Tests the two github-script steps in .github/workflows/akmods-failure-triage.yml that
+serve the informational `OpenZFS moved from X to Y` issue: "Check whether this run promoted" and
+"Open or update the OpenZFS line-move notice".
+Doing: Takes each step's own `script:` text from the workflow and runs it under node with
+stand-ins for `github`, `context` and `core` that record every API call, and checks the calls made
+for each combination of promote-stable result and existing issues. The wording and the trigger
+are tested in tests/test_zfs_line_notice.py.
 Why: The notice must fire only when a promoted build moved to a newer OpenZFS line. A
 build-inputs artifact also exists for a run that did not promote, so a notice keyed on the
 manifest alone would announce a move that never reached `:latest`.
-Goal: Make a change to when this notice opens, or to whose issue it writes, fail on the pull
-request that makes it.
+Goal: Make a change to what counts as promoted, or to whose issue the notice writes, fail on the
+pull request that makes it.
 
 This reads the workflow's own text. The tests skip without PyYAML or without node; the CI runner
 image has both.
@@ -22,7 +23,6 @@ import json
 import os
 import shutil
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -37,24 +37,19 @@ BUILD_PATH = REPO_ROOT / ".github" / "workflows" / "build.yml"
 RUNBOOK_PATH = REPO_ROOT / "docs" / "ai-ops-runbook.md"
 NODE = shutil.which("node")
 
-STEP = "Open or update the OpenZFS line-move notice"
+PROMOTED_STEP = "Check whether this run promoted"
+NOTICE_STEP = "Open or update the OpenZFS line-move notice"
 TITLE = "OpenZFS moved from 2.4 to 2.5"
+BODY = "`:latest` now runs OpenZFS `2.5.1`, on the 2.5 line.\n\nThis is a notice."
 BOT = "github-actions[bot]"
 PROMOTE_JOB = "Promote Candidate To Stable"
 RUN = {"id": 123, "html_url": "https://github.com/o/r/actions/runs/123", "head_sha": "0123abc"}
 
-MOVED_INPUTS = {
-    "zfs_minor_version": "2.5",
-    "zfs_version": "2.5.1",
-    "latest_zfs_minor_version": "2.4",
-    "kernel_release": "7.3.4-200.fc44.x86_64",
-}
-
-# Runs the step body the way actions/github-script does. Every API call is recorded, and
-# `core.summary` records what it would write to the step summary.
+# Runs a step body the way actions/github-script does. Every API call and every output is
+# recorded; the step's `env:` is handed over as `process.env`.
 HARNESS = r"""
-const fs = require('fs');
-const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+Object.assign(process.env, input.env);
 const calls = [];
 const listForRepo = function listForRepo() { throw new Error('call it through paginate'); };
 const listJobsForWorkflowRun = function listJobsForWorkflowRun() {
@@ -78,18 +73,15 @@ const github = {
       listForRepo,
       create: record('create', { data: { number: 99 } }),
       update: record('update', { data: {} }),
-      createComment: record('createComment', { data: {} }),
     },
     actions: { listJobsForWorkflowRun },
   },
 };
 const context = { repo: { owner: 'o', repo: 'r' }, payload: { workflow_run: input.run } };
-const summary = {
-  addHeading: (text, level) => { calls.push(['summaryHeading', { text, level }]); return summary; },
-  addRaw: (text) => { calls.push(['summaryRaw', { text }]); return summary; },
-  write: async () => { calls.push(['summaryWrite', {}]); return summary; },
+const core = {
+  info: () => {},
+  setOutput: (name, value) => { calls.push(['setOutput', { name, value }]); },
 };
-const core = { info: () => {}, summary };
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 new AsyncFunction('github', 'context', 'core', input.script)(github, context, core).then(
   () => process.stdout.write(JSON.stringify(calls)),
@@ -114,26 +106,26 @@ def issue(number: int, title: str = TITLE, login: str = BOT, pull_request: bool 
 class ZfsLineMoveIssueTests(unittest.TestCase):
     def setUp(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-        steps = {
+        self.steps = {
             step["name"]: step for step in workflow["jobs"]["triage"]["steps"] if "name" in step
         }
-        self.assertIn(STEP, steps, f"no step named {STEP!r}; was it renamed?")
-        self.step = steps[STEP]
-        self.assertTrue(self.step["uses"].startswith("actions/github-script@"), self.step["uses"])
-        self.work_dir = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.work_dir)
+        for name in (PROMOTED_STEP, NOTICE_STEP):
+            self.assertIn(name, self.steps, f"no step named {name!r}; was it renamed?")
+            self.assertTrue(
+                self.steps[name]["uses"].startswith("actions/github-script@"),
+                self.steps[name]["uses"],
+            )
 
-    def write_manifest(self, inputs: dict) -> None:
-        path = self.work_dir / "artifacts" / "build-inputs" / "build-inputs.json"
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"schema_version": 1, "inputs": inputs}), encoding="utf-8")
-
-    def run_step(self, *, jobs: list[dict], issues: list[dict] | None = None) -> list[list]:
+    def run_step(
+        self, name: str, *, jobs: list[dict] | None = None, issues: list[dict] | None = None,
+        env: dict | None = None,
+    ) -> list[list]:
         payload = {
-            "script": self.step["with"]["script"],
+            "script": self.steps[name]["with"]["script"],
             "run": RUN,
-            "jobs": jobs,
+            "jobs": jobs or [],
             "issues": issues or [],
+            "env": env or {},
         }
         result = subprocess.run(
             [NODE, "-e", HARNESS],
@@ -142,91 +134,71 @@ class ZfsLineMoveIssueTests(unittest.TestCase):
             text=True,
             check=False,
             timeout=30,
-            cwd=self.work_dir,
             env=dict(os.environ),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def promoted(self, jobs: list[dict]) -> str:
+        calls = self.run_step(PROMOTED_STEP, jobs=jobs)
+        outputs = [params["value"] for name, params in calls if name == "setOutput"]
+        self.assertEqual(len(outputs), 1)
+        return outputs[0]
+
+    def notice(self, issues: list[dict] | None = None) -> list[list]:
+        return self.run_step(
+            NOTICE_STEP, issues=issues, env={"NOTICE_TITLE": TITLE, "NOTICE_BODY": BODY}
+        )
+
     def writes(self, calls: list[list]) -> list[tuple[str, int | None]]:
         return [
             (name, params.get("issue_number"))
             for name, params in calls
-            if name in {"create", "update", "createComment"}
+            if name in {"create", "update"}
         ]
 
     def test_the_promote_job_name_is_the_one_build_yml_runs(self) -> None:
         build = yaml.safe_load(BUILD_PATH.read_text(encoding="utf-8"))
         self.assertEqual(build["jobs"]["promote-stable"]["name"], PROMOTE_JOB)
-        self.assertIn(f"'{PROMOTE_JOB}'", self.step["with"]["script"])
+        self.assertIn(f"'{PROMOTE_JOB}'", self.steps[PROMOTED_STEP]["with"]["script"])
 
-    def test_the_manifest_fields_are_the_ones_the_writer_records(self) -> None:
-        writer = (REPO_ROOT / "ci_tools" / "write_build_inputs_manifest.py").read_text("utf-8")
-        self.assertIn(
-            '"latest_zfs_minor_version": optional_env("LATEST_ZFS_MINOR_VERSION")', writer
-        )
-        self.assertIn('"zfs_minor_version": require_env("ZFS_MINOR_VERSION")', writer)
-        script = self.step["with"]["script"]
-        self.assertIn("inputs.latest_zfs_minor_version", script)
-        self.assertIn("inputs.zfs_minor_version", script)
-
-    def test_a_promoted_move_opens_the_notice_and_writes_the_summary(self) -> None:
-        self.write_manifest(MOVED_INPUTS)
-        calls = self.run_step(jobs=[job("Build Candidate Image"), job()])
-        listing = next(params for name, params in calls if name == "listJobs")
-        self.assertEqual(listing["run_id"], RUN["id"])
-        self.assertEqual(self.writes(calls), [("create", None)])
-        created = next(params for name, params in calls if name == "create")
-        self.assertEqual(created["title"], TITLE)
-        body = created["body"]
-        self.assertIn("Existing pools are untouched.", body)
-        self.assertIn("`zpool upgrade`", body)
-        self.assertIn("will not import on the previous image", body)
-        self.assertIn("Nothing needs doing.", body)
-        self.assertIn("`2.5.1`", body)
-        self.assertIn(RUN["html_url"], body)
-        self.assertIn(["summaryHeading", {"text": TITLE, "level": 2}], calls)
-        self.assertEqual(calls[-1][0], "summaryWrite")
-
-    def test_a_repeat_updates_the_bots_open_notice(self) -> None:
-        self.write_manifest(MOVED_INPUTS)
-        calls = self.run_step(
-            jobs=[job()],
-            issues=[issue(7, login="someone"), issue(8, pull_request=True), issue(9)],
-        )
-        self.assertEqual(self.writes(calls), [("update", 9)])
-
-    def test_nothing_is_opened_when_promotion_did_not_succeed(self) -> None:
-        self.write_manifest(MOVED_INPUTS)
+    def test_a_run_counts_as_promoted_only_when_the_promote_job_succeeded(self) -> None:
+        self.assertEqual(self.promoted([job("Build Candidate Image"), job()]), "true")
         for jobs in (
             [],
             [job(conclusion="skipped")],
             [job(conclusion="failure")],
+            [job(conclusion="cancelled")],
             [job("Build Candidate Image")],
         ):
             with self.subTest(jobs=jobs):
-                self.assertEqual(self.writes(self.run_step(jobs=jobs)), [])
+                self.assertEqual(self.promoted(jobs), "false")
 
-    def test_nothing_is_opened_when_the_line_did_not_move(self) -> None:
-        for latest in ("2.5", "2.6", "", None, "2.5.1"):
-            with self.subTest(latest=latest):
-                shutil.rmtree(self.work_dir / "artifacts", ignore_errors=True)
-                inputs = dict(MOVED_INPUTS)
-                if latest is None:
-                    del inputs["latest_zfs_minor_version"]
-                else:
-                    inputs["latest_zfs_minor_version"] = latest
-                self.write_manifest(inputs)
-                calls = self.run_step(jobs=[job()])
-                self.assertEqual(self.writes(calls), [])
-                # The job list is not even read: the manifest already says no move.
-                self.assertNotIn("listJobs", [name for name, _ in calls])
+    def test_the_jobs_listing_is_for_this_run_and_its_latest_attempt(self) -> None:
+        calls = self.run_step(PROMOTED_STEP, jobs=[job()])
+        listing = next(params for name, params in calls if name == "listJobs")
+        self.assertEqual(listing["run_id"], RUN["id"])
+        self.assertEqual(listing["filter"], "latest")
 
-    def test_lines_compare_numerically(self) -> None:
-        self.write_manifest(MOVED_INPUTS | {"zfs_minor_version": "2.10"})
-        calls = self.run_step(jobs=[job()])
+    def test_the_notice_is_created_with_the_title_and_body_it_was_handed(self) -> None:
+        calls = self.notice()
+        self.assertEqual(self.writes(calls), [("create", None)])
         created = next(params for name, params in calls if name == "create")
-        self.assertEqual(created["title"], "OpenZFS moved from 2.4 to 2.10")
+        self.assertEqual(created["title"], TITLE)
+        self.assertEqual(created["body"], BODY)
+
+    def test_a_repeat_updates_the_bots_open_notice(self) -> None:
+        calls = self.notice(
+            issues=[
+                issue(7, login="someone"),
+                issue(8, pull_request=True),
+                issue(10, title="OpenZFS moved from 2.3 to 2.4"),
+                issue(9),
+            ]
+        )
+        self.assertEqual(self.writes(calls), [("update", 9)])
+        updated = next(params for name, params in calls if name == "update")
+        self.assertEqual(updated["body"], BODY)
 
     def test_the_runbook_describes_this_notice(self) -> None:
         runbook = RUNBOOK_PATH.read_text(encoding="utf-8")
@@ -234,9 +206,11 @@ class ZfsLineMoveIssueTests(unittest.TestCase):
         self.assertIn("`OpenZFS moved from X to", section)
         self.assertIn("informational and asks for nothing", section)
         self.assertIn("`zpool upgrade`", section)
-
-    def test_no_manifest_writes_nothing(self) -> None:
-        self.assertEqual(self.run_step(jobs=[job()]), [])
+        # Each cause the notice words, so a reader of the issue finds it described here.
+        self.assertIn("a replay whose lock names no version", section)
+        self.assertIn("a replay of a lock that pinned a version", section)
+        self.assertIn("`use_input_lock`", section)
+        self.assertIn("`zfs_version_locked`", section)
 
 
 if __name__ == "__main__":

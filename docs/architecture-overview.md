@@ -865,15 +865,22 @@ model and the cosign v3 compatibility flags.
 2. `build-pr.yml`: read-only validation inputs plus no-push build
 3. `test.yml`: Python unit tests for repository-owned CI helpers and image-build helpers
 4. `akmods-failure-triage.yml`: `workflow_run` visibility workflow that opens, updates, and closes sticky akmods failure issues, and re-runs the pull request builds a cleared failure stopped
-   - failed shared-akmods builds upload `akmods-failure.json` before the job exits
+   - failed shared-akmods builds upload `akmods-failure.json` before the job exits;
+     so does a preflight gate or a resolve step that could not read an OpenZFS
+     `META` file, which is the one payload that exists without an akmods build
+     having run
    - `upstream-compat` marks known ZFS/kernel compatibility failures; the build
      still fails and `latest` is not promoted
+   - `zfs-metadata` marks a failed read of an OpenZFS `META` file while choosing
+     the release; the run stays red and the next run tries again
    - when OpenZFS configure metadata shows `ZFS_META_KVER_MAX` below the
      resolved base-image kernel, the job summary and sticky payload call out
      that this is an intentional fail-closed protection
    - after a promoted build on a newer OpenZFS line than the previous `:latest`,
      it opens or updates one informational `OpenZFS moved from X to Y` issue
-     (see "Choosing The OpenZFS Release" above)
+     (`zfs-line-notice`, see "Choosing The OpenZFS Release" above). Its steps run
+     after the badge publish and are `continue-on-error`, so a failure in the notice
+     never skips the badges or fails the job
 
 ## Design Principles
 

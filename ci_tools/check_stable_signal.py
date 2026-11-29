@@ -105,16 +105,30 @@ MAX_AUDIT_TAGS_INSPECTED = 10
 # take up to `REGISTRY_METADATA_TIMEOUT`, so ten slow inspects alone could
 # outlast the preflight job's `timeout-minutes`. Past this deadline the walk
 # stops and reports the shipped commit as unknown, which builds. The deadline is
-# checked before each read, and each inspect is given only the time left before
-# it (never more than `REGISTRY_METADATA_TIMEOUT`), so the walk itself never
-# runs past it.
+# checked before each read, and every attempt of every read (the tag listing, each
+# inspect and each retry) is given only the time left when that attempt starts,
+# never more than `REGISTRY_METADATA_TIMEOUT` (`_attempt_budget`), so the walk
+# itself never runs past it. The 5s delay before a retry is inside the walk too:
+# no retry starts when its delay would reach the deadline.
 #
-# The worst case for the whole gate is this deadline plus its other bounded
-# calls: the signal-image, `:latest`, held-copy and tag-list registry reads (each
-# at most `REGISTRY_METADATA_TIMEOUT`), and the GitHub API calls (each at most
-# 30 seconds): up to `MAX_RELEASE_PAGES` release pages, one META read per
-# OpenZFS line the selection tries plus one for the held skip, and one compare.
-# That stays under the preflight job's `timeout-minutes` in build.yml.
+# Worst case for the whole gate, in seconds. Only the walk retries; every other
+# read is a single attempt, so there is nothing else to multiply:
+#
+#   audit-tag walk (tag list, <= 10 inspects, all retries and delays)    300
+#   signal-image inspect                       1 x REGISTRY_METADATA_TIMEOUT 120
+#   `:latest` inspect                          1 x REGISTRY_METADATA_TIMEOUT 120
+#   held-base copy inspect                     1 x REGISTRY_METADATA_TIMEOUT 120
+#   OpenZFS release pages     MAX_RELEASE_PAGES (5) x 30s GitHub call        150
+#   META reads, floor line + 4 newer lines     5 x 30s GitHub call           150
+#   META read for the held skip                1 x 30s GitHub call            30
+#   compare API                                1 x 30s GitHub call            30
+#                                                                     total 1020
+#
+# 1020s is 17 minutes, against the preflight job's 20-minute (1200s)
+# `timeout-minutes` in build.yml. The 180s left over covers checkout, the tool
+# install and up to six more META reads (a selection that tries up to eleven
+# lines). `tests/test_check_stable_signal.py` computes the sum from these
+# constants and fails when it reaches the job limit.
 AUDIT_TAG_WALK_DEADLINE_SECONDS = 300.0
 
 
@@ -235,7 +249,7 @@ def is_push_ignored_path(path: str) -> bool:
     return any(_github_glob_regex(pattern).match(path) for pattern in PUSH_PATHS_IGNORE)
 
 
-def _list_repository_tags(repository_ref: str, *, creds: str) -> list[str]:
+def _list_repository_tags(repository_ref: str, *, creds: str, timeout: float) -> list[str]:
     """
     Return every tag in `repository_ref`, through promotion's own lister.
 
@@ -244,26 +258,46 @@ def _list_repository_tags(repository_ref: str, *, creds: str) -> list[str]:
     """
     from ci_tools.promote_stable import list_repository_tags
 
-    return list_repository_tags(repository_ref, creds=creds)
+    return list_repository_tags(repository_ref, creds=creds, timeout=timeout)
 
 
 T = TypeVar("T")
 
 
-def _read_with_retries(read: Callable[[], T], *, deadline: float) -> T:
+def _attempt_budget(deadline: float) -> float:
+    """
+    Return the seconds one registry read may take if it starts now.
+
+    The time left before `deadline`, never more than `REGISTRY_METADATA_TIMEOUT`.
+    Read at the start of every attempt, so a retry that starts late gets only
+    what is left and not the budget its first attempt was given. Raises when
+    nothing is left, which the caller turns into "unknown".
+    """
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise CiToolError("The audit-tag walk reached its deadline")
+    return min(REGISTRY_METADATA_TIMEOUT, remaining)
+
+
+def _read_with_retries(read: Callable[[float], T], *, deadline: float) -> T:
     """
     Run one registry read, retrying a `CiToolError` before giving up.
+
+    `read` is called with the time budget for that one attempt, computed when
+    the attempt starts (`_attempt_budget`), and must not run longer.
 
     One transient registry error would otherwise read as "the shipped commit is
     unknown" and cost a full build and a new image digest for unchanged source.
     A retry only repeats the read: it either returns the registry's answer or
     raises again, and the caller still turns a raise into a build. No retry
-    starts when its delay would run past `deadline`, so retries cannot stretch
-    the walk beyond the bound `AUDIT_TAG_WALK_DEADLINE_SECONDS` sets.
+    starts when its delay would run past `deadline`, and no attempt runs longer
+    than the time left before it, so retries cannot stretch the walk beyond the
+    bound `AUDIT_TAG_WALK_DEADLINE_SECONDS` sets.
     """
     for attempt in range(1, REGISTRY_RETRY_ATTEMPTS):
+        budget = _attempt_budget(deadline)
         try:
-            return read()
+            return read(budget)
         except CiToolError as exc:
             if monotonic() + REGISTRY_RETRY_DELAY_SECONDS >= deadline:
                 raise
@@ -273,7 +307,7 @@ def _read_with_retries(read: Callable[[], T], *, deadline: float) -> T:
                 flush=True,
             )
             sleep(REGISTRY_RETRY_DELAY_SECONDS)
-    return read()
+    return read(_attempt_budget(deadline))
 
 
 def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, creds: str) -> str:
@@ -300,7 +334,8 @@ def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, 
     deadline = monotonic() + AUDIT_TAG_WALK_DEADLINE_SECONDS
     try:
         tags = _read_with_retries(
-            lambda: _list_repository_tags(repository_ref, creds=creds), deadline=deadline
+            lambda budget: _list_repository_tags(repository_ref, creds=creds, timeout=budget),
+            deadline=deadline,
         )
         audit_tags = sorted(
             (tag for tag in tags if STABLE_RE.match(tag)),
@@ -308,16 +343,14 @@ def find_shipped_commit(*, image_org: str, image_name: str, latest_digest: str, 
             reverse=True,
         )
         for tag in audit_tags[:MAX_AUDIT_TAGS_INSPECTED]:
-            now = monotonic()
-            if now >= deadline:
+            if monotonic() >= deadline:
                 print(
                     f"Gave up reading the audit tags of {repository_ref} after "
                     f"{AUDIT_TAG_WALK_DEADLINE_SECONDS:.0f}s"
                 )
                 return ""
-            budget = min(REGISTRY_METADATA_TIMEOUT, deadline - now)
             inspect_json = _read_with_retries(
-                lambda tag=tag, budget=budget: (
+                lambda budget, tag=tag: (
                     skopeo_inspect_json(f"{repository_ref}:{tag}", creds=creds, timeout=budget)
                 ),
                 deadline=deadline,

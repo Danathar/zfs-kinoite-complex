@@ -104,6 +104,7 @@ class WriteBuildInputsManifestTests(unittest.TestCase):
                 "akmods_upstream_ref",
                 "kernel_held_from",
                 "latest_zfs_minor_version",
+                "zfs_version_locked",
             },
         )
         self.assertFalse(document["inputs"]["use_input_lock"])
@@ -124,6 +125,23 @@ class WriteBuildInputsManifestTests(unittest.TestCase):
         # Unset unless the run held the base; an absent variable is not an error.
         self.assertEqual(document["inputs"]["kernel_held_from"], "")
         self.assertEqual(document["inputs"]["latest_zfs_minor_version"], "")
+        self.assertIs(document["inputs"]["zfs_version_locked"], False)
+
+    def test_zfs_version_locked_is_true_only_for_a_lock_that_pinned_a_version(self) -> None:
+        for value, expected in (("true", True), ("false", False), ("", False)):
+            with self.subTest(value=value):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    artifact_dir = Path(temp_dir) / "artifacts"
+                    artifact_path = artifact_dir / "build-inputs.json"
+                    with (
+                        patch.object(script, "ARTIFACT_DIR", artifact_dir),
+                        patch.object(script, "ARTIFACT_PATH", artifact_path),
+                        patch.dict(os.environ, _env() | {"ZFS_VERSION_LOCKED": value}, clear=True),
+                        patch("builtins.print"),
+                    ):
+                        script.main()
+                    document = json.loads(artifact_path.read_text(encoding="utf-8"))
+                self.assertIs(document["inputs"]["zfs_version_locked"], expected)
 
     def test_records_the_kernel_a_held_run_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

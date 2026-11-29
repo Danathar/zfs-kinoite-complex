@@ -853,6 +853,7 @@ class FetchCommitComparisonTests(unittest.TestCase):
             request.full_url, f"https://api.github.com/repos/o/r/compare/abc1234...{HEAD_SHA}"
         )
         self.assertEqual(request.get_header("Authorization"), "Bearer gh-test-value")
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 30)
 
     def test_omits_authorization_without_a_token(self) -> None:
         env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}
@@ -955,6 +956,12 @@ class PushPathsIgnoreTests(unittest.TestCase):
         self.assertIsNone(_github_glob_regex("docs/*").match("docs/a/b"))
         self.assertIsNotNone(_github_glob_regex("docs/*").match("docs/a"))
 
+    def test_double_star_inside_a_pattern_crosses_slashes_and_keeps_the_rest(self) -> None:
+        regex = _github_glob_regex("a/**b")
+        self.assertIsNotNone(regex.match("a/x/y/b"))
+        self.assertIsNotNone(regex.match("a/b"))
+        self.assertIsNone(regex.match("a/x/c"))
+
     def test_unsupported_filter_syntax_is_refused(self) -> None:
         # `?` is refused too: GitHub reads it as "zero or one of the preceding
         # character", not as one character, so a shell-style reading is wrong.
@@ -963,6 +970,16 @@ class PushPathsIgnoreTests(unittest.TestCase):
                 CiToolError, "Unsupported path filter syntax"
             ):
                 _github_glob_regex(pattern)
+
+
+class GateLimitTests(unittest.TestCase):
+    """The limits the other tests read through their constants, pinned to their values."""
+
+    def test_the_limits_keep_their_documented_values(self) -> None:
+        # GitHub's compare API lists at most 300 files.
+        self.assertEqual(COMPARE_FILES_CAP, 300)
+        self.assertEqual(MAX_AUDIT_TAGS_INSPECTED, 10)
+        self.assertEqual(AUDIT_TAG_WALK_DEADLINE_SECONDS, 300.0)
 
 
 class CheckStableSignalMainTests(unittest.TestCase):

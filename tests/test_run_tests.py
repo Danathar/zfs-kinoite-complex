@@ -411,6 +411,25 @@ class RunnerRefusalTests(unittest.TestCase):
                 self.run_pytest.assert_not_called()
         self.assertIn("public paste service", run_tests.refusal_message("--pastebin"))
 
+    def test_the_refused_list_covers_the_option_that_skips_the_process_guard(self) -> None:
+        # `--noconftest` ran the whole suite without tests/conftest.py, so
+        # nothing installed tests/process_guard.py: no audit hook and no stub
+        # PATH, under the command that runs unattended.
+        self.assertEqual(set(run_tests.REFUSED_GUARD_OPTIONS), {"--noconftest"})
+        self.assertNotIn("--noconftest", run_tests.FORWARDED)
+
+    def test_the_option_that_skips_the_process_guard_is_refused_wherever_it_stands(self) -> None:
+        for arguments in (
+            ["--noconftest"],
+            ["--noconftest", "tests"],
+            ["tests", "-x", "--noconftest"],
+        ):
+            with self.subTest(arguments=arguments):
+                self.run_pytest.reset_mock()
+                self.assertEqual(run_tests.main(arguments), 2)
+                self.run_pytest.assert_not_called()
+        self.assertIn("process guard", run_tests.refusal_message("--noconftest"))
+
     def test_a_dotted_coverage_source_is_refused(self) -> None:
         # coverage reads a `--cov` value that is not a directory as a package
         # name and resolves it with importlib.util.find_spec, which imports
@@ -454,6 +473,7 @@ class RunnerRefusalTests(unittest.TestCase):
             set(run_tests.REFUSED_WRITE_OPTIONS),
             set(run_tests.REFUSED_DEBUGGER_OPTIONS),
             set(run_tests.REFUSED_SEND_OPTIONS),
+            set(run_tests.REFUSED_GUARD_OPTIONS),
         )
         for index, first in enumerate(lists):
             for second in lists[index + 1 :]:

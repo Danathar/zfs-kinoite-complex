@@ -1,7 +1,7 @@
 """
 Script: tests/run_tests.py
 What: Runs this repository's test suite, refusing any selection that would import Python from outside tests/.
-Doing: Rejects the pytest options that move collection off this tree, import a module by name, write to a path they name, upload the session log or open the interactive debugger, resolves every positional selection inside tests/, requires every file Python or pytest could load from the checkout to be tracked by git, then execs pytest.
+Doing: Rejects the pytest options that move collection off this tree, import a module by name, write to a path they name, upload the session log, open the interactive debugger or skip the conftest.py that installs the process guard, resolves every positional selection inside tests/, requires every file Python or pytest could load from the checkout to be tracked by git, then execs pytest.
 Why: `.claude/settings.json` has to allow *some* test command unattended, and an unrestricted one is unbounded local code execution -- pytest imports every module it collects, and an import is not a tool call, so nothing in the deny list is consulted.
 Goal: Make the one command an agent may run without a prompt able to import only code that is already in the diff.
 
@@ -47,6 +47,10 @@ point:
     service and prints the link. A paste cannot be taken back, which is the
     outward-facing, irreversible kind of operation the deny list exists to
     stop. See `REFUSED_SEND_OPTIONS`.
+  * **Closed:** the option that turns the process guard off.
+    `--noconftest` stops pytest loading tests/conftest.py, which is what
+    installs tests/process_guard.py, so the whole suite would run with no
+    audit hook and no stub PATH. See `REFUSED_GUARD_OPTIONS`.
   * **Closed:** an option nobody reviewed. The refusals above are a list of
     what someone thought of, and every one after the first was a route the
     list had missed. `FORWARDED` names every other option the installed
@@ -242,11 +246,22 @@ REFUSED_DEBUGGER_OPTIONS = (
 # rejected by pytest's parser, so `--pastebin` is the only spelling.
 REFUSED_SEND_OPTIONS = ("--pastebin",)
 
+# Options that stop pytest loading tests/conftest.py. That file is what installs
+# tests/process_guard.py under pytest: the stub PATH that makes an unmocked
+# `podman` call hit a refusing stub, and the audit hook that refuses a real
+# container tool or shell before it starts. `--noconftest` skips every
+# conftest.py, so the whole suite would run with neither, under a command that
+# runs unattended. Plugin loading is already closed by `-p` and `--confcutdir`
+# above; `--disable-plugin-autoload` only stops entry-point plugins, and
+# conftest.py is not one, so it stays forwarded.
+REFUSED_GUARD_OPTIONS = ("--noconftest",)
+
 REFUSED_OPTIONS = (
     REFUSED_IMPORT_OPTIONS
     + REFUSED_WRITE_OPTIONS
     + REFUSED_DEBUGGER_OPTIONS
     + REFUSED_SEND_OPTIONS
+    + REFUSED_GUARD_OPTIONS
 )
 
 # Every other option pytest 9.1.1 and pytest-cov 7.1.0 accept -- what test.yml
@@ -268,7 +283,7 @@ FORWARDED = frozenset(
         # untracked-file check has already read.
         *("-k", "-m", "-x", "--exitfirst", "--maxfail", "--max-warnings"),
         *("--strict", "--strict-config", "--strict-markers", "--runxfail"),
-        *("--co", "--collect-only", "--collectonly", "--noconftest"),
+        *("--co", "--collect-only", "--collectonly"),
         *("--ignore", "--ignore-glob", "--deselect", "--collect-in-virtualenv"),
         *("--keep-duplicates", "--keepduplicates", "--disable-plugin-autoload"),
         "--continue-on-collection-errors",
@@ -409,7 +424,7 @@ def refused_coverage_source(arguments: list[str]) -> str | None:
 def refusal_message(option: str) -> str:
     """Why `option` is refused, in the words that apply to it.
 
-    The four lists are refused for unrelated reasons, and one message
+    The five lists are refused for unrelated reasons, and one message
     covering all of them would have to be vague enough to explain none. A reader who sees
     `--basetemp` refused for letting pytest import outside code learns nothing
     they can act on.
@@ -429,6 +444,13 @@ def refusal_message(option: str) -> str:
             f"{option} is refused here: it uploads pytest's session log to a "
             "public paste service, which cannot be taken back, and this command "
             f"runs unattended. {tail}"
+        )
+    if option in REFUSED_GUARD_OPTIONS:
+        return (
+            f"{option} is refused here: it stops pytest loading tests/conftest.py, "
+            "which installs the process guard that keeps a test from starting a "
+            "real container tool or shell, and this command runs unattended. "
+            f"{tail}"
         )
     if option in REFUSED_WRITE_OPTIONS:
         return (

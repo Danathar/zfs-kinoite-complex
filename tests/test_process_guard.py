@@ -30,7 +30,7 @@ from pathlib import Path
 from subprocess import run as renamed_run
 from typing import ClassVar
 
-from tests import bash_launcher, process_guard
+from tests import bash_launcher, process_guard, run_tests
 from tests.bash_launcher import BASH, BashSandbox, run_bash
 from tests.process_guard import GUARDED_TOOLS, UNEXPECTED_EXIT, ProcessRefused
 
@@ -70,6 +70,30 @@ def popen(program: str, argv: list[str], *, env: dict[str, str] | None = None, c
     """What the hook is handed when `subprocess.Popen` is about to start `program`."""
 
     process_guard.check_launch("subprocess.Popen", (program, argv, cwd, env))
+
+
+class GuardedProcessTestCase(unittest.TestCase):
+    """A test that starts a real process, so it must not run when the guard is absent.
+
+    `from tests import process_guard` loads the module without installing it. Run as
+    `python3 -m unittest tests.test_process_guard`, or with conftest.py skipped, nothing calls
+    `install()`, and a test below that starts `/bin/bash` or a container tool's name would start
+    the real program. So each one fails in `setUp`, before its body, unless the hook is
+    installed, and runs in an empty temporary working directory, so that a tool which did start
+    finds no Containerfile or repository to act on.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        if not process_guard.is_installed():
+            self.fail(
+                "tests/process_guard.py is not installed in this process, so this test would "
+                "start a real program. Run the suite under pytest or `unittest discover -s tests`."
+            )
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(empty.name)
 
 
 def tool_dir(case: unittest.TestCase, *names: str, stubs: bool = False) -> str:
@@ -347,7 +371,7 @@ class RepositoryPythonTests(unittest.TestCase):
             popen("python3", ["python3", "x.py"], env={"PATH": other})
 
 
-class InstalledHookTests(unittest.TestCase):
+class InstalledHookTests(GuardedProcessTestCase):
     """The hook that is actually installed in this process, driven by real calls."""
 
     def test_the_hook_is_installed_in_this_process(self) -> None:
@@ -382,10 +406,10 @@ class InstalledHookTests(unittest.TestCase):
 
     def test_the_refusal_names_the_test_and_what_it_tried_to_start(self) -> None:
         with self.assertRaises(ProcessRefused) as caught:
-            subprocess.run(["podman", "build", "."], env={"PATH": ""}, check=False)
+            subprocess.run(["podman", "--version"], env={"PATH": ""}, check=False)
         message = str(caught.exception)
         self.assertIn(self._testMethodName, message)
-        self.assertIn("podman build", message)
+        self.assertIn("podman --version", message)
         self.assertIn("subprocess.Popen", message)
 
     def test_a_refusal_is_not_an_exception_a_test_can_swallow_by_accident(self) -> None:
@@ -463,7 +487,7 @@ class InstalledHookTests(unittest.TestCase):
 
 
 @unittest.skipIf(BASH is None, "bash is not installed")
-class LauncherWithTheHookTests(unittest.TestCase):
+class LauncherWithTheHookTests(GuardedProcessTestCase):
     """tests/bash_launcher.py keeps working under the hook, and is the only way through it."""
 
     def test_the_launcher_still_starts_bash(self) -> None:
@@ -516,8 +540,45 @@ class WhereTheHookIsInstalledTests(unittest.TestCase):
         self.assertEqual(packages[0], "_guard")
 
     def test_the_runner_cannot_be_told_to_skip_conftest(self) -> None:
-        # tests/run_tests.py runs pytest, so conftest.py is what installs the hook there.
-        self.assertIn('"--noconftest"', (TESTS_DIR / "run_tests.py").read_text(encoding="utf-8"))
+        # tests/run_tests.py runs pytest, so conftest.py is what installs the hook there. The
+        # runner's own option check is asked, not its source: the string was once present only
+        # because the option was on the forwarded list.
+        for argument in ("--noconftest", "-x"):
+            with self.subTest(argument=argument):
+                expected = "--noconftest" if argument == "--noconftest" else None
+                self.assertEqual(run_tests.refused_option(argument), expected)
+        self.assertNotIn("--noconftest", run_tests.FORWARDED)
+
+    def _run_without_the_guard(self, cwd: Path, target: str) -> subprocess.CompletedProcess[str]:
+        # `python3 -m unittest <module>` loads no conftest.py and no tests/_guard, so nothing in
+        # the child installs the hook. Its PATH is an empty directory: had a test started a
+        # program anyway, the child would report FileNotFoundError, not the guard's refusal.
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        return subprocess.run(
+            [sys.executable, "-m", "unittest", target, "-v"],
+            cwd=str(cwd),
+            env={"PATH": empty.name},
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+    def test_with_no_guard_the_probe_fails_before_it_starts_a_process(self) -> None:
+        result = self._run_without_the_guard(TESTS_DIR, "test_process_guard_probe")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refusing to start a process", result.stderr)
+        self.assertNotIn("FileNotFoundError", result.stderr)
+        self.assertNotIn(" ... ok", result.stderr)
+
+    def test_with_no_guard_the_hook_tests_fail_before_they_start_a_process(self) -> None:
+        target = "tests.test_process_guard.InstalledHookTests"
+        result = self._run_without_the_guard(REPO_ROOT, target)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("is not installed in this process", result.stderr)
+        self.assertNotIn("FileNotFoundError", result.stderr)
+        self.assertNotIn(" ... ok", result.stderr)
 
     def test_unittest_discover_with_nothing_importable_has_the_hook_before_the_first_module(self) -> None:
         # `-I` drops the working directory and PYTHONPATH from sys.path, which is the strictest

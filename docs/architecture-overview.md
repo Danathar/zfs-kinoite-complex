@@ -244,8 +244,9 @@ be a held one.
    below applies, or the run fails once the hold window is used up.
 
 A `META` that cannot be read or parsed fails the run. It is never read as
-"supported" or "unsupported". A lock-file replay keeps its locked version and
-never moves to another line. The outputs and the build-input manifest name the
+"supported" or "unsupported". A lock-file replay that pins a version keeps it
+and never moves to another line; one whose lock names no version selects as a
+fresh run does, against the replayed base's kernel. The outputs and the build-input manifest name the
 line actually built as `zfs_minor_version`, and record `:latest`'s line before
 the build as `latest_zfs_minor_version`. Resolution reads `:latest`'s label with
 the job's token (`REGISTRY_ACTOR`/`REGISTRY_TOKEN`); without one, as in a pull

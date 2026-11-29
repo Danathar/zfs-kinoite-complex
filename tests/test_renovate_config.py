@@ -583,6 +583,79 @@ class PackageRuleTests(unittest.TestCase):
                     )
                     self.assertIs(settings.get("automerge"), False)
 
+    def test_every_rule_that_turns_automerge_off_also_sets_the_hold_label(self) -> None:
+        """`automerge: false` only stops Renovate. The hive's merge path for trusted bots does
+        not read Renovate's rules, so the `hold` label is what keeps it from merging the PR."""
+        off = [rule for rule in self.rules if rule.get("automerge") is False]
+        self.assertEqual(len(off), 2, "the OpenZFS and cosign rules are the only ones expected")
+        for rule in off:
+            with self.subTest(rule=rule["description"][:60]):
+                self.assertEqual(rule.get("labels"), ["hold"])
+                self.assertNotIn("addLabels", rule)
+                self.assertIn("`hold`", rule["description"])
+                self.assertIn("automerge: false", rule["description"])
+
+    def test_openzfs_and_cosign_updates_carry_hold_and_never_hive_review(self) -> None:
+        openzfs = [dep for dep in UNGROUPED_DEPENDENCIES if dep["packageName"] == "openzfs/zfs"]
+        self.assertEqual(len(openzfs), 1)
+        for dependency in (*COSIGN_DEPENDENCIES, *openzfs):
+            for update_type in ("major", "minor", "patch", "digest", "pin", "pinDigest"):
+                with self.subTest(dependency=dependency["packageName"], update_type=update_type):
+                    settings = resolve_package_rules(
+                        self.rules, {**dependency, "updateType": update_type}
+                    )
+                    self.assertEqual(settings.get("labels"), ["hold"])
+                    self.assertNotIn("addLabels", settings)
+
+    def test_routine_updates_carry_hive_review(self) -> None:
+        """The hive merges a green PR with this opt-in label right away."""
+        routine = (
+            *WEEKLY_DEPENDENCIES,
+            *DEVCONTAINER_DEPENDENCIES,
+            *(dep for dep in UNGROUPED_DEPENDENCIES if dep["packageName"] == "quay.io/coreos/chunkah"),
+        )
+        for dependency in routine:
+            for update_type in ("minor", "patch", "digest", "pin", "pinDigest"):
+                with self.subTest(
+                    dependency=f"{dependency['packageName']} in {dependency['fileName']}",
+                    update_type=update_type,
+                ):
+                    settings = resolve_package_rules(
+                        self.rules, {**dependency, "updateType": update_type}
+                    )
+                    self.assertEqual(settings.get("labels"), ["hive-review"])
+
+    def test_a_major_update_gets_no_label(self) -> None:
+        for dependency in (*WEEKLY_DEPENDENCIES, *DEVCONTAINER_DEPENDENCIES, *UNGROUPED_DEPENDENCIES):
+            if dependency["packageName"] in {"openzfs/zfs", "sigstore/cosign"}:
+                continue
+            major = {**dependency, "updateType": "major"}
+            with self.subTest(dependency=dependency["packageName"]):
+                settings = resolve_package_rules(self.rules, major)
+                self.assertNotIn("labels", settings)
+                self.assertNotIn("addLabels", settings)
+
+    def test_the_hive_review_rule_sits_before_the_hold_rules(self) -> None:
+        """Renovate applies matching rules in order and `labels` replaces, so a hold rule
+        listed first would lose its label to this one."""
+        hive_review = [rule for rule in self.rules if rule.get("labels") == ["hive-review"]]
+        self.assertEqual(len(hive_review), 1)
+        self.assertEqual(
+            set(hive_review[0]), {"description", "labels", "matchUpdateTypes"}
+        )
+        self.assertEqual(
+            set(hive_review[0]["matchUpdateTypes"]),
+            {"minor", "patch", "digest", "pin", "pinDigest"},
+        )
+        position = self.rules.index(hive_review[0])
+        for rule in self.rules:
+            if rule.get("labels") == ["hold"]:
+                self.assertLess(position, self.rules.index(rule))
+        self.assertEqual(
+            sorted(label for rule in self.rules for label in rule.get("labels", [])),
+            ["hive-review", "hold", "hold"],
+        )
+
     def test_github_actions_releases_wait_three_days(self) -> None:
         """Non-major action updates merge without the owner; the wait is the window to catch a bad release."""
         ages = [rule for rule in self.rules if "minimumReleaseAge" in rule]

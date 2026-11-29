@@ -38,10 +38,10 @@ from tests.bash_launcher import (
     GUARDED_TOOLS,
     LAUNCH_FLAGS,
     MAY_BE_REAL,
-    UNEXPECTED_EXIT,
     BashSandbox,
     run_bash,
 )
+from tests.process_guard import UNEXPECTED_EXIT
 
 TESTS_DIR = Path(__file__).resolve().parent
 

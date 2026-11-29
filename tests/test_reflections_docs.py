@@ -272,7 +272,9 @@ class GuardThatGuardedNothingTests(unittest.TestCase):
                     imported.update(alias.name.split(".")[0] for alias in node.names)
                 elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
                     imported.add(node.module.split(".")[0])
-            self.assertEqual(imported - set(sys.stdlib_module_names), set())
+            # `tests` is this repository's own package (the launcher imports tests.process_guard),
+            # not a dependency anyone has to install.
+            self.assertEqual(imported - set(sys.stdlib_module_names) - {"tests"}, set())
 
     def test_the_guard_has_no_skip_path(self) -> None:
         # "and no skip path": a skip is a green that ran nothing, and a security guard must not

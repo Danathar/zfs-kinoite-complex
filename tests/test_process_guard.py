@@ -28,6 +28,7 @@ import threading
 import unittest
 from pathlib import Path
 from subprocess import run as renamed_run
+from typing import ClassVar
 
 from tests import bash_launcher, process_guard
 from tests.bash_launcher import BASH, BashSandbox, run_bash
@@ -234,7 +235,7 @@ class ShellTests(unittest.TestCase):
 class WrapperTests(unittest.TestCase):
     """`env`, `timeout`, `nice`, `stdbuf` and `nohup` are looked through to what they start."""
 
-    NOWHERE = {"PATH": os.path.join(tempfile.gettempdir(), "no-such-directory")}
+    NOWHERE: ClassVar[dict[str, str]] = {"PATH": os.path.join(tempfile.gettempdir(), "no-such-directory")}
 
     def refused(self, line: str, pattern: str, env: dict[str, str] | None = None) -> None:
         argv = _argv(line)
@@ -394,7 +395,7 @@ class InstalledHookTests(unittest.TestCase):
         def swallowing() -> str:
             try:
                 subprocess.run(["podman"], env={"PATH": ""}, check=False)
-            except Exception:
+            except Exception:  # noqa: BLE001 - the point of this test is that it cannot catch it
                 return "swallowed"
             return "ran"
 

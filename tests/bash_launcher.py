@@ -61,8 +61,6 @@ from tests.process_guard import (
     unexpected_stub,
     unregister_stub_dir,
 )
-# Re-exported: tests/test_bash_launcher.py reads the exit status from here.
-from tests.process_guard import UNEXPECTED_EXIT as UNEXPECTED_EXIT
 
 # Where plain utilities are looked for first, so a symlink points at the same program the
 # runner's own /usr/bin would have supplied. The host PATH is the fallback for a program (a

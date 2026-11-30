@@ -313,6 +313,14 @@ class ShellTests(unittest.TestCase):
             with self.subTest(first_line=first_line):
                 popen(path, [path], env={"PATH": ""})
 
+    def test_a_script_in_the_repository_is_refused_whatever_interpreter_it_names(self) -> None:
+        path = script(self, "#!/usr/bin/env python3")
+        with (
+            mock.patch.object(process_guard, "REPO_ROOT", os.path.realpath(os.path.dirname(path))),
+            self.assertRaisesRegex(ProcessRefused, "a script in this repository"),
+        ):
+            popen(path, [path], env={"PATH": ""})
+
     def test_a_repository_script_is_a_shell_when_it_opens_with_one(self) -> None:
         self.assertTrue(GATE_HOOK.is_file())
         with self.assertRaisesRegex(ProcessRefused, "opens with a shebang that starts"):
@@ -601,6 +609,13 @@ class InstalledHookTests(GuardedProcessMixin, unittest.TestCase):
         for name, runner in STRING_RUNNERS.items():
             with self.subTest(helper=name), self.assertRaisesRegex(ProcessRefused, "starts a shell"):
                 runner("x")
+
+    def test_a_hook_that_cannot_decide_refuses(self) -> None:
+        with (
+            mock.patch.object(process_guard, "check_launch", side_effect=ValueError("boom")),
+            self.assertRaisesRegex(ProcessRefused, "could not decide"),
+        ):
+            process_guard._audit("subprocess.Popen", ())
 
     def test_a_repository_script_started_by_its_path_is_refused(self) -> None:
         with self.assertRaisesRegex(ProcessRefused, "opens with a shebang that starts"):

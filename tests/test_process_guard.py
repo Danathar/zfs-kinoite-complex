@@ -773,8 +773,10 @@ class WhereTheHookIsInstalledTests(unittest.TestCase):
         # hook is in place before the module's first test runs.
         targets = [
             "tests.test_process_guard.InstalledHookTests.test_the_hook_is_installed_in_this_process",
-            "tests.test_process_guard.InstalledHookTests."
-            "test_unmocked_code_that_calls_a_tool_by_bare_name_hits_a_stub_that_fails",
+            (
+                "tests.test_process_guard.InstalledHookTests."
+                "test_unmocked_code_that_calls_a_tool_by_bare_name_hits_a_stub_that_fails"
+            ),
         ]
         result = self._run_without_the_guard(REPO_ROOT, *targets)
         self.assertEqual(result.returncode, 0, result.stderr)

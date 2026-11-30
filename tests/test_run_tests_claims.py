@@ -36,6 +36,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import run_tests
+
 from tests.process_guard import python_c
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

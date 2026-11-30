@@ -50,6 +50,7 @@ from mutation_check import (
     yaml_mutants,
     yaml_tests,
 )
+
 from tests.process_guard import python_c
 
 ROOT = Path(__file__).resolve().parents[1]

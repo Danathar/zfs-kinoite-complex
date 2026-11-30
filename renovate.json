@@ -104,7 +104,7 @@
       "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"]
     },
     {
-      "description": "Label routine updates `hive-review`, the hive's opt-in label: with it the hive merges a green routine Renovate PR right away instead of waiting for its scanner agent (owner decision, 2026-11-29). Major updates match nothing here and get no label. The OpenZFS and cosign rules below set `labels` to `hold`, which replaces this value, so those two never carry `hive-review`. This rule must stay ahead of them.",
+      "description": "Label routine updates `hive-review`, the hive's opt-in label: with it the hive merges a green routine Renovate PR right away instead of waiting for its scanner agent (owner decision, 2026-11-29). Major updates match nothing here and get no label. The OpenZFS rule and the cosign minor and major rule below set `labels` to `hold`, which replaces this value, so those never carry `hive-review`. The cosign patch rule sets `hive-review` itself. This rule must stay ahead of all three.",
       "labels": ["hive-review"],
       "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"]
     },
@@ -126,10 +126,18 @@
       "matchPackageNames": ["openzfs/zfs"]
     },
     {
-      "description": "Never automerge a cosign version bump. docs/architecture-overview.md carries version-specific compatibility claims (DOCKER_CONFIG handling, legacy signature format) checked directly against the currently pinned version and the akmods build container's preinstalled cosign; a new pin needs those claims re-verified, not just installed. The weekly group below leaves cosign out, so a cosign bump waits for the owner in its own PR instead of holding back the whole week's group: Renovate automerges a group only when every update in it may automerge. The `hold` label is what keeps the hive from merging this PR: `automerge: false` only governs Renovate, and the hive's merge path for trusted bots does not read Renovate's rules but never merges a PR labelled `hold`.",
+      "description": "Never automerge a cosign minor or major bump. docs/architecture-overview.md carries version-specific compatibility claims (DOCKER_CONFIG handling, legacy signature format) checked directly against the currently pinned version and the akmods build container's preinstalled cosign; a new minor or major pin needs those claims re-verified, not just installed, so it still waits for the owner. A cosign patch bump goes to the hive instead (rule below). The weekly group below leaves cosign out, so a cosign bump gets its own PR instead of holding back the whole week's group: Renovate automerges a group only when every update in it may automerge. The `hold` label is what keeps the hive from merging this PR: `automerge: false` only governs Renovate, and the hive's merge path for trusted bots does not read Renovate's rules but never merges a PR labelled `hold`.",
       "automerge": false,
       "labels": ["hold"],
-      "matchPackageNames": ["sigstore/cosign"]
+      "matchPackageNames": ["sigstore/cosign"],
+      "matchUpdateTypes": ["minor", "major"]
+    },
+    {
+      "description": "A cosign patch update goes to the hive (owner decision, 2026-11-30). automerge stays false so Renovate does not merge it on its own; the hive-review label lets the hive merge it once CI is green. It stays out of the weekly group (rule below), so it gets its own PR.",
+      "matchPackageNames": ["sigstore/cosign"],
+      "matchUpdateTypes": ["patch"],
+      "automerge": false,
+      "labels": ["hive-review"]
     },
     {
       "description": "The privileged akmods build container is pinned by digest in two places: the `container: image:` literal in build.yml (tracked by Renovate's github-actions manager) and DEFAULT_BUILD_CONTAINER_IMAGE in ci/defaults.json (tracked by the custom regex manager above). tests/test_workflow_build_container.py::test_container_literals_match_the_checked_in_default and tests/test_renovate_config.py::test_the_devcontainer_digest_is_one_digest_in_all_three_files require them to be identical. The two managers report different currentValue values, so without grouping Renovate opens two PRs for one digest bump and each fails those tests on its own, so neither can merge (this happened in the sibling repo zfs-aurora-complex, #76 and #77). A shared groupName puts both updates on one branch and in one PR.",

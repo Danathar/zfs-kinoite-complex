@@ -652,7 +652,7 @@ def _audit(event: str, args: tuple) -> None:
         check_launch(event, args)
     # Fail closed: a guard that cannot decide must not wave the start through, and an ordinary
     # Exception from here could be swallowed by the code under test.
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         raise ProcessRefused(
             f"the process guard could not decide ({type(error).__name__}: {error}); refusing "
             f"to start {event}"

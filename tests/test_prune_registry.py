@@ -896,6 +896,70 @@ class HeldBaseMain(unittest.TestCase):
             run_held(api, delete=True, registry=FakeRegistry(fail=True), packages=f"{IMAGE} {HELD_BASE_PACKAGE}")
         self.assertEqual(api.deletes(), [])
 
+    def test_a_copy_exactly_as_old_as_the_hold_window_goes(self) -> None:
+        plan = plan_held_base([v(1, "44.20250101.0", age_days=KERNEL_HOLD_MAX_DAYS)], NOW, {}, {})
+        self.assertIn(1, plan.delete)
+
+    def test_each_listed_copy_line_names_its_date_digest_and_tags(self) -> None:
+        stamp = (datetime.now(UTC) - timedelta(days=self.OLD)).strftime("%Y-%m-%d")
+        output = run_held(FakeApi(self.pages), delete=False, registry=self.registry)
+        why = "(child manifest of a copy this plan deletes)"
+        self.assertIn(f"\n  delete 71 {stamp} {digest(71)[:19]} -  {why}\n", output)
+        self.assertIn(f"\n  delete 70 {stamp} {digest(70)[:19]} 44.20250301.0  (copy older than ", output)
+
+    def test_the_copies_are_planned_wherever_they_sit_in_packages(self) -> None:
+        api = FakeApi(self.pages)
+        packages = f"{HELD_BASE_PACKAGE} {IMAGE} {AKMODS}"
+        run_held(api, delete=True, registry=self.registry, packages=packages)
+        self.assertEqual(api.deletes(), [held_path(70), held_path(71)])
+
+    def test_a_failed_index_delete_does_not_stop_the_other_copies(self) -> None:
+        self.pages[HELD_BASE_PACKAGE][0] += [
+            api_item(72, "44.20250401.0", age_days=self.OLD),
+            api_item(73, age_days=self.OLD),
+        ]
+        self.registry.children[digest(72)] = [digest(73)]
+        api = FailingDeleteApi(self.pages, fail_ids={70})
+        with self.assertRaises(CiToolError):
+            run_held(api, delete=True, registry=self.registry)
+        self.assertEqual(api.deletes(), [held_path(70), held_path(72), held_path(73)])
+
+    def test_the_first_listed_stable_tag_names_the_image_in_the_reason(self) -> None:
+        versions = [v(1, "stable-9-abc", "stable-8-abc")]
+        with mock.patch.object(prune_registry, "_registry_get", HeldBaseRegistry({})):
+            _, unknown = prune_registry.kept_image_bases("O", versions, Plan(keep={1: "a"}))
+        self.assertTrue(unknown.startswith("stable-9-abc records no base digest"), unknown)
+
+    def test_an_image_that_names_no_base_does_not_hide_a_later_one(self) -> None:
+        # Newest first: an untagged one and one the plan deletes come before the stable image.
+        versions = [v(3, age_days=1), v(4, "stable-9-abc", age_days=2), v(1, "stable-8-abc", age_days=5)]
+        plan = Plan(keep={1: "a", 3: "b"}, delete={4: "c"})
+        registry = HeldBaseRegistry({digest(i): base_label(50 + i) for i in (1, 3, 4)})
+        with mock.patch.object(prune_registry, "_registry_get", registry):
+            bases, unknown = prune_registry.kept_image_bases("O", versions, plan)
+        self.assertEqual(bases, {digest(51): "base of kept rollback image stable-8-abc"})
+        self.assertEqual(unknown, "")
+
+    def test_the_first_listing_of_the_image_package_is_the_one_read_for_bases(self) -> None:
+        listings = [
+            [api_item(1, "latest")],
+            [api_item(1, "latest"), api_item(2, "stable-8-abc")],
+        ]
+
+        class TwoListings(FakeApi):
+            def __call__(self, method: str, path: str, token: str):
+                if method == "GET" and f"/container/{IMAGE}/" in path:
+                    page = int(path.rsplit("page=", 1)[1])
+                    self.pages[IMAGE] = [listings[min(self.listed, 1)]]
+                    self.listed += page == 1
+                return super().__call__(method, path, token)
+
+        api = TwoListings(self.pages)
+        api.listed = 0
+        packages = f"{IMAGE} {IMAGE} {HELD_BASE_PACKAGE}"
+        output = run_held(api, delete=False, registry=self.registry, packages=packages)
+        self.assertIn("\n  delete 60 ", output)
+
 
 class RegistryGet(unittest.TestCase):
     def test_the_token_is_not_forwarded_on_a_redirect(self) -> None:
@@ -921,6 +985,17 @@ class RegistryGet(unittest.TestCase):
         self.assertEqual(seen[0].get_header("Accept"), "a/b")
         self.assertEqual(seen[1].unredirected_hdrs, {})
         self.assertEqual(seen[1].headers, {})
+
+    def test_a_registry_read_gives_up_after_thirty_seconds(self) -> None:
+        timeouts = []
+
+        def urlopen(req, timeout):
+            timeouts.append(timeout)
+            return io.BytesIO(b"{}")
+
+        with mock.patch.object(prune_registry.urllib.request, "urlopen", urlopen):
+            prune_registry._registry_get("https://ghcr.io/token")
+        self.assertEqual(timeouts, [30])
 
 
 if __name__ == "__main__":

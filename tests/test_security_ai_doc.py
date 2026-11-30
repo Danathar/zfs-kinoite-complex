@@ -226,7 +226,7 @@ BUILD_KEY = "workflows/build.yml"
 SIGNING_SECRET_NAME = "SIGNING_SECRET"
 ENVIRONMENT_LINE_RE = re.compile(r"(?m)^    environment:\s*production-signing\s*$")
 JOBS_SECTION_RE = re.compile(r"(?m)^jobs:[ \t]*(?:#.*)?$\n?")
-JOB_HEADER_RE = re.compile(r"(?m)^  ([\w-]+):\n")
+JOB_HEADER_RE = re.compile(r"(?m)^  ([\w-]+):[ \t]*(?:#.*)?\n")
 ENVIRONMENT_KEY_RE = re.compile(r"^(\s*)environment:\s*(.*?)\s*$")
 NAME_KEY_RE = re.compile(r"^\s*name:\s*(.*?)\s*$")
 COMMENT_TAIL_RE = re.compile(r"\s+#.*$")
@@ -504,6 +504,14 @@ class SigningSecretBoundaryNegativeTests(unittest.TestCase):
                 text = f"name: Other\non:\n  push:\n\n{header}\n  j:\n{body}"
                 self.assertEqual(unsafe_job_uses(text), ["j: uses owner/repo/.github/workflows/x.yml@main"])
                 self.assertEqual(unsafe_job_uses(f"{header}\n  j:\n    secrets: inherit\n"), ["j: secrets: inherit"])
+
+    def test_a_remote_workflow_is_caught_when_the_job_header_has_trailing_text(self) -> None:
+        body = "    uses: owner/repo/.github/workflows/x.yml@main\n    secrets: inherit\n"
+        for header in ("  j:", "  j:  # reusable", "  j: ", "  j:\t"):
+            with self.subTest(header=header):
+                text = f"name: Other\non:\n  push:\n\njobs:\n{header}\n{body}"
+                self.assertEqual(unsafe_job_uses(text), ["j: uses owner/repo/.github/workflows/x.yml@main"])
+                self.assertEqual(unsafe_job_uses(f"jobs:\n{header}\n    secrets: inherit\n"), ["j: secrets: inherit"])
 
     def test_secrets_inherit_is_caught_unless_the_job_calls_a_local_workflow(self) -> None:
         self.assertEqual(unsafe_job_uses(self.job("    runs-on: x\n    secrets: inherit\n")), ["j: secrets: inherit"])

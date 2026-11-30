@@ -77,16 +77,19 @@ on every change to `main`. What each rule does:
   `true`, and every Tier 3 path waited for the owner's approval on GitHub.
 
   What still needs the owner is a gate on the hive's side, not GitHub's. The
-  hive's `auto_merge.human_merge_paths` setting lists the owner-merge paths:
-  image signing (`cosign.pub`, `ci_tools/sign_image.py`,
-  `ci_tools/promote_stable.py`, `files/scripts/configure_signing_policy.py`,
-  `.github/actions/install-signing-tools/` and
-  `.github/actions/publish-native-image/`), every workflow in
-  `.github/workflows/`, the rulesets in `.github/rulesets/`, and
-  `.github/CODEOWNERS`. Workflows are on the list because the `production-signing` environment has only a branch policy and no required
-  reviewer, so any workflow on `main` can request it and be handed the cosign key.
-  The hive labels a pull request that touches one of them `needs-owner-merge`
-  and leaves the merge to the owner.
+  hive's `auto_merge.human_merge_paths` setting lists the owner-merge paths,
+  which the owner narrowed on 2026-11-29 to the files that hold or reach the
+  image-signing key: `cosign.pub`, `ci_tools/sign_image.py`,
+  `files/scripts/configure_signing_policy.py`,
+  `.github/actions/install-signing-tools/`,
+  `.github/actions/publish-native-image/` and `.github/workflows/build.yml`.
+  It also lists `.github/workflows/ai-fix.yml`, which holds the AI-service
+  keys, and `tests/test_security_ai_doc.py`. The hive labels a pull request
+  that touches one of them `needs-owner-merge` and leaves the merge to the
+  owner. Any other pull request, the other workflows, `.github/rulesets/`,
+  `ci_tools/promote_stable.py` and `.github/CODEOWNERS` included, merges once
+  the hive reviewer approves it, `Python Unit Tests` and the mutation check are
+  green, and the owner has no open "changes requested".
   [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths, so GitHub
   asks for the owner's review on those pull requests; it no longer gates
   anything by itself. `tests/test_codeowners.py` keeps the two lists the same,

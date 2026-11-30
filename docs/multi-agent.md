@@ -251,13 +251,18 @@ The App's merges have included pull requests that changed code the signing jobs
 run (#402, #434, #436), with no approval. The maintainer gated every Tier 3
 path behind the code owner's approval on GitHub (#454), then narrowed that on
 2026-11-23: ordinary changes, Tier 3 ones included, merge on the required check
-and the hive's AI reviewer. Only the owner-merge paths still wait for the
-maintainer: image signing, every workflow, `.github/rulesets/` and
-`.github/CODEOWNERS`. Workflows are on the list because the `production-signing` environment has only a branch policy and no required
-reviewer, so any workflow on `main` can request it and be handed the cosign key. The
-hive's own `auto_merge.human_merge_paths` setting holds them, not GitHub: the
-App labels such a pull request `needs-owner-merge` and leaves the merge to the
-maintainer. [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths
+and the hive's AI reviewer. On 2026-11-29 he narrowed the owner-merge paths,
+the ones that still wait for the maintainer, to the files that hold or reach
+the image-signing key: image signing (`cosign.pub`, `ci_tools/sign_image.py`,
+`files/scripts/configure_signing_policy.py` and the two signing actions),
+`.github/workflows/build.yml`, `.github/workflows/ai-fix.yml` (it holds the
+AI-service keys) and `tests/test_security_ai_doc.py`. The other workflows, the
+rulesets, `ci_tools/promote_stable.py` and `.github/CODEOWNERS` merge once the
+hive reviewer approves, `Python Unit Tests` and the mutation check are green,
+and the owner has no open "changes requested". The
+hive's own `auto_merge.human_merge_paths` setting holds the owner-merge paths,
+not GitHub: the App labels such a pull request `needs-owner-merge` and leaves
+the merge to the maintainer. [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths
 so that GitHub asks for the maintainer's review
 ([`risk-tiers.md`](./risk-tiers.md) has the list).
 

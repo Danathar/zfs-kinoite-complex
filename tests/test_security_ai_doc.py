@@ -27,7 +27,12 @@ read only by `build.yml` jobs that declare the `production-signing` environment,
 is named in `build.yml` and nowhere else, and any secret other than `SIGNING_SECRET`,
 `GITHUB_TOKEN` and the ones the inventory names fails. A new workflow reading the signing key
 used to pass because the key already has an inventory row; `SigningSecretBoundaryTests` fails it,
-and its negative cases prove the check fires.
+and its negative cases prove the check fires. Since the owner took the other workflows off the
+owner-merge list, this is the automatic guard for them, so it reads every spelling GitHub accepts:
+the environment name in any case (GitHub matches it without regard to case), a secret by
+`secrets.NAME` or `secrets['NAME']` in any case, and it fails a computed environment name or any
+other use of the `secrets` context in an expression (`toJSON(secrets)`), which can return the key
+without naming it.
 """
 
 from __future__ import annotations
@@ -46,8 +51,21 @@ from tests.test_docs_consistency import workflow_paths
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SECURITY_AI = REPO_ROOT / "docs" / "SECURITY-AI.md"
 
-# `${{ secrets.NAME }}` and any expression that reads one, e.g. `secrets.NAME != ''`.
-SECRET_REF_RE = re.compile(r"\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)")
+# `${{ secrets.NAME }}` and any expression that reads one, e.g. `secrets.NAME != ''`,
+# and the index form `secrets['NAME']`, which reads the same secret.
+SECRET_REF_RE = re.compile(r"\bsecrets(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[\s*'([A-Za-z_][A-Za-z0-9_]*)'\s*\])", re.IGNORECASE)
+# Any other use of the `secrets` context inside an expression: `toJSON(secrets)`,
+# `secrets[format(...)]`. It can return every secret the job has, the signing key
+# included, without naming one.
+EXPRESSION_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+WHOLE_SECRETS_RE = re.compile(
+    r"(?<![\w.'-])secrets\b(?!\.[A-Za-z_]|\[\s*'[A-Za-z_][A-Za-z0-9_]*'\s*\])", re.IGNORECASE
+)
+# An `environment:` whose name is an expression, inline or as the mapping's `name:`.
+# A computed name could spell the signing environment past the literal check below.
+ENVIRONMENT_EXPRESSION_RE = re.compile(
+    r"(?m)^([ \t]*)environment:[ \t]*(?:['\"]?\$\{\{|\n(?:\1[ \t]+\S.*\n)*?\1[ \t]+name:[ \t]*['\"]?\$\{\{)"
+)
 CODE_SPAN_RE = re.compile(r"`([^`]+)`")
 REGISTRY_TOKEN_RE = re.compile(r"^\s*REGISTRY_TOKEN:\s*(.+?)\s*$")
 # Always present, minted per job; its row describes scope, not a stored credential.
@@ -59,6 +77,13 @@ SIGNER = "python3 -I ci_tools/sign_image.py"
 KEY_VALUE = "${{ secrets.SIGNING_SECRET }}"
 # A job may test that the secret is set; that yields a boolean, not the key.
 PRESENCE_CHECK = "${{ secrets.SIGNING_SECRET != '' }}"
+
+
+def secret_names(text: str) -> list[str]:
+    """Each secret name `text` reads by name, in either spelling. Upper-cased: GitHub stores and
+    matches secret names without regard to case."""
+
+    return [(dotted or indexed).upper() for dotted, indexed in SECRET_REF_RE.findall(text)]
 
 
 def inventory(text: str) -> dict[str, str]:
@@ -84,7 +109,7 @@ def workflow_secrets() -> dict[str, set[str]]:
         for line in path.read_text(encoding="utf-8").splitlines():
             if line.lstrip().startswith("#"):
                 continue
-            for name in SECRET_REF_RE.findall(line):
+            for name in secret_names(line):
                 found.setdefault(name, set()).add(path.name)
     return found
 
@@ -237,13 +262,30 @@ def ci_texts() -> dict[str, str]:
 def signing_secret_readers(texts: dict[str, str]) -> set[str]:
     """The files that reference `secrets.SIGNING_SECRET`."""
 
-    return {key for key, text in texts.items() if f"secrets.{SIGNING_SECRET_NAME}" in text}
+    return {key for key, text in texts.items() if SIGNING_SECRET_NAME in secret_names(text)}
+
+
+def whole_secrets_readers(texts: dict[str, str]) -> set[str]:
+    """The files that use the `secrets` context in an expression other than by a literal name."""
+
+    return {
+        key
+        for key, text in texts.items()
+        if any(WHOLE_SECRETS_RE.search(expression) for expression in EXPRESSION_RE.findall(text))
+    }
+
+
+def expression_named_environments(texts: dict[str, str]) -> set[str]:
+    """The files with a job whose `environment:` name is computed by an expression."""
+
+    return {key for key, text in texts.items() if ENVIRONMENT_EXPRESSION_RE.search(text)}
 
 
 def signing_environment_users(texts: dict[str, str]) -> set[str]:
-    """The files that name the `production-signing` environment outside a comment."""
+    """The files that name the `production-signing` environment outside a comment, in any case:
+    GitHub matches environment names without regard to case."""
 
-    return {key for key, text in texts.items() if SIGNING_ENV in text}
+    return {key for key, text in texts.items() if SIGNING_ENV in text.lower()}
 
 
 def jobs_by_name(text: str) -> dict[str, str]:
@@ -268,7 +310,7 @@ def secrets_beyond(texts: dict[str, str], allowed: set[str]) -> dict[str, list[s
 
     found: dict[str, list[str]] = {}
     for key, text in sorted(texts.items()):
-        for name in sorted(set(SECRET_REF_RE.findall(text)) - allowed):
+        for name in sorted(set(secret_names(text)) - allowed):
             found.setdefault(name, []).append(key)
     return found
 
@@ -294,6 +336,12 @@ class SigningSecretBoundaryTests(unittest.TestCase):
 
     def test_the_production_signing_environment_appears_only_in_build_yml(self) -> None:
         self.assertEqual(signing_environment_users(self.texts), {BUILD_KEY})
+
+    def test_no_expression_reads_the_secrets_context_except_by_a_literal_name(self) -> None:
+        self.assertEqual(whole_secrets_readers(self.texts), set())
+
+    def test_no_environment_name_is_computed_by_an_expression(self) -> None:
+        self.assertEqual(expression_named_environments(self.texts), set())
 
     def test_no_secret_beyond_the_signing_key_the_token_and_the_inventory_is_referenced(self) -> None:
         allowed = {SIGNING_SECRET_NAME} | MINTED | set(self.rows)
@@ -334,6 +382,42 @@ class SigningSecretBoundaryNegativeTests(unittest.TestCase):
     def test_the_environment_named_outside_build_yml_is_caught(self) -> None:
         texts = {BUILD_KEY: self.BUILD, "workflows/other.yml": "jobs:\n  j:\n    environment: production-signing\n"}
         self.assertEqual(signing_environment_users(texts), {BUILD_KEY, "workflows/other.yml"})
+
+    def test_the_index_spelling_and_any_case_of_the_secret_name_is_caught(self) -> None:
+        for read in ("secrets['SIGNING_SECRET']", "secrets[ 'signing_secret' ]", "secrets.Signing_Secret"):
+            with self.subTest(read=read):
+                other = self.OTHER.replace("secrets.SIGNING_SECRET", read)
+                self.assertEqual(signing_secret_readers({"workflows/other.yml": other}), {"workflows/other.yml"})
+
+    def test_the_environment_named_in_another_case_is_caught(self) -> None:
+        for name in ("Production-Signing", "PRODUCTION-SIGNING"):
+            with self.subTest(name=name):
+                texts = {"workflows/other.yml": f"jobs:\n  j:\n    environment: {name}\n"}
+                self.assertEqual(signing_environment_users(texts), {"workflows/other.yml"})
+
+    def test_an_environment_named_by_an_expression_is_caught(self) -> None:
+        for env in (
+            "environment: ${{ format('production-{0}', 'signing') }}",
+            "environment: '${{ vars.ENV }}'",
+            "environment:\n      url: https://x\n      name: ${{ vars.ENV }}",
+        ):
+            with self.subTest(env=env):
+                texts = {"workflows/other.yml": f"jobs:\n  j:\n    {env}\n    steps: []\n"}
+                self.assertEqual(expression_named_environments(texts), {"workflows/other.yml"})
+        literal = {
+            BUILD_KEY: self.BUILD,
+            "workflows/m.yml": "jobs:\n  j:\n    environment:\n      name: docs\n      url: ${{ steps.d.outputs.url }}\n"
+            "    steps:\n      - uses: x\n        name: ${{ matrix.n }}\n",
+        }
+        self.assertEqual(expression_named_environments(literal), set())
+
+    def test_reading_the_whole_secrets_context_is_caught(self) -> None:
+        for read in ("toJSON(secrets)", "secrets[format('{0}_SECRET', 'SIGNING')]", "fromJSON(toJSON(SECRETS))"):
+            with self.subTest(read=read):
+                other = self.OTHER.replace("secrets.SIGNING_SECRET", read)
+                self.assertEqual(whole_secrets_readers({"workflows/other.yml": other}), {"workflows/other.yml"})
+        named = {BUILD_KEY: self.BUILD, "workflows/a.yml": "x: ${{ secrets['A'] }} ${{ secrets.B != '' }}\nsecrets: inherit\n"}
+        self.assertEqual(whole_secrets_readers(named), set())
 
     def test_an_unlisted_secret_is_caught_and_a_listed_one_is_not(self) -> None:
         texts = {"workflows/a.yml": "x: ${{ secrets.NEW_KEY }} ${{ secrets.GITHUB_TOKEN }} ${{ secrets.LISTED }}"}

@@ -6,29 +6,34 @@
 # hive's own merge gate, auto_merge.human_merge_paths, which lists exactly the
 # paths below. The hive labels a pull request that touches one of them
 # `needs-owner-merge` and leaves the merge to the owner. Every other pull
-# request merges on the required check and the hive's AI reviewer.
+# request merges once the hive reviewer approves, `Python Unit Tests` and the
+# mutation check are green, and the owner has no open "changes requested".
 #
 # This file only makes GitHub ask for the owner's review automatically on a pull
 # request that touches one of these paths. It gates nothing by itself, so keep
 # it the same list as human_merge_paths: tests/test_codeowners.py holds it to
 # that list, and fails if a catch-all `*` line comes back.
 # docs/branch-protection.md explains the rule.
+#
+# The list is the files that hold or reach the image-signing key, plus
+# ai-fix.yml, which holds the AI-service keys, and the test that pins what the
+# security document says about them. The owner narrowed it on 2026-11-29: the
+# other workflows, the rulesets, ci_tools/promote_stable.py and this file are
+# no longer on it.
 
-# Image signing: the public key machines trust, the code that signs and
-# promotes, the signing policy the image installs, and the two local actions
-# the signing jobs run.
+# Image signing: the public key machines trust, the code that signs, the
+# signing policy the image installs, and the two local actions the signing jobs
+# run.
 /cosign.pub                                                   @Danathar
 /ci_tools/sign_image.py                                       @Danathar
-/ci_tools/promote_stable.py                                   @Danathar
 /files/scripts/configure_signing_policy.py                    @Danathar
 /.github/actions/install-signing-tools/                       @Danathar
 /.github/actions/publish-native-image/                        @Danathar
 
-# Every workflow. The production-signing environment has only a branch policy
-# and no required reviewer, so any workflow on main can request it and be
-# handed the cosign key. That makes every workflow part of the signing path.
-/.github/workflows/                                           @Danathar
+# The workflow that signs and promotes, and the workflow that holds the
+# AI-service keys.
+/.github/workflows/build.yml                                  @Danathar
+/.github/workflows/ai-fix.yml                                 @Danathar
 
-# What keeps main behind a pull request, and this file.
-/.github/rulesets/                                            @Danathar
-/.github/CODEOWNERS                                           @Danathar
+# The test that pins what docs/SECURITY-AI.md says about the signing key.
+/tests/test_security_ai_doc.py                                @Danathar

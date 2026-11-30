@@ -352,8 +352,12 @@ def unsafe_job_uses(text: str) -> list[str]:
 
     if not JOBS_SECTION_RE.search(text):
         return []
+    jobs = jobs_by_name(text)
+    if not jobs:
+        # No two-space job header: another indent would hide every `uses:` below, so fail closed.
+        return ["jobs: no two-space job headers, cannot check"]
     bad: list[str] = []
-    for name, block in jobs_by_name(text).items():
+    for name, block in jobs.items():
         found = JOB_USES_RE.search(block)
         uses = COMMENT_TAIL_RE.sub("", found.group(1)).strip("\"'") if found else None
         local = uses is not None and uses.startswith("./")
@@ -512,6 +516,10 @@ class SigningSecretBoundaryNegativeTests(unittest.TestCase):
                 text = f"name: Other\non:\n  push:\n\njobs:\n{header}\n{body}"
                 self.assertEqual(unsafe_job_uses(text), ["j: uses owner/repo/.github/workflows/x.yml@main"])
                 self.assertEqual(unsafe_job_uses(f"jobs:\n{header}\n    secrets: inherit\n"), ["j: secrets: inherit"])
+
+    def test_a_jobs_section_with_no_two_space_job_header_fails_closed(self) -> None:
+        text = "on:\n    push:\njobs:\n    j:\n        uses: owner/repo/.github/workflows/x.yml@main\n        secrets: inherit\n"
+        self.assertEqual(unsafe_job_uses(text), ["jobs: no two-space job headers, cannot check"])
 
     def test_secrets_inherit_is_caught_unless_the_job_calls_a_local_workflow(self) -> None:
         self.assertEqual(unsafe_job_uses(self.job("    runs-on: x\n    secrets: inherit\n")), ["j: secrets: inherit"])

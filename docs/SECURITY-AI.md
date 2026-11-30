@@ -82,14 +82,24 @@ merges. Since the owner's decision of 2026-11-23 GitHub does not hold one back
 either: the ruleset no longer requires the code owner's review, so the App
 merges most Tier 3 pull requests on the required check and the hive's AI
 reviewer. What holds one back is the hive's own `auto_merge.human_merge_paths`
-setting. It lists the owner-merge paths, which are image signing, every
-workflow, `.github/rulesets/` and `.github/CODEOWNERS`, and the App labels a
-pull request that touches one `needs-owner-merge` and leaves the merge to the
-owner. [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths so
+setting. Since the owner's decision of 2026-11-29 it lists only the files that
+hold or reach the image-signing key: `cosign.pub`, `ci_tools/sign_image.py`,
+`files/scripts/configure_signing_policy.py`, the two signing actions
+(`.github/actions/install-signing-tools/` and
+`.github/actions/publish-native-image/`) and `.github/workflows/build.yml`.
+It also lists `.github/workflows/ai-fix.yml`, which holds the AI-service keys,
+and `tests/test_security_ai_doc.py`. The App labels a pull request that touches
+one `needs-owner-merge` and leaves the merge to the owner. Any other pull
+request, other workflows, the rulesets and `ci_tools/promote_stable.py`
+included, merges once the hive reviewer approves it, `Python Unit Tests` and the
+mutation check are green, and the owner has no open "changes requested".
+[`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths so
 that GitHub asks for the owner's review
-([`branch-protection.md`](./branch-protection.md#the-ruleset)). Every workflow
-is on the list because the `production-signing` environment has only a branch policy and no required
-reviewer, so any workflow on `main` can request it and be handed the cosign key.
+([`branch-protection.md`](./branch-protection.md#the-ruleset)). The
+`production-signing` environment still has only a branch policy and no required
+reviewer, so a workflow that is not on the list could request it and be handed
+the cosign key. The hive reviewer and the Tier 3 evidence in
+[`risk-tiers.md`](./risk-tiers.md) are what look for that.
 
 Some labels also have a description that calls them an **approval to auto-merge
 on green CI**. As of this writing, every label whose description says so:

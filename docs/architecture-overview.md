@@ -358,10 +358,16 @@ the package and the token. A pull request from a fork has no package token, so
 it cannot read the copy; that matters only once no supported upstream base is
 left.
 
-Old copies are not cleaned up yet: `prune_registry.DEFAULT_PACKAGES` does not
-include the package, so prune never touches it. That is safe, since nothing
-deletes a copy a build may need, but it grows by one image per held base. Cleanup
-is a follow-up.
+Old copies are cleaned up by the registry prune (`prune-registry.yml`,
+`ci_tools/prune_registry.py`), with a rule of their own. A copy is kept while it
+is the base of `:latest` or of a `stable-*` rollback image the prune keeps (read
+from each one's `org.zfs-kinoite-complex.base-image` digest), while it is younger
+than `KERNEL_HOLD_MAX_DAYS` (the same constant), or while it has a tag the tool
+does not recognise. If a kept image records no base digest, every copy is kept.
+Every other copy is planned for deletion. A copy is a multi-arch index: its
+child manifests go with it, after it, and stay while any kept copy points at
+them. As for every package, the weekly run only prints the plan, with the reason
+for each copy, and only a dispatch with `delete: true` deletes.
 
 A held run records the kernel it skipped as `kernel_held_from` in the
 build-input manifest and as the `org.zfs-kinoite-complex.kernel-held-from`

@@ -13,6 +13,11 @@ name: Prune registry
 # version untagged, untagged versions older than 14 days go too, unless a tagged
 # index still points at them.
 #
+# The held-base copies (`zfs-kinoite-complex-held-base`, #632) have their own
+# rule: keep a copy that is the base of `latest` or of a kept `stable-*` image,
+# any copy younger than KERNEL_HOLD_MAX_DAYS (90 days), and anything with an
+# unrecognised tag. Older copies go, each with its child manifests.
+#
 # Scheduled runs are dry runs: they print what would go and delete nothing. A
 # person deletes by dispatching this workflow with `delete: true`, after reading
 # a dry run's list.

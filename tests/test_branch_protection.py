@@ -502,13 +502,15 @@ class TheNightlySectionMatchesTheJob(unittest.TestCase):
             "a required check missing live, or required live from a different `integration_id` than the file pins",
             self.text,
         )
+        # One finding per required check the live list lacks or has from another app.
+        pinned = len(self.live_rule(self.ruleset["rules"], "required_status_checks")["required_status_checks"])
         missing = self.live()
         self.live_rule(missing, "required_status_checks")["required_status_checks"] = []
-        self.assertEqual(len(find_weaker_rules(self.ruleset, missing)), 1)
+        self.assertEqual(len(find_weaker_rules(self.ruleset, missing)), pinned)
         foreign = self.live()
         for check in self.live_rule(foreign, "required_status_checks")["required_status_checks"]:
             check["integration_id"] = GITHUB_ACTIONS_APP_ID + 1
-        self.assertEqual(len(find_weaker_rules(self.ruleset, foreign)), 1)
+        self.assertEqual(len(find_weaker_rules(self.ruleset, foreign)), pinned)
 
     def test_the_page_lists_every_way_the_comparison_can_fail(self) -> None:
         # One bullet per kind of finding: a new `findings.append` needs a bullet here.

@@ -28,12 +28,22 @@ is named in `build.yml` and nowhere else, and any secret other than `SIGNING_SEC
 `GITHUB_TOKEN` and the ones the inventory names fails. A new workflow reading the signing key
 used to pass because the key already has an inventory row; `SigningSecretBoundaryTests` fails it,
 and its negative cases prove the check fires.
+
+Naming the key or the environment in plain text is not the only way to reach them, so outside
+`build.yml` the rule also refuses the spellings that do not contain either word: an `environment:`
+(short form, or `name:` under it) whose value is not a plain literal, because GitHub evaluates
+expressions there (`${{ format('production-{0}', 'signing') }}`, `${{ vars.X }}`); any use of the
+`secrets` context other than `secrets.NAME` (`secrets['SIGNING_SECRET']`, `toJSON(secrets)`); a
+job-level `uses:` that is not a local `./` path, which would run a workflow this test never scans;
+and `secrets: inherit` on any job that does not call a local workflow. The checks are plain text
+so they run without PyYAML.
 """
 
 from __future__ import annotations
 
 import re
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 
 try:
@@ -216,6 +226,14 @@ BUILD_KEY = "workflows/build.yml"
 SIGNING_SECRET_NAME = "SIGNING_SECRET"
 ENVIRONMENT_LINE_RE = re.compile(r"(?m)^    environment:\s*production-signing\s*$")
 JOB_HEADER_RE = re.compile(r"(?m)^  ([\w-]+):\n")
+ENVIRONMENT_KEY_RE = re.compile(r"^(\s*)environment:\s*(.*?)\s*$")
+NAME_KEY_RE = re.compile(r"^\s*name:\s*(.*?)\s*$")
+COMMENT_TAIL_RE = re.compile(r"\s+#.*$")
+PLAIN_ENVIRONMENT_RE = re.compile(r"""(["']?)[A-Za-z0-9][\w.-]*\1""")
+SECRETS_WORD_RE = re.compile(r"\bsecrets\b", re.IGNORECASE)
+SECRETS_NAME_RE = re.compile(r"\.[A-Za-z_]")
+JOB_USES_RE = re.compile(r"(?m)^    uses:\s*(.*?)\s*$")
+JOB_INHERIT_RE = re.compile(r"(?m)^    secrets:\s*inherit\b")
 
 
 def uncommented(text: str) -> str:
@@ -273,6 +291,81 @@ def secrets_beyond(texts: dict[str, str], allowed: set[str]) -> dict[str, list[s
     return found
 
 
+def nonliteral_environments(text: str) -> list[str]:
+    """Each `environment:` value (short form, or `name:` under it) that is not a plain literal name.
+
+    GitHub evaluates expressions in `environment:`, so `${{ format('production-{0}', 'signing') }}`
+    or `${{ vars.X }}` can name `production-signing` without the text appearing. Only a bare or
+    quoted word passes, and `production-signing` itself is refused: it belongs to build.yml.
+    """
+
+    lines = text.splitlines()
+    bad: list[str] = []
+    for number, line in enumerate(lines):
+        match = ENVIRONMENT_KEY_RE.match(line)
+        if not match:
+            continue
+        values = [COMMENT_TAIL_RE.sub("", match.group(2))]
+        if not values[0]:
+            indent = len(match.group(1))
+            names = []
+            for child in lines[number + 1 :]:
+                if child.strip() and len(child) - len(child.lstrip()) <= indent:
+                    break
+                name = NAME_KEY_RE.match(child)
+                if name:
+                    names.append(COMMENT_TAIL_RE.sub("", name.group(1)))
+            values = names or values
+        for value in values:
+            if not PLAIN_ENVIRONMENT_RE.fullmatch(value) or value.strip("\"'").lower() == SIGNING_ENV:
+                bad.append(value)
+    return bad
+
+
+def odd_secrets_contexts(text: str) -> list[str]:
+    """Each spelling of the `secrets` context other than `secrets.NAME`: `secrets[...]`, `toJSON(secrets)`, `Secrets.X`.
+
+    A `secrets:` key (a `workflow_call` declaration or a job's `secrets: inherit`) is not a read;
+    unsafe_job_uses() judges `secrets: inherit` by what the job calls.
+    """
+
+    bad: list[str] = []
+    for match in SECRETS_WORD_RE.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        if text[match.end() : match.end() + 1] == ":" and not text[line_start : match.start()].strip():
+            continue
+        if match.group() != "secrets" or not SECRETS_NAME_RE.match(text, match.end()):
+            bad.append(text[match.start() : match.end() + 12])
+    return bad
+
+
+def unsafe_job_uses(text: str) -> list[str]:
+    """Each job whose `uses:` is not a local `./` workflow, or that passes `secrets: inherit` to anything else.
+
+    A remote reusable workflow runs a file this test never scans, and its jobs can name this
+    repository's `production-signing` environment. A local one is itself scanned.
+    """
+
+    if "\njobs:\n" not in text:
+        return []
+    bad: list[str] = []
+    for name, block in jobs_by_name(text).items():
+        found = JOB_USES_RE.search(block)
+        uses = COMMENT_TAIL_RE.sub("", found.group(1)).strip("\"'") if found else None
+        local = uses is not None and uses.startswith("./")
+        if uses is not None and not local:
+            bad.append(f"{name}: uses {uses}")
+        elif JOB_INHERIT_RE.search(block) and not local:
+            bad.append(f"{name}: secrets: inherit")
+    return bad
+
+
+def outside_build(texts: dict[str, str], check: Callable[[str], list[str]]) -> dict[str, list[str]]:
+    """Each file other than build.yml -> what `check` finds in it, for the files where it finds anything."""
+
+    return {key: found for key, text in sorted(texts.items()) if key != BUILD_KEY and (found := check(text))}
+
+
 class SigningSecretBoundaryTests(unittest.TestCase):
     """The signing key and its environment stay inside build.yml, whatever the inventory says."""
 
@@ -302,6 +395,15 @@ class SigningSecretBoundaryTests(unittest.TestCase):
             {},
             "secrets referenced that docs/SECURITY-AI.md's Secret inventory does not name",
         )
+
+    def test_no_environment_outside_build_yml_is_built_by_an_expression(self) -> None:
+        self.assertEqual(outside_build(self.texts, nonliteral_environments), {})
+
+    def test_no_secrets_context_outside_build_yml_is_spelled_other_than_secrets_dot_name(self) -> None:
+        self.assertEqual(outside_build(self.texts, odd_secrets_contexts), {})
+
+    def test_no_workflow_outside_build_yml_calls_a_remote_workflow_or_inherits_secrets_into_one(self) -> None:
+        self.assertEqual(outside_build(self.texts, unsafe_job_uses), {})
 
 
 class SigningSecretBoundaryNegativeTests(unittest.TestCase):
@@ -339,6 +441,73 @@ class SigningSecretBoundaryNegativeTests(unittest.TestCase):
         texts = {"workflows/a.yml": "x: ${{ secrets.NEW_KEY }} ${{ secrets.GITHUB_TOKEN }} ${{ secrets.LISTED }}"}
         self.assertEqual(secrets_beyond(texts, {SIGNING_SECRET_NAME, "GITHUB_TOKEN", "LISTED"}), {"NEW_KEY": ["workflows/a.yml"]})
         self.assertEqual(secrets_beyond(texts, {"NEW_KEY", "GITHUB_TOKEN", "LISTED"}), {})
+
+    @staticmethod
+    def job(body: str) -> str:
+        return "name: Other\non:\n  push:\n\njobs:\n  j:\n" + body
+
+    def test_an_environment_built_by_an_expression_is_caught(self) -> None:
+        for value in (
+            "${{ format('production-{0}', 'signing') }}",
+            "production-${{ 'signing' }}",
+            "${{ vars.X }}",
+            "'${{ vars.X }}'",
+            "{ name: ${{ vars.X }} }",
+            "{ name: production-signing }",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(nonliteral_environments(self.job(f"    environment: {value}\n")), [value])
+
+    def test_an_environment_name_built_by_an_expression_under_name_is_caught(self) -> None:
+        for value in ("${{ format('production-{0}', 'signing') }}", "production-${{ 'signing' }}", "${{ vars.X }}"):
+            with self.subTest(value=value):
+                text = self.job(f"    environment:\n      name: {value}\n      url: https://x\n    runs-on: x\n")
+                self.assertEqual(nonliteral_environments(text), [value])
+
+    def test_the_signing_environment_is_caught_in_either_form_and_a_plain_literal_is_not(self) -> None:
+        self.assertEqual(nonliteral_environments(self.job("    environment: production-signing\n")), ["production-signing"])
+        self.assertEqual(nonliteral_environments(self.job("    environment:\n      name: Production-Signing\n")), ["Production-Signing"])
+        self.assertEqual(nonliteral_environments(self.job("    environment: staging\n")), [])
+        self.assertEqual(nonliteral_environments(self.job("    environment: 'staging'  # why\n")), [])
+        self.assertEqual(nonliteral_environments(self.job("    environment:\n      name: staging\n    runs-on: x\n")), [])
+
+    def test_a_secrets_context_other_than_secrets_dot_name_is_caught(self) -> None:
+        for expression in (
+            "secrets['SIGNING_SECRET']",
+            "secrets[format('SIGNING_{0}', 'SECRET')]",
+            "toJSON(secrets)",
+            "secrets",
+            "Secrets.SIGNING_SECRET",
+        ):
+            with self.subTest(expression=expression):
+                text = self.job("    steps:\n      - run: echo ${{ " + expression + " }}\n")
+                self.assertNotEqual(odd_secrets_contexts(text), [])
+
+    def test_secrets_dot_name_and_a_secrets_key_are_not_flagged(self) -> None:
+        text = "on:\n  workflow_call:\n    secrets:\n      X:\n"
+        self.assertEqual(odd_secrets_contexts(text + "x: ${{ secrets.X != '' }}\nif: secrets.X\n"), [])
+
+    def test_a_job_calling_a_remote_reusable_workflow_is_caught(self) -> None:
+        text = self.job("    uses: owner/repo/.github/workflows/x.yml@main\n")
+        self.assertEqual(unsafe_job_uses(text), ["j: uses owner/repo/.github/workflows/x.yml@main"])
+        quoted = self.job("    uses: 'owner/repo/.github/workflows/x.yml@main'\n")
+        self.assertEqual(unsafe_job_uses(quoted), ["j: uses owner/repo/.github/workflows/x.yml@main"])
+
+    def test_secrets_inherit_is_caught_unless_the_job_calls_a_local_workflow(self) -> None:
+        self.assertEqual(unsafe_job_uses(self.job("    runs-on: x\n    secrets: inherit\n")), ["j: secrets: inherit"])
+        remote = self.job("    uses: owner/repo/.github/workflows/x.yml@main\n    secrets: inherit\n")
+        self.assertEqual(unsafe_job_uses(remote), ["j: uses owner/repo/.github/workflows/x.yml@main"])
+        local = self.job("    uses: ./.github/workflows/x.yml\n    secrets: inherit\n")
+        self.assertEqual(unsafe_job_uses(local), [])
+
+    def test_a_step_level_action_is_not_a_reusable_workflow_call(self) -> None:
+        text = self.job("    runs-on: x\n    steps:\n      - uses: actions/checkout@v4\n")
+        self.assertEqual(unsafe_job_uses(text), [])
+
+    def test_outside_build_yml_runs_each_check_on_every_file_but_build_yml(self) -> None:
+        leaky = self.job("    environment: ${{ vars.X }}\n")
+        texts = {BUILD_KEY: leaky, "workflows/o.yml": leaky}
+        self.assertEqual(outside_build(texts, nonliteral_environments), {"workflows/o.yml": ["${{ vars.X }}"]})
 
 
 if __name__ == "__main__":

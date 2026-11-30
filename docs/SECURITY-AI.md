@@ -90,6 +90,12 @@ that GitHub asks for the owner's review
 ([`branch-protection.md`](./branch-protection.md#the-ruleset)). Every workflow
 is on the list because the `production-signing` environment has only a branch policy and no required
 reviewer, so any workflow on `main` can request it and be handed the cosign key.
+`tests/test_security_ai_doc.py` keeps that request inside `build.yml`, and it does not
+rely on the name appearing in text: outside `build.yml` it refuses an `environment:` that is not
+a plain literal (GitHub evaluates expressions there, so `${{ vars.X }}` or a `format(...)` call
+can name `production-signing`), any use of the `secrets` context other than `secrets.NAME`
+(`secrets['SIGNING_SECRET']`, `toJSON(secrets)`), a job-level `uses:` of a workflow outside this
+repository, and `secrets: inherit` into anything but a local workflow.
 
 Some labels also have a description that calls them an **approval to auto-merge
 on green CI**. As of this writing, every label whose description says so:

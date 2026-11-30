@@ -506,7 +506,7 @@ class SigningSecretBoundaryNegativeTests(unittest.TestCase):
         uses = "owner/repo/.github/workflows/x.yml@main"
         cases = {
             "plain": f"    uses: {uses}\n",
-            "quoted value": f"    uses: 'owner/repo/.github/workflows/x.yml@main'\n",
+            "quoted value": "    uses: 'owner/repo/.github/workflows/x.yml@main'\n",
             "double-quoted key": f'    "uses": {uses}\n',
             "2-space indent": f"  uses: {uses}\n",
             "6-space indent": f"      uses: {uses}\n",

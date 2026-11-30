@@ -41,7 +41,7 @@ Labelled `area/safety-critical`.
 - `.github/workflows/`, every workflow and not only `build.yml`, because once a
   workflow is on `main` any job in it can declare the production-signing
   environment and be handed the key that signs the published image. Only
-  `build.yml` and `ai-fix.yml` are owner-merge paths (below); a change to
+  `build.yml` and `.github/workflows/ai-fix.yml` are owner-merge paths (below); a change to
   another workflow merges on the hive reviewer's approval and green checks.
   Renovate's own patch, minor, digest and pin updates merge
   themselves on green CI (see

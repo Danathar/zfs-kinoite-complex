@@ -29,10 +29,11 @@ import unittest
 from pathlib import Path
 from subprocess import run as renamed_run
 from typing import ClassVar
+from unittest import mock
 
 from tests import bash_launcher, process_guard, run_tests
 from tests.bash_launcher import BASH, BashSandbox, run_bash
-from tests.process_guard import GUARDED_TOOLS, UNEXPECTED_EXIT, ProcessRefused
+from tests.process_guard import GUARDED_TOOLS, UNEXPECTED_EXIT, ProcessRefused, python_c
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -43,14 +44,22 @@ GATE_HOOK = REPO_ROOT / ".claude" / "hooks" / "gate-git-diff.sh"
 STRING_RUNNERS = {"getoutput": subprocess.getoutput, "getstatusoutput": subprocess.getstatusoutput}
 
 
-# What `os.exec*`, `os.posix_spawn*` and `os.spawn*` hand the hook, each starting a shell. The
-# path is held in a variable because the scan reads a tuple that begins with one as a launch.
-TARGET = "/bin/bash"
+# What `os.exec*`, `os.posix_spawn*` and `pty.spawn` hand the hook, each starting a shell, in the
+# shape CPython raises each event with: `os.execv(path, args)` raises `os.exec` with (path, args,
+# None), `os.posix_spawn(path, argv, env)` raises `os.posix_spawn` with (path, argv, env), and
+# `pty.spawn(argv)` raises `pty.spawn` with (argv,). `os.spawn*` is not here: on Linux it raises
+# no event of its own (its forked child raises `os.exec`); InstalledHookTests runs the real call.
+# The path is held in a variable because the scan reads a tuple that begins with one as a launch.
+TARGET = "/bin/sh"
 SHELL_EVENTS = {
-    "os.exec": (TARGET, ["x"], None),
-    "os.posix_spawn": (TARGET, ["x"], {}),
-    "os.spawn": (0, TARGET, ["x"], None),
+    "os.exec": (TARGET, [TARGET, "-c", "exit 0"], None),
+    "os.posix_spawn": (TARGET, [TARGET, "-c", "exit 0"], {}),
+    "pty.spawn": ([TARGET, "-c", "exit 0"],),
 }
+
+# The real calls behind those events. Reached through a table so the scan, which flags a direct
+# `os.spawnv(...)` or `os.posix_spawn(...)`, does not flag the tests that have to make them.
+PROCESS_STARTERS = {"spawnv": os.spawnv, "posix_spawn": os.posix_spawn}
 
 
 # `shell=True`, passed as a mapping so the scan, which flags the keyword written out, leaves the one
@@ -75,12 +84,12 @@ def popen(program: str, argv: list[str], *, env: dict[str, str] | None = None, c
 class GuardedProcessMixin:
     """A mixin for a test that starts a real process, so it must not run when the guard is absent.
 
-    `from tests import process_guard` loads the module without installing it. Run as
-    `python3 -m unittest tests.test_process_guard`, or with conftest.py skipped, nothing calls
-    `install()`, and a test below that starts `/bin/bash` or a container tool's name would start
-    the real program. So each one fails in `setUp`, before its body, unless the hook is
-    installed, and runs in an empty temporary working directory, so that a tool which did start
-    finds no Containerfile or repository to act on.
+    Importing tests/process_guard.py installs it, so this module has the hook however it is
+    run. This check stays as the backstop for that: a test below that starts `/bin/bash` or a
+    container tool's name would start the real program if the install on import were ever
+    lost. So each one fails in `setUp`, before its body, unless the hook is installed, and runs
+    in an empty temporary working directory, so that a tool which did start finds no
+    Containerfile or repository to act on.
     """
 
     def setUp(self) -> None:
@@ -97,8 +106,21 @@ class GuardedProcessMixin:
 
 
 def tool_dir(case: unittest.TestCase, *names: str, stubs: bool = False) -> str:
-    """A directory holding executables called `names`, registered as a stub directory or not."""
+    """
+    A directory holding executables called `names`, a stub directory or not.
 
+    A stub directory is an open BashSandbox's, which also holds a refusing stub for every
+    guarded tool. It is not registered with the guard by hand: tests/test_bash_launcher.py
+    refuses `register_stub_dir` anywhere but the launcher.
+    """
+
+    if stubs:
+        if BASH is None:
+            case.skipTest("bash is not installed, and a stub directory is a BashSandbox's")
+        box = BashSandbox(stubs={name: "not a script\n" for name in names})
+        box.__enter__()
+        case.addCleanup(box.__exit__, None, None, None)
+        return os.path.realpath(box.stub_dir)
     tmp = tempfile.TemporaryDirectory()
     case.addCleanup(tmp.cleanup)
     root = os.path.realpath(tmp.name)
@@ -106,9 +128,6 @@ def tool_dir(case: unittest.TestCase, *names: str, stubs: bool = False) -> str:
         path = Path(root, name)
         path.write_text("not a script\n", encoding="utf-8")
         path.chmod(0o755)
-    if stubs:
-        process_guard.register_stub_dir(root)
-        case.addCleanup(process_guard.unregister_stub_dir, root)
     return root
 
 
@@ -199,36 +218,80 @@ class ShellTests(unittest.TestCase):
             with self.subTest(event=event), self.assertRaisesRegex(ProcessRefused, "starts a shell"):
                 process_guard.check_launch(event, args)
 
+    def test_pty_spawn_is_read_from_its_own_event_and_a_string_argv_is_the_program(self) -> None:
+        # `pty.spawn` forks before it execs, and a refusal in that child would leave a copy of
+        # the test process running, so it is refused at its own event, here, before the fork.
+        self.assertIn("pty.spawn", process_guard.EVENTS)
+        with self.assertRaisesRegex(ProcessRefused, "starts a shell"):
+            process_guard.check_launch("pty.spawn", (TARGET,))
+        with self.assertRaisesRegex(ProcessRefused, "podman is a container"):
+            process_guard.check_launch("pty.spawn", (["/usr/bin/podman", "--version"],))
+
+    def test_os_spawn_is_not_an_event_the_guard_waits_for(self) -> None:
+        # On Linux no `os.spawn` event is ever raised; a hand-fed one of a made-up shape is
+        # refused as a shape the guard does not know.
+        self.assertNotIn("os.spawn", process_guard.EVENTS)
+        with self.assertRaisesRegex(ProcessRefused, "a shape it does not know"):
+            process_guard.check_launch("os.spawn", (0, TARGET, [TARGET], None))
+
     def test_an_event_of_a_shape_the_guard_does_not_know_is_refused(self) -> None:
         with self.assertRaisesRegex(ProcessRefused, "a shape it does not know"):
             process_guard.check_launch("subprocess.Popen", ("only", "two"))
 
-    def test_the_launcher_may_start_the_one_bash_it_names_and_nothing_else(self) -> None:
-        root = tool_dir(self, "bash", "dash")
-        named = os.path.join(root, "bash")
-        other = os.path.join(root, "dash")
-        with process_guard.launcher_call(named):
-            popen(named, [named, "--norc"], env={})
+    def _inside_the_launch(self, check) -> None:
+        """
+        Run `check(argv)` at the moment the launcher starts bash, with its mark set.
+
+        The launcher's own call is the only one that may set the mark (tests/test_bash_launcher.py
+        refuses `launcher_call` anywhere else), so the mark is reached through it: the subprocess
+        call it makes is replaced by `check`, which then runs where bash would have started.
+        """
+
+        if BASH is None:
+            self.skipTest("bash is not installed")
+
+        def instead_of_bash(argv, **_kwargs):
+            check(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (
+            BashSandbox() as box,
+            mock.patch.object(BashSandbox, "assert_stubbed"),
+            mock.patch.object(bash_launcher.subprocess, "run", side_effect=instead_of_bash),
+        ):
+            box.run(["-c", "true"])
+
+    def test_the_launcher_may_start_the_one_bash_it_found_and_nothing_else(self) -> None:
+        other = os.path.join(tool_dir(self, "dash"), "dash")
+        seen: list[str] = []
+
+        def check(argv: list[str]) -> None:
+            popen(argv[0], argv, env={})
             with self.assertRaisesRegex(ProcessRefused, "starts a shell"):
                 popen(other, [other, "-c", "x"], env={})
+            seen.append(argv[0])
+
+        self._inside_the_launch(check)
+        found = seen[0] if seen else ""
+        self.assertEqual(found, BASH)
         with self.assertRaisesRegex(ProcessRefused, "starts a shell"):
-            popen(named, [named, "--norc"], env={})
+            popen(found, [found, "--norc"], env={})
 
     def test_the_launcher_mark_is_per_thread(self) -> None:
-        root = tool_dir(self, "bash")
-        named = os.path.join(root, "bash")
         outcome: list[str] = []
 
-        def other_thread() -> None:
+        def other_thread(found: str) -> None:
             try:
-                popen(named, [named], env={})
+                popen(found, [found], env={})
             except ProcessRefused:
                 outcome.append("refused")
 
-        with process_guard.launcher_call(named):
-            worker = threading.Thread(target=other_thread)
+        def check(argv: list[str]) -> None:
+            worker = threading.Thread(target=other_thread, args=(argv[0],))
             worker.start()
             worker.join()
+
+        self._inside_the_launch(check)
         self.assertEqual(outcome, ["refused"])
 
     def test_a_script_that_opens_with_a_shell_shebang_is_a_shell(self) -> None:
@@ -257,7 +320,7 @@ class ShellTests(unittest.TestCase):
 
 
 class WrapperTests(unittest.TestCase):
-    """`env`, `timeout`, `nice`, `stdbuf` and `nohup` are looked through to what they start."""
+    """The programs in WRAPPERS are looked through to what they start; UNFOLLOWED is refused."""
 
     NOWHERE: ClassVar[dict[str, str]] = {"PATH": os.path.join(tempfile.gettempdir(), "no-such-directory")}
 
@@ -289,8 +352,43 @@ class WrapperTests(unittest.TestCase):
             "env -- bash",
             "timeout 5 nice -n 1 stdbuf -oL env X=1 nohup bash",
             "/usr/bin/env bash",
+            "setsid bash",
+            "setsid -f -w bash",
+            "setsid -cw bash",
+            "ionice -c 3 bash",
+            "ionice -c2 -n7 bash",
+            "ionice -t --class=idle bash",
+            "setsid ionice -c 3 nice bash",
         ):
             self.refused(line, "starts a shell")
+
+    def test_a_guarded_tool_behind_setsid_or_ionice_is_refused(self) -> None:
+        for line in (
+            "setsid /usr/bin/buildah images",
+            "setsid --fork podman build .",
+            "ionice -c 3 skopeo copy a b",
+            "env setsid /usr/bin/buildah images",
+        ):
+            self.refused(line, "is a container, signing or network tool")
+
+    def test_a_program_the_guard_does_not_follow_is_refused_whatever_it_starts(self) -> None:
+        plain = tool_dir(self, "git")
+        for program in sorted(process_guard.UNFOLLOWED):
+            for line in (f"{program} git status", f"/usr/bin/{program} git status", program):
+                self.refused(line, "in a way the guard does not follow", env={"PATH": plain})
+
+    def test_a_toolbox_escape_to_the_host_is_refused(self) -> None:
+        # The owner runs in a toolbox, where `host-spawn podman build .` builds on the host, with
+        # the host's PATH, where no stub is, even when podman here is a stub.
+        stubs = tool_dir(self, "podman", stubs=True)
+        for line in (
+            "host-spawn podman build .",
+            "flatpak-spawn --host podman build .",
+            "distrobox-host-exec podman build .",
+            "setsid host-spawn podman build .",
+            "env FOO=1 timeout 5 host-spawn podman build .",
+        ):
+            self.refused(line, "in a way the guard does not follow", env={"PATH": stubs})
 
     def test_a_guarded_tool_behind_a_wrapper_is_refused(self) -> None:
         for line in ("env podman", "timeout 5 skopeo copy a b", "nohup buildah build", "nice -n 5 gh pr list"):
@@ -298,7 +396,13 @@ class WrapperTests(unittest.TestCase):
 
     def test_a_wrapper_around_a_stub_runs(self) -> None:
         stubs = tool_dir(self, "podman", stubs=True)
-        for line in ("env podman", "timeout 5 podman build", "nice -n 5 env FOO=1 podman"):
+        for line in (
+            "env podman",
+            "timeout 5 podman build",
+            "nice -n 5 env FOO=1 podman",
+            "setsid -w podman build",
+            "ionice -c 3 podman build",
+        ):
             argv = _argv(line)
             with self.subTest(line=line):
                 popen(argv[0], argv, env={"PATH": stubs})
@@ -319,7 +423,13 @@ class WrapperTests(unittest.TestCase):
             popen("env", argv, env={"PATH": stubs})
 
     def test_an_option_the_guard_cannot_read_is_refused(self) -> None:
-        for line in ("env -S 'bash -e' x", "timeout --frobnicate 5 true", "nice --bogus true"):
+        for line in (
+            "env -S 'bash -e' x",
+            "timeout --frobnicate 5 true",
+            "nice --bogus true",
+            "setsid --bogus true",
+            "ionice -x true",
+        ):
             self.refused(line, "cannot tell which program would start")
 
     def test_a_wrapper_with_nothing_to_start_starts_nothing(self) -> None:
@@ -350,7 +460,47 @@ class RepositoryPythonTests(unittest.TestCase):
 
     def test_it_runs_with_no_environment_given_because_this_process_path_is_stubbed(self) -> None:
         self.assertTrue(process_guard.is_installed())
-        popen(sys.executable, [sys.executable, "-c", "pass"])
+        popen(sys.executable, [sys.executable, "-I", "x.py"])
+        popen(sys.executable, python_c("pass"))
+
+    def test_dash_c_code_that_does_not_install_the_guard_first_is_refused(self) -> None:
+        # The child has no hook of its own, so this would reach the real podman.
+        code = "import os; os.execv('/usr/bin/podman', ['podman', 'build', '.'])"
+        for argv in (
+            [sys.executable, "-c", code],
+            [sys.executable, "-I", "-c", code],
+            [sys.executable, "-Ic", code],
+            [sys.executable, "-W", "ignore", "-c", code],
+            [sys.executable, f"-c{code}"],
+            [sys.executable, "-c", "pass"],
+        ):
+            with self.subTest(argv=argv[1:-1]), self.assertRaisesRegex(
+                ProcessRefused, "does not install the process guard first"
+            ):
+                popen(sys.executable, argv)
+        argv = _command("env", "FOO=1", sys.executable, "-c", code)
+        with self.assertRaisesRegex(ProcessRefused, "does not install the process guard first"):
+            popen("env", argv)
+
+    def test_dash_c_code_that_installs_the_guard_first_runs(self) -> None:
+        code = "import os; os.execv('/usr/bin/podman', ['podman', 'build', '.'])"
+        popen(sys.executable, python_c(code))
+        popen(sys.executable, python_c(code, "-I"))
+        argv = python_c(code)
+        self.assertEqual(argv[:2], [sys.executable, "-c"])
+        self.assertTrue(argv[2].startswith(process_guard.CHILD_PROLOGUE))
+        self.assertTrue(argv[2].endswith(code))
+
+    def test_a_script_or_module_is_not_read_as_code(self) -> None:
+        # What follows the script or `-m` belongs to it, so a `-c` there is its own argument.
+        for argv in (
+            [sys.executable, "x.py", "-c", "pass"],
+            [sys.executable, "-m", "ci_tools.cli", "-c", "pass"],
+            [sys.executable, "-Im", "unittest", "-c"],
+            [sys.executable, "--", "x.py", "-c"],
+        ):
+            with self.subTest(argv=argv[1:]):
+                popen(sys.executable, argv)
 
     def test_it_is_refused_when_its_path_holds_a_real_container_tool(self) -> None:
         for tool in ("skopeo", "cosign", "gh"):
@@ -456,6 +606,52 @@ class InstalledHookTests(GuardedProcessMixin, unittest.TestCase):
         with self.assertRaisesRegex(ProcessRefused, "opens with a shebang that starts"):
             subprocess.run(_command(str(GATE_HOOK)), check=False)
 
+    def test_a_child_python_with_the_prologue_has_the_hook_and_refuses_a_real_tool(self) -> None:
+        # The child starts the real podman by absolute path, which its PATH cannot stop. With
+        # the guard installed there first, the exec is refused in the child; without it, a
+        # harmless `--version` would run.
+        code = (
+            "import os, sys\n"
+            "guard = sys.modules['tests.process_guard']\n"
+            "print('installed', guard.is_installed())\n"
+            "try:\n"
+            "    os.execv('/usr/bin/podman', ['podman', '--version'])\n"
+            "except guard.ProcessRefused as error:\n"
+            "    print('refused', 'podman is a container' in str(error))\n"
+        )
+        result = subprocess.run(
+            python_c(code, "-I"), capture_output=True, text=True, timeout=60, check=False
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "installed True\nrefused True\n")
+
+    def test_a_child_os_exec_of_a_shell_is_refused_before_it_runs(self) -> None:
+        # A real `os.execv` raises `os.exec` with (path, args, None). It runs in a child, because
+        # here a guard that failed to refuse it would replace the test process.
+        code = (
+            "import os, sys\n"
+            "guard = sys.modules['tests.process_guard']\n"
+            "try:\n"
+            "    os.execv('/bin/sh', ['sh', '-c', 'exit 7'])\n"
+            "except guard.ProcessRefused as error:\n"
+            "    print('refused', 'starts a shell' in str(error))\n"
+        )
+        result = subprocess.run(
+            python_c(code, "-I"), capture_output=True, text=True, timeout=60, check=False
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "refused True\n")
+
+    def test_os_posix_spawn_is_refused_in_this_process_before_it_starts(self) -> None:
+        with self.assertRaisesRegex(ProcessRefused, "starts a shell"):
+            PROCESS_STARTERS["posix_spawn"](TARGET, [TARGET, "-c", "exit 0"], {})
+
+    def test_os_spawn_is_refused_in_its_forked_child_which_exits_127(self) -> None:
+        # `os.spawnv` forks and execs in the child, so the refusal lands there and the child
+        # exits 127. A guard that let it through would return the shell's own 7.
+        status = PROCESS_STARTERS["spawnv"](os.P_WAIT, TARGET, [TARGET, "-c", "exit 7"])
+        self.assertEqual(status, 127)
+
     def test_each_audit_event_that_starts_a_process_reaches_the_hook(self) -> None:
         # Raising the event by hand shows the hook is registered for it without starting anything.
         events = {"os.system": ("x",), **SHELL_EVENTS}
@@ -466,7 +662,7 @@ class InstalledHookTests(GuardedProcessMixin, unittest.TestCase):
 
     def test_the_repository_python_with_the_stubbed_path_still_runs(self) -> None:
         result = subprocess.run(
-            [sys.executable, "-I", "-c", "print('ran')"],
+            python_c("print('ran')", "-I"),
             capture_output=True,
             text=True,
             timeout=60,
@@ -481,9 +677,7 @@ class InstalledHookTests(GuardedProcessMixin, unittest.TestCase):
         tool.write_text("not a script\n", encoding="utf-8")
         tool.chmod(0o755)
         with self.assertRaisesRegex(ProcessRefused, "on which skopeo is the real"):
-            subprocess.run(
-                [sys.executable, "-I", "-c", "pass"], env={"PATH": real.name}, check=False
-            )
+            subprocess.run(python_c("pass", "-I"), env={"PATH": real.name}, check=False)
 
 
 @unittest.skipIf(BASH is None, "bash is not installed")
@@ -549,14 +743,15 @@ class WhereTheHookIsInstalledTests(unittest.TestCase):
                 self.assertEqual(run_tests.refused_option(argument), expected)
         self.assertNotIn("--noconftest", run_tests.FORWARDED)
 
-    def _run_without_the_guard(self, cwd: Path, target: str) -> subprocess.CompletedProcess[str]:
-        # `python3 -m unittest <module>` loads no conftest.py and no tests/_guard, so nothing in
-        # the child installs the hook. Its PATH is an empty directory: had a test started a
-        # program anyway, the child would report FileNotFoundError, not the guard's refusal.
+    def _run_without_the_guard(self, cwd: Path, *targets: str) -> subprocess.CompletedProcess[str]:
+        # `python3 -m unittest <module>` loads no conftest.py and no tests/_guard, so only an
+        # import of tests/process_guard.py can install the hook in the child. Its PATH is an
+        # empty directory: had a test started a program with no guard, the child would report
+        # FileNotFoundError, not the guard's refusal.
         empty = tempfile.TemporaryDirectory()
         self.addCleanup(empty.cleanup)
         return subprocess.run(
-            [sys.executable, "-m", "unittest", target, "-v"],
+            [sys.executable, "-m", "unittest", *targets, "-v"],
             cwd=str(cwd),
             env={"PATH": empty.name},
             capture_output=True,
@@ -572,13 +767,46 @@ class WhereTheHookIsInstalledTests(unittest.TestCase):
         self.assertNotIn("FileNotFoundError", result.stderr)
         self.assertNotIn(" ... ok", result.stderr)
 
-    def test_with_no_guard_the_hook_tests_fail_before_they_start_a_process(self) -> None:
-        target = "tests.test_process_guard.InstalledHookTests"
-        result = self._run_without_the_guard(REPO_ROOT, target)
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assertIn("is not installed in this process", result.stderr)
-        self.assertNotIn("FileNotFoundError", result.stderr)
-        self.assertNotIn(" ... ok", result.stderr)
+    def test_unittest_by_module_name_installs_the_guard_when_a_helper_is_imported(self) -> None:
+        # `python3 -m unittest tests.test_x` loads no conftest.py and no tests/_guard. Importing
+        # tests/process_guard.py, directly or through tests/bash_launcher.py, installs it, so the
+        # hook is in place before the module's first test runs.
+        targets = [
+            "tests.test_process_guard.InstalledHookTests.test_the_hook_is_installed_in_this_process",
+            (
+                "tests.test_process_guard.InstalledHookTests."
+                "test_unmocked_code_that_calls_a_tool_by_bare_name_hits_a_stub_that_fails"
+            ),
+        ]
+        result = self._run_without_the_guard(REPO_ROOT, *targets)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Ran 2 tests", result.stderr)
+        self.assertNotIn("is not installed in this process", result.stderr)
+
+    def test_importing_the_launcher_installs_the_guard(self) -> None:
+        # A child Python running a script, which has no hook of its own, imports only the
+        # launcher. The script holds no process start, so nothing runs if the import fails to
+        # install the guard; the child just prints False.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        child = Path(directory.name, "import_the_launcher.py")
+        child.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "import tests.bash_launcher\n"
+            "print(sys.modules['tests.process_guard'].is_installed())\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", str(child)],
+            cwd=directory.name,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "True\n")
 
     def test_unittest_discover_with_nothing_importable_has_the_hook_before_the_first_module(self) -> None:
         # `-I` drops the working directory and PYTHONPATH from sys.path, which is the strictest

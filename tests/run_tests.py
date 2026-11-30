@@ -110,7 +110,9 @@ installed. When pytest is absent this falls back to
 `python3 -m unittest discover`, which CONTRIBUTING documents as the
 no-network path -- with the caveat that `unittest discover` does not recurse
 into `tests/e2e/` the way pytest does, so the fallback runs fewer tests and
-says so.
+says so. The fallback runs only the whole `tests/` directory: discovery from a
+subdirectory never imports tests/_guard, which is what installs the process
+guard there, so it is refused.
 
 Run it the way the permission rule spells it, from the repository root:
 
@@ -642,6 +644,19 @@ def run_unittest(arguments: list[str], selections: list[str]) -> int:
             "pytest is not installed, and the unittest fallback understands no "
             "options and only whole directories. Install pytest (see "
             "CONTRIBUTING.md) to use this invocation.",
+            file=sys.stderr,
+        )
+        return 2
+    # tests/_guard/__init__.py installs the process guard under `unittest discover`
+    # only because discover imports it first from tests/ itself. Discovering from a
+    # subdirectory (`-s tests/e2e`) never imports it, so that run would have no guard.
+    if any(selection_path(d) != TESTS_DIR.resolve() for d in directories):
+        print(
+            "pytest is not installed, and the unittest fallback runs only the whole "
+            "tests/ directory: `unittest discover` over a subdirectory never imports "
+            "tests/_guard, so the process guard would not be installed. Run "
+            "`python3 tests/run_tests.py` with no selection, or install pytest (see "
+            "CONTRIBUTING.md).",
             file=sys.stderr,
         )
         return 2

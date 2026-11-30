@@ -70,7 +70,11 @@ is a runtime backstop for the whole test process, installed by
 `tests/conftest.py` under pytest (which is how CI and `tests/run_tests.py` run
 the suite) and by `tests/_guard/__init__.py` under
 `python3 -m unittest discover -s tests`, in both cases before any test module is
-imported. It does two things:
+imported. Importing `tests/process_guard.py` also installs it, and
+`tests/bash_launcher.py` imports it, so `python3 -m unittest tests.test_x` has it
+too when that module imports either one. `tests/run_tests.py` refuses its
+pytest-less fallback over a subdirectory of `tests/`, which would import no
+`tests/_guard`. It does two things:
 
 - It puts a directory of refusing stubs for every guarded tool (`buildah`,
   `podman`, `skopeo`, `cosign`, `docker`, `oras`, `gh`, `sudo`, `rpm-ostree`,
@@ -78,26 +82,44 @@ imported. It does two things:
   `ci_tools` code that a test forgot to mock and that calls `podman` by name
   runs a stub that prints `unexpected podman` and exits 97.
 - It adds an audit hook that looks at every process the test process is about
-  to start (`subprocess.Popen`, `os.system`, `os.exec*`, `os.posix_spawn*`,
-  `os.spawn*`) and raises `ProcessRefused`, naming the test, before anything
-  runs. It works out the program that would really run (`executable=`, else
-  `argv[0]`, looked through `env`, `timeout`, `nice`, `stdbuf` and `nohup`, with
-  a bare name resolved on the PATH the child gets and a path resolved through
-  symlinks) and refuses a guarded tool that is not a stub the launcher made, a
-  shell or a script that opens with a shell shebang that the launcher did not
-  start, `shell=True` and `os.system`, and `sys.executable` with a PATH that
-  holds a real guarded tool.
+  to start and refuses the ones below. `subprocess.Popen`, `os.system`,
+  `os.exec*` and `os.posix_spawn*` raise `ProcessRefused` in the test, naming
+  it, before anything runs. `pty.spawn` is refused the same way, at its own
+  `pty.spawn` event, before it forks. `os.spawn*` raises no event of its own on
+  Linux: it forks, the refusal lands in the child at its `os.exec` event, and
+  the child exits 127, so the caller sees exit status 127 rather than an
+  exception. Nothing runs in either case. The hook works out the program that
+  would really run (`executable=`, else `argv[0]`, looked through `env`,
+  `timeout`, `nice`, `stdbuf`, `nohup`, `setsid` and `ionice`, with a bare name
+  resolved on the PATH the child gets and a path resolved through symlinks) and
+  refuses a guarded tool that is not a stub the launcher made, a shell or a
+  script that opens with a shell shebang that the launcher did not start,
+  `shell=True` and `os.system`, and `sys.executable` with a PATH that holds a
+  real guarded tool. It refuses outright the programs that start another
+  program in a way it does not follow: `xargs`, `flock`, `chrt`, `taskset`,
+  `unshare`, `script`, `systemd-run`, `busybox`, the privilege tools `run0`,
+  `pkexec`, `doas` and `su`, and the toolbox escapes `host-spawn`,
+  `flatpak-spawn` and `distrobox-host-exec`. It refuses `sys.executable -c` unless
+  the code begins with the prologue that installs the guard in the child;
+  `process_guard.python_c(code)` builds that argv.
 
 What that guarantees: whatever the test code looks like (a renamed import, a
 plain string, `executable=`, an absolute path to `/usr/bin/podman`, a wrapper),
-a guarded tool or a shell that is not the launcher's does not start. What it
-does not: a program that a repository script, or a wrapper outside the list
-above, starts later is not seen, because the hook sees only what this process
-starts. A call that never starts a process is not relevant, since none of the
-guarded tools runs in-process. The static scan in `tests/test_bash_launcher.py`
-stays because it names the offending line at lint time, but the hook, not the
-scan, is the guarantee, so the scan is not extended for each new spelling. A
-test the hook refuses is fixed to go through the launcher, never exempted.
+a guarded tool or a shell that is not the launcher's does not start from the
+test process, and a child Python started with `-c` has the same hook. What it
+does not: a child Python started with a script or `-m` has no hook of its own,
+so it is covered only by the PATH it gets (a guarded tool it starts by name is a
+stub, one it starts by absolute path is not seen). A program that a repository
+script starts later is not seen either, because the hook sees only what this
+process starts. A test module that imports neither `tests/process_guard.py` nor
+`tests/bash_launcher.py`, run on its own by module name, has no hook. A call
+that never starts a process is not relevant, since none of the guarded tools
+runs in-process. The static scan in `tests/test_bash_launcher.py` stays because
+it names the offending line at lint time, and it refuses `register_stub_dir`
+and `launcher_call`, the two calls that tell the hook to let something through,
+anywhere but `tests/bash_launcher.py`. The hook, not the scan, is the
+guarantee, so the scan is not extended for each new spelling. A test the hook
+refuses is fixed to go through the launcher, never exempted.
 
 ## Coverage
 

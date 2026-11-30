@@ -8,6 +8,12 @@ and the "transient" `-unsigned-<run>` tags were neither transient nor unsigned
 (#308).
 Goal: Bounded growth without ever deleting `latest`, a recent build, a recent
 `stable-*` rollback target, or anything this tool does not recognise.
+
+The held-base copy package (`HELD_BASE_PACKAGE`, #632) has its own rule,
+`plan_held_base`: a copy is kept while it is the base of `:latest` or of a kept
+`stable-*` image (read from their `org.zfs-kinoite-complex.base-image` label), or
+younger than `KERNEL_HOLD_MAX_DAYS`. Only older copies that are the base of
+neither go.
 """
 
 from __future__ import annotations
@@ -21,12 +27,19 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from ci_tools.common import CiToolError
+from ci_tools.resolve_build_inputs import (
+    BASE_IMAGE_LABEL,
+    HELD_BASE_PACKAGE,
+    KERNEL_HOLD_MAX_DAYS,
+    dated_base_version_key,
+)
 
 API = "https://api.github.com"
 REGISTRY = "https://ghcr.io"
 IMAGE_PACKAGE = "zfs-kinoite-complex"
 AKMODS_PACKAGE = "zfs-kinoite-complex-akmods"
-DEFAULT_PACKAGES = (IMAGE_PACKAGE, AKMODS_PACKAGE)
+# The held-base copies are planned last: their rule reads the image package's plan.
+DEFAULT_PACKAGES = (IMAGE_PACKAGE, AKMODS_PACKAGE, HELD_BASE_PACKAGE)
 # Packages whose untagged versions may be pruned. Rebuilding the akmods cache
 # moves its mutable `main-<fedora>` tags to the new build and leaves the old one
 # untagged, so without this its history grows forever. The image package keeps
@@ -34,6 +47,9 @@ DEFAULT_PACKAGES = (IMAGE_PACKAGE, AKMODS_PACKAGE)
 PRUNE_UNTAGGED = frozenset({AKMODS_PACKAGE})
 KEEP_STABLE = 20
 MIN_AGE = timedelta(days=14)
+# A held build may stand on a copy for the whole hold window, so no copy younger
+# than that goes, whatever builds are kept.
+HELD_BASE_MIN_AGE = timedelta(days=KERNEL_HOLD_MAX_DAYS)
 
 # Tag families. A version is deleted only when every one of its tags is in a
 # deletable family; one unknown tag keeps it. Unknown means "keep", never "go".
@@ -69,6 +85,10 @@ class Plan:
 
     keep: dict[int, str] = field(default_factory=dict)
     delete: dict[int, str] = field(default_factory=dict)
+    # A deleted child manifest and the digests of the deleted indexes that point
+    # at it. The child is deleted only once every one of them is gone, so a
+    # failed index delete never leaves a published index missing a child.
+    after: dict[int, frozenset[str]] = field(default_factory=dict)
 
 
 def plan_versions(
@@ -141,6 +161,63 @@ def plan_versions(
     return plan
 
 
+def plan_held_base(
+    versions: list[Version],
+    now: datetime,
+    bases: dict[str, str],
+    children: dict[str, frozenset[str]],
+    unknown: str = "",
+) -> Plan:
+    """
+    Decide each held-base copy's fate. Pure, like `plan_versions`.
+
+    `bases` maps the digest of each base a kept `:latest` or `stable-*` image was
+    built on to the reason it is kept. `children` maps each index digest in this
+    package to the child manifests it points at. A non-empty `unknown` says a kept
+    image's base could not be read, so no copy can be ruled out: every version is
+    kept with that reason.
+
+    Indexes and other tagged versions are decided first. A child manifest then
+    follows the indexes that point at it: kept while any of them is kept, deleted
+    after them (`Plan.after`) when all of them go, so no index loses a child and
+    no orphan child is left behind.
+    """
+
+    plan = Plan()
+    deleted: set[str] = set()
+    pointed_at = {d for kids in children.values() for d in kids}
+    for v in versions:
+        if v.digest in pointed_at:
+            continue
+        if unknown:
+            plan.keep[v.id] = unknown
+        elif v.digest in bases:
+            plan.keep[v.id] = bases[v.digest]
+        elif now - v.created < HELD_BASE_MIN_AGE:
+            plan.keep[v.id] = f"copy younger than {KERNEL_HOLD_MAX_DAYS} days (KERNEL_HOLD_MAX_DAYS)"
+        elif not all(dated_base_version_key(t) for t in v.tags):
+            plan.keep[v.id] = "has a tag this tool does not recognise"
+        else:
+            plan.delete[v.id] = (
+                f"copy older than {KERNEL_HOLD_MAX_DAYS} days, the base of neither :latest "
+                "nor a kept stable-* image: " + (", ".join(v.tags) or "untagged")
+            )
+            deleted.add(v.digest)
+
+    for v in versions:
+        if v.digest not in pointed_at:
+            continue
+        parents = frozenset(i for i, kids in children.items() if v.digest in kids)
+        if unknown:
+            plan.keep[v.id] = unknown
+        elif parents <= deleted:
+            plan.delete[v.id] = "child manifest of a copy this plan deletes"
+            plan.after[v.id] = parents
+        else:
+            plan.keep[v.id] = "child manifest of a copy this plan keeps"
+    return plan
+
+
 def _deletable(tag: str) -> bool:
     if STABLE_RE.match(tag):
         return True  # reached only for stable-* tags outside the newest KEEP_STABLE
@@ -195,11 +272,42 @@ INDEX_ACCEPT = (
 
 
 def _registry_get(url: str, accept: str = "", bearer: str = "") -> object:
-    headers = {"Accept": accept} if accept else {}
+    req = urllib.request.Request(url, headers={"Accept": accept} if accept else {})
     if bearer:
-        headers["Authorization"] = f"Bearer {bearer}"
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
+        # Not forwarded on a redirect: a blob read is redirected to storage
+        # that must not be handed the registry token.
+        req.add_unredirected_header("Authorization", f"Bearer {bearer}")
+    with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read())
+
+
+def _pull_token(repo: str) -> str:
+    token = _registry_get(f"{REGISTRY}/token?scope=repository:{repo}:pull")
+    assert isinstance(token, dict)
+    return str(token["token"])
+
+
+def index_children(owner: str, package: str, versions: list[Version]) -> dict[str, frozenset[str]]:
+    """
+    Each index's digest and the digests it points at, for every version that
+    is an index, tagged or not.
+
+    Reads the public registry anonymously. Any failure raises: if the
+    references can't be read, the run stops rather than guess.
+    """
+
+    repo = f"{owner.lower()}/{package}"
+    bearer = _pull_token(repo)
+    out: dict[str, frozenset[str]] = {}
+    for v in versions:
+        if v.tags and all(SIG_RE.match(t) for t in v.tags):
+            continue
+        manifest = _registry_get(f"{REGISTRY}/v2/{repo}/manifests/{v.digest}", INDEX_ACCEPT, bearer)
+        assert isinstance(manifest, dict)
+        kids = frozenset(str(m["digest"]) for m in manifest.get("manifests", []))
+        if kids:
+            out[v.digest] = kids
+    return out
 
 
 def referenced_children(owner: str, package: str, versions: list[Version]) -> frozenset[str]:
@@ -208,23 +316,58 @@ def referenced_children(owner: str, package: str, versions: list[Version]) -> fr
     in this set may be the platform manifest of an index the plan keeps (a
     young untagged index, say), so it is never pruned in this run. Once the
     index pointing at it is gone, a later run can prune it.
-
-    Reads the public registry anonymously. Any failure raises: if the
-    references can't be read, the run stops rather than guess.
     """
 
-    repo = f"{owner.lower()}/{package}"
-    token = _registry_get(f"{REGISTRY}/token?scope=repository:{repo}:pull")
-    assert isinstance(token, dict)
-    bearer = str(token["token"])
-    children: set[str] = set()
-    for v in versions:
-        if v.tags and all(SIG_RE.match(t) for t in v.tags):
-            continue
-        manifest = _registry_get(f"{REGISTRY}/v2/{repo}/manifests/{v.digest}", INDEX_ACCEPT, bearer)
+    return frozenset().union(*index_children(owner, package, versions).values())
+
+
+def image_labels(repo: str, digest: str, bearer: str) -> dict[str, str]:
+    """
+    The config labels of one image by digest. For an index, its amd64 image's
+    (or its first image's, when none says amd64): every platform is built from
+    the same base. Any failure raises.
+    """
+
+    manifest = _registry_get(f"{REGISTRY}/v2/{repo}/manifests/{digest}", INDEX_ACCEPT, bearer)
+    assert isinstance(manifest, dict)
+    platforms = manifest.get("manifests") or []
+    if platforms:
+        pick = next(
+            (m for m in platforms if (m.get("platform") or {}).get("architecture") == "amd64"),
+            platforms[0],
+        )
+        manifest = _registry_get(f"{REGISTRY}/v2/{repo}/manifests/{pick['digest']}", INDEX_ACCEPT, bearer)
         assert isinstance(manifest, dict)
-        children.update(str(m["digest"]) for m in manifest.get("manifests", []))
-    return frozenset(children)
+    config = _registry_get(f"{REGISTRY}/v2/{repo}/blobs/{manifest['config']['digest']}", bearer=bearer)
+    assert isinstance(config, dict)
+    return dict((config.get("config") or {}).get("Labels") or {})
+
+
+def kept_image_bases(owner: str, versions: list[Version], plan: Plan) -> tuple[dict[str, str], str]:
+    """
+    The base digests the image package's kept `:latest` and `stable-*` versions
+    were built on, each with the reason its copy is kept, and "" -- or {} and the
+    reason every copy must be kept, when one of them records no base digest.
+    """
+
+    repo = f"{owner.lower()}/{IMAGE_PACKAGE}"
+    bearer = _pull_token(repo)
+    bases: dict[str, str] = {}
+
+    def latest(v: Version) -> bool:
+        return any(LATEST_RE.match(t) for t in v.tags)
+
+    for v in sorted(versions, key=lambda v: (not latest(v), -v.created.timestamp())):
+        stable = [t for t in v.tags if STABLE_RE.match(t)]
+        if v.id not in plan.keep or not (latest(v) or stable):
+            continue
+        name = ":latest" if latest(v) else stable[0]
+        label = str(image_labels(repo, v.digest, bearer).get(BASE_IMAGE_LABEL) or "")
+        _, at, digest = label.rpartition("@")
+        if not at or not digest.startswith("sha256:"):
+            return {}, f"{name} records no base digest in {BASE_IMAGE_LABEL}, so no copy can be ruled out"
+        bases.setdefault(digest, "base of :latest" if latest(v) else f"base of kept rollback image {name}")
+    return bases, ""
 
 
 def main() -> None:
@@ -243,6 +386,8 @@ def main() -> None:
     # pruned by a run nobody reviewed in full.
     planned: list[tuple[str, list[Version], Plan]] = []
     for package in packages:
+        if package == HELD_BASE_PACKAGE:
+            continue  # planned below, from the image package's plan
         versions = list_versions(owner, package, token)
         if package == DEFAULT_PACKAGES[0] and not any(LATEST_RE.match(t) for v in versions for t in v.tags):
             raise CiToolError(f"{package} has no version tagged latest; refusing to plan against it")
@@ -252,12 +397,29 @@ def main() -> None:
             plan = plan_versions(versions, now)
         planned.append((package, versions, plan))
 
+    if HELD_BASE_PACKAGE in packages:
+        image = [(vs, p) for name, vs, p in planned if name == IMAGE_PACKAGE]
+        if not image:
+            raise CiToolError(
+                f"{HELD_BASE_PACKAGE} is planned from {IMAGE_PACKAGE}'s plan; add it to PACKAGES"
+            )
+        bases, unknown = kept_image_bases(owner, *image[0])
+        versions = list_versions(owner, HELD_BASE_PACKAGE, token)
+        children = index_children(owner, HELD_BASE_PACKAGE, versions)
+        planned.append((HELD_BASE_PACKAGE, versions, plan_held_base(versions, now, bases, children, unknown)))
+
     for package, versions, plan in planned:
         print(f"== {package}: {len(versions)} versions, keep {len(plan.keep)}, delete {len(plan.delete)}")
         by_id = {v.id: v for v in versions}
-        for vid, why in sorted(plan.delete.items(), key=lambda kv: by_id[kv[0]].created):
+        # Each held-base copy's line names its reason, kept or not: there are
+        # few, and a deleted copy is a base a held build can no longer use.
+        lines = list(plan.delete.items())
+        if package == HELD_BASE_PACKAGE:
+            lines += plan.keep.items()
+        for vid, why in sorted(lines, key=lambda kv: by_id[kv[0]].created):
             v = by_id[vid]
-            print(f"  delete {vid} {v.created:%Y-%m-%d} {v.digest[:19]} {','.join(v.tags) or '-'}  ({why})")
+            verb = "delete" if vid in plan.delete else "keep"
+            print(f"  {verb} {vid} {v.created:%Y-%m-%d} {v.digest[:19]} {','.join(v.tags) or '-'}  ({why})")
 
     # Phase 2: delete, only when asked, only the planned IDs. Images first; a
     # signature goes only once every image it signs is gone (deleted in this run
@@ -277,6 +439,9 @@ def main() -> None:
                     if any(s in present and s not in gone for s in subjects):
                         print(f"  kept signature {vid}: the image it signs was not deleted")
                         continue
+                if any(d not in gone for d in plan.after.get(vid, ())):
+                    print(f"  kept child manifest {vid}: an index pointing at it was not deleted")
+                    continue
                 try:
                     _request("DELETE", f"/users/{owner}/packages/container/{package}/versions/{vid}", token)
                     gone.add(v.digest)

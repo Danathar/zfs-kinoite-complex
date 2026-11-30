@@ -168,6 +168,11 @@ Every file in `.github/workflows/` has an entry here.
   `mode: delete` says which it was. A line starting `FAILED to delete` means
   one version was not removed; read the reason beside it.
 - **Old tags:** old `br-*` tags are removed by `prune-registry.yml`.
+- **Held-base copies:** the `zfs-kinoite-complex-held-base` package has its
+  own rule. A copy is kept while it is the base of `:latest` or of a kept
+  `stable-*` image, or younger than `KERNEL_HOLD_MAX_DAYS` (90 days). Older
+  copies go, with their child manifests. The plan prints a `keep` or `delete`
+  line with the reason for every copy.
 - **Detail:** the retention rule is the header of
   `.github/workflows/prune-registry.yml` and is tested by
   `tests/test_prune_registry.py`. A person dispatches the delete, after

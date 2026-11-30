@@ -13,7 +13,8 @@ from unittest import mock
 
 from ci_tools import promote_stable, prune_registry
 from ci_tools.common import CiToolError
-from ci_tools.prune_registry import KEEP_STABLE, Version, plan_versions
+from ci_tools.prune_registry import KEEP_STABLE, Plan, Version, plan_held_base, plan_versions
+from ci_tools.resolve_build_inputs import BASE_IMAGE_LABEL, HELD_BASE_PACKAGE, KERNEL_HOLD_MAX_DAYS
 from ci_tools.tagging_context import build_candidate_tag
 from tests.test_docs_consistency import workflow_paths
 
@@ -596,6 +597,330 @@ def run_main_owner(api: FakeApi, registry: FakeRegistry) -> str:
     ):
         prune_registry.main()
     return out.getvalue()
+
+
+def digest(vid: int) -> str:
+    return f"sha256:{vid:064x}"
+
+
+def base_label(vid: int) -> str:
+    return f"quay.io/fedora-ostree-desktops/kinoite@{digest(vid)}"
+
+
+class HeldBaseRule(unittest.TestCase):
+    """The held-base copy rule (#632): keep what a kept build stands on, or the hold may need."""
+
+    OLD = KERNEL_HOLD_MAX_DAYS + 30
+
+    def test_the_hold_window_is_the_kernel_hold_constant(self) -> None:
+        self.assertEqual(KERNEL_HOLD_MAX_DAYS, 90)
+        self.assertEqual(prune_registry.HELD_BASE_MIN_AGE, timedelta(days=KERNEL_HOLD_MAX_DAYS))
+
+    def test_the_copy_under_latest_is_kept_at_any_age(self) -> None:
+        copy = v(1, "44.20250101.0", age_days=900)
+        plan = plan_held_base([copy], NOW, {copy.digest: "base of :latest"}, {})
+        self.assertEqual(plan.keep, {1: "base of :latest"})
+        self.assertEqual(plan.delete, {})
+
+    def test_a_copy_under_a_kept_stable_image_is_kept(self) -> None:
+        copy = v(1, "44.20250101.0", age_days=self.OLD)
+        why = "base of kept rollback image stable-12-abc"
+        plan = plan_held_base([copy], NOW, {copy.digest: why}, {})
+        self.assertEqual(plan.keep, {1: why})
+
+    def test_a_copy_younger_than_the_hold_window_is_kept(self) -> None:
+        young = v(1, "44.20261001.0", age_days=KERNEL_HOLD_MAX_DAYS - 0.1)
+        old = v(2, "44.20260601.0", age_days=KERNEL_HOLD_MAX_DAYS + 0.1)
+        plan = plan_held_base([young, old], NOW, {}, {})
+        self.assertEqual(plan.keep, {1: "copy younger than 90 days (KERNEL_HOLD_MAX_DAYS)"})
+        self.assertIn(2, plan.delete)
+
+    def test_an_old_copy_that_is_no_kept_base_is_planned_for_deletion_with_its_reason(self) -> None:
+        plan = plan_held_base([v(1, "44.20250101.0", age_days=self.OLD)], NOW, {}, {})
+        self.assertEqual(
+            plan.delete[1],
+            "copy older than 90 days, the base of neither :latest nor a kept stable-* image: "
+            "44.20250101.0",
+        )
+
+    def test_an_unrecognised_tag_keeps_an_old_copy(self) -> None:
+        for tag in ("latest", "44.20250101", "sha256-" + "a" * 64 + ".sig"):
+            with self.subTest(tag=tag):
+                plan = plan_held_base([v(1, "44.20250101.0", tag, age_days=self.OLD)], NOW, {}, {})
+                self.assertEqual(plan.keep, {1: "has a tag this tool does not recognise"})
+
+    def test_an_old_untagged_copy_goes(self) -> None:
+        plan = plan_held_base([v(1, age_days=self.OLD)], NOW, {}, {})
+        self.assertTrue(plan.delete[1].endswith(": untagged"))
+
+    def test_an_index_s_children_follow_the_index(self) -> None:
+        kept, kept_child = v(1, "44.20261101.0", age_days=10), v(2, age_days=self.OLD)
+        gone, gone_child = v(3, "44.20250101.0", age_days=self.OLD), v(4, age_days=self.OLD)
+        children = {kept.digest: frozenset({kept_child.digest}), gone.digest: frozenset({gone_child.digest})}
+        # Children listed first: the rule must still decide them after their index.
+        plan = plan_held_base([kept_child, gone_child, kept, gone], NOW, {}, children)
+        self.assertEqual(set(plan.keep), {1, 2})
+        self.assertEqual(plan.keep[2], "child manifest of a copy this plan keeps")
+        self.assertEqual(list(plan.delete), [3, 4], "an index is deleted before its child")
+        self.assertEqual(plan.delete[4], "child manifest of a copy this plan deletes")
+        self.assertEqual(plan.after, {4: frozenset({gone.digest})})
+
+    def test_a_child_shared_with_a_kept_index_is_kept(self) -> None:
+        kept, gone, shared = v(1, "44.20261101.0", age_days=10), v(2, "44.20250101.0", age_days=self.OLD), v(3)
+        children = {kept.digest: frozenset({shared.digest}), gone.digest: frozenset({shared.digest})}
+        plan = plan_held_base([kept, gone, shared], NOW, {}, children)
+        self.assertIn(2, plan.delete)
+        self.assertIn(3, plan.keep)
+        self.assertEqual(plan.after, {})
+
+    def test_an_unreadable_base_keeps_every_copy(self) -> None:
+        index, child = v(1, "44.20250101.0", age_days=self.OLD), v(2, age_days=self.OLD)
+        plan = plan_held_base([index, child], NOW, {}, {index.digest: frozenset({child.digest})}, "why")
+        self.assertEqual(plan.keep, {1: "why", 2: "why"})
+        self.assertEqual(plan.delete, {})
+
+
+class HeldBaseRegistry(FakeRegistry):
+    """
+    Image manifests whose config carries a base label, and held-base indexes.
+
+    `labels` maps an image digest to its base label; `platforms` makes an image
+    digest an index of (digest, architecture) children.
+    """
+
+    def __init__(
+        self,
+        labels: dict[str, str],
+        children: dict[str, list[str]] | None = None,
+        platforms: dict[str, list[tuple[str, str]]] | None = None,
+    ) -> None:
+        super().__init__(children)
+        self.labels = labels
+        self.platforms = platforms or {}
+        self.bearers: list[str] = []
+
+    def __call__(self, url: str, accept: str = "", bearer: str = ""):
+        self.bearers.append(bearer)
+        if f"/{IMAGE}/blobs/" in url:
+            image = url.rsplit("/blobs/", 1)[1].removeprefix("cfg-")
+            labels = {BASE_IMAGE_LABEL: self.labels[image]} if image in self.labels else {}
+            return {"config": {"Labels": labels}}
+        if f"/{IMAGE}/manifests/" in url:
+            image = url.rsplit("/manifests/", 1)[1]
+            if image in self.platforms:
+                return {
+                    "manifests": [
+                        {"digest": d, "platform": {"architecture": arch}} for d, arch in self.platforms[image]
+                    ]
+                }
+            return {"config": {"digest": "cfg-" + image}}
+        return super().__call__(url, accept, bearer)
+
+
+def run_held(api: FakeApi, delete: bool, registry: FakeRegistry, packages: str = "") -> str:
+    env = {
+        "GITHUB_TOKEN": "t",
+        "PACKAGE_OWNER": "o",
+        "PRUNE_DELETE": "true" if delete else "false",
+        "PACKAGES": packages or f"{IMAGE} {AKMODS} {HELD_BASE_PACKAGE}",
+    }
+    out = io.StringIO()
+    with (
+        mock.patch.dict(os.environ, env, clear=False),
+        mock.patch.object(prune_registry, "_request", api),
+        mock.patch.object(prune_registry, "_registry_get", registry),
+        redirect_stdout(out),
+    ):
+        prune_registry.main()
+    return out.getvalue()
+
+
+def held_path(vid: int) -> str:
+    return f"/users/o/packages/container/{HELD_BASE_PACKAGE}/versions/{vid}"
+
+
+class HeldBaseMain(unittest.TestCase):
+    OLD = KERNEL_HOLD_MAX_DAYS + 30
+
+    def setUp(self) -> None:
+        # latest (1) stands on copy 50, the kept rollback image (2) on copy 60.
+        # Copy 70 is old and the base of neither; 80 is young. Each copy is an
+        # index with one child (5x -> 5x+1).
+        self.pages = {
+            IMAGE: [[api_item(1, "latest", "stable-9-abc"), api_item(2, "stable-8-abc")]],
+            AKMODS: [[]],
+            HELD_BASE_PACKAGE: [
+                [
+                    api_item(50, "44.20250101.0", age_days=self.OLD),
+                    api_item(51, age_days=self.OLD),
+                    api_item(60, "44.20250201.0", age_days=self.OLD),
+                    api_item(61, age_days=self.OLD),
+                    api_item(70, "44.20250301.0", age_days=self.OLD),
+                    api_item(71, age_days=self.OLD),
+                    api_item(80, "44.20261101.0", age_days=10),
+                    api_item(81, age_days=10),
+                ]
+            ],
+        }
+        self.registry = HeldBaseRegistry(
+            {digest(1): base_label(50), digest(2): base_label(60)},
+            {digest(i): [digest(i + 1)] for i in (50, 60, 70, 80)},
+        )
+
+    def test_the_default_packages_include_the_copies_last(self) -> None:
+        self.assertEqual(prune_registry.DEFAULT_PACKAGES, (IMAGE, AKMODS, HELD_BASE_PACKAGE))
+
+    def test_a_scheduled_run_deletes_nothing_and_names_each_copy_s_reason(self) -> None:
+        api = FakeApi(self.pages)
+        output = run_held(api, delete=False, registry=self.registry)
+        self.assertEqual(api.deletes(), [])
+        self.assertIn("mode: dry run (nothing deleted)", output)
+        held = output.split(f"== {HELD_BASE_PACKAGE}:", 1)[1]
+        self.assertIn("8 versions, keep 6, delete 2", held)
+        self.assertIn("keep 50 ", held)
+        self.assertIn("(base of :latest)", held)
+        self.assertIn("(base of kept rollback image stable-8-abc)", held)
+        self.assertIn("(copy younger than 90 days (KERNEL_HOLD_MAX_DAYS))", held)
+        self.assertIn("delete 70 ", held)
+        self.assertIn("delete 71 ", held)
+        self.assertIn("(child manifest of a copy this plan deletes)", held)
+        self.assertEqual(held.count("\n  keep "), 6)
+
+    def test_a_delete_run_removes_the_old_copy_index_first(self) -> None:
+        api = FakeApi(self.pages)
+        run_held(api, delete=True, registry=self.registry)
+        self.assertEqual(api.deletes(), [held_path(70), held_path(71)])
+
+    def test_a_failed_index_delete_keeps_its_child(self) -> None:
+        api = FailingDeleteApi(self.pages, fail_ids={70})
+        with self.assertRaises(CiToolError):
+            run_held(api, delete=True, registry=self.registry)
+        self.assertEqual(api.deletes(), [held_path(70)])
+
+    def test_a_failed_index_delete_prints_why_the_child_stayed(self) -> None:
+        api = FailingDeleteApi(self.pages, fail_ids={70})
+        out = io.StringIO()
+        env = {
+            "GITHUB_TOKEN": "t",
+            "PACKAGE_OWNER": "o",
+            "PRUNE_DELETE": "true",
+            "PACKAGES": f"{IMAGE} {HELD_BASE_PACKAGE}",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(prune_registry, "_request", api),
+            mock.patch.object(prune_registry, "_registry_get", self.registry),
+            redirect_stdout(out),
+            self.assertRaises(CiToolError),
+        ):
+            prune_registry.main()
+        self.assertIn("kept child manifest 71: an index pointing at it was not deleted", out.getvalue())
+
+    def test_a_stable_image_the_image_plan_deletes_protects_no_copy(self) -> None:
+        versions = [v(1, "latest"), v(2, "stable-8-abc")]
+        plan = Plan(keep={1: "tagged latest"}, delete={2: "old"})
+        registry = HeldBaseRegistry({digest(1): base_label(50), digest(2): base_label(60)})
+        with mock.patch.object(prune_registry, "_registry_get", registry):
+            bases, unknown = prune_registry.kept_image_bases("O", versions, plan)
+        self.assertEqual(bases, {digest(50): "base of :latest"})
+        self.assertEqual(unknown, "")
+
+    def test_an_untagged_or_young_image_protects_no_copy(self) -> None:
+        # Only :latest and stable-* images name bases to keep.
+        versions = [v(1, "latest"), v(2), v(3, "candidate-abc-44")]
+        plan = Plan(keep={1: "a", 2: "b", 3: "c"})
+        registry = HeldBaseRegistry({digest(i): base_label(50 + i) for i in (1, 2, 3)})
+        with mock.patch.object(prune_registry, "_registry_get", registry):
+            bases, _ = prune_registry.kept_image_bases("O", versions, plan)
+        self.assertEqual(set(bases), {digest(51)})
+
+    def test_latest_names_its_copy_even_when_a_stable_image_shares_the_base(self) -> None:
+        versions = [v(2, "stable-8-abc", age_days=1), v(1, "latest", age_days=5)]
+        plan = Plan(keep={1: "a", 2: "b"})
+        registry = HeldBaseRegistry({digest(1): base_label(50), digest(2): base_label(50)})
+        with mock.patch.object(prune_registry, "_registry_get", registry):
+            bases, _ = prune_registry.kept_image_bases("O", versions, plan)
+        self.assertEqual(bases, {digest(50): "base of :latest"})
+
+    def test_the_newest_stable_image_names_a_shared_copy(self) -> None:
+        versions = [v(3, "stable-7-abc", age_days=9), v(2, "stable-8-abc", age_days=1)]
+        plan = Plan(keep={2: "a", 3: "b"})
+        registry = HeldBaseRegistry({digest(2): base_label(60), digest(3): base_label(60)})
+        with mock.patch.object(prune_registry, "_registry_get", registry):
+            bases, _ = prune_registry.kept_image_bases("O", versions, plan)
+        self.assertEqual(bases, {digest(60): "base of kept rollback image stable-8-abc"})
+
+    def test_a_kept_image_with_no_base_digest_keeps_every_copy(self) -> None:
+        for label in (None, "quay.io/fedora-ostree-desktops/kinoite:44", "x@md5:abc"):
+            with self.subTest(label=label):
+                labels = {digest(1): base_label(50)}
+                if label is not None:
+                    labels[digest(2)] = label
+                api = FakeApi(self.pages)
+                output = run_held(api, delete=True, registry=HeldBaseRegistry(labels, self.registry.children))
+                self.assertEqual(api.deletes(), [])
+                self.assertIn(
+                    f"(stable-8-abc records no base digest in {BASE_IMAGE_LABEL}, so no copy can be ruled out)",
+                    output,
+                )
+
+    def test_a_multi_arch_image_is_read_through_its_amd64_image(self) -> None:
+        # Index 1's arm64 child (91) carries no label, its amd64 child (92) does.
+        registry = HeldBaseRegistry(
+            {digest(92): base_label(50)},
+            platforms={digest(1): [(digest(91), "arm64"), (digest(92), "amd64")]},
+        )
+        with mock.patch.object(prune_registry, "_registry_get", registry):
+            bases, unknown = prune_registry.kept_image_bases("O", [v(1, "latest")], Plan(keep={1: "a"}))
+        self.assertEqual((bases, unknown), ({digest(50): "base of :latest"}, ""))
+        self.assertEqual(set(registry.bearers), {"", "anon"})
+
+    def test_an_index_with_no_amd64_image_is_read_through_its_first(self) -> None:
+        registry = HeldBaseRegistry(
+            {digest(91): base_label(50)},
+            platforms={digest(1): [(digest(91), "arm64"), (digest(92), "s390x")]},
+        )
+        with mock.patch.object(prune_registry, "_registry_get", registry):
+            bases, _ = prune_registry.kept_image_bases("O", [v(1, "latest")], Plan(keep={1: "a"}))
+        self.assertEqual(bases, {digest(50): "base of :latest"})
+
+    def test_the_copies_are_never_planned_without_the_image_package(self) -> None:
+        api = FakeApi(self.pages)
+        with self.assertRaises(CiToolError):
+            run_held(api, delete=True, registry=self.registry, packages=f"{AKMODS} {HELD_BASE_PACKAGE}")
+        self.assertEqual(api.deletes(), [])
+
+    def test_an_unreadable_image_label_stops_the_run_before_any_delete(self) -> None:
+        api = FakeApi(self.pages)
+        with self.assertRaises(OSError):
+            run_held(api, delete=True, registry=FakeRegistry(fail=True), packages=f"{IMAGE} {HELD_BASE_PACKAGE}")
+        self.assertEqual(api.deletes(), [])
+
+
+class RegistryGet(unittest.TestCase):
+    def test_the_token_is_not_forwarded_on_a_redirect(self) -> None:
+        # A blob read is redirected to storage; the registry token stays behind.
+        seen = []
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def urlopen(req, timeout):
+            seen.append(req)
+            return Response(b"{}")
+
+        with mock.patch.object(prune_registry.urllib.request, "urlopen", urlopen):
+            prune_registry._registry_get("https://ghcr.io/v2/x/blobs/sha256:1", "a/b", "tok")
+            prune_registry._registry_get("https://ghcr.io/token")
+        self.assertEqual(seen[0].unredirected_hdrs, {"Authorization": "Bearer tok"})
+        self.assertNotIn("Authorization", seen[0].headers)
+        self.assertEqual(seen[0].get_header("Accept"), "a/b")
+        self.assertEqual(seen[1].unredirected_hdrs, {})
+        self.assertEqual(seen[1].headers, {})
 
 
 if __name__ == "__main__":

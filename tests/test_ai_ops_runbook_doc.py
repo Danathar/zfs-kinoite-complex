@@ -344,7 +344,7 @@ class QuotedNames(RunbookTest):
             if rule["type"] == "required_status_checks"
         ]
         contexts = [check["context"] for group in required for check in group]
-        self.assertEqual(contexts, ["Python Unit Tests"])
+        self.assertEqual(contexts, ["Python Unit Tests", "Mutation check (advisory)"])
         self.assertIn('The\n  required job is "Python Unit Tests"', self.text)
 
 

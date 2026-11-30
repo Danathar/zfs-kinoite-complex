@@ -161,8 +161,10 @@ class RulesetClaimTests(unittest.TestCase):
         contexts = [
             c["context"] for c in self.rules["required_status_checks"]["required_status_checks"]
         ]
-        self.assertEqual(contexts, ["Python Unit Tests"])
-        self.assertIn("The required check is `Python Unit Tests`", self.page)
+        self.assertEqual(contexts, ["Python Unit Tests", "Mutation check (advisory)"])
+        self.assertIn(
+            "The required checks are `Python Unit Tests` and `Mutation check (advisory)`", self.page
+        )
 
     def test_the_check_is_a_job_of_that_name_in_test_workflow(self) -> None:
         self.assertRegex(
@@ -194,7 +196,7 @@ class RulesetClaimTests(unittest.TestCase):
         self.assertIn(
             "they require no approving review, not even the code owner's, and the only bypass "
             "actor is the Renovate app, which may merge its own pull requests but cannot skip "
-            "the required check",
+            "the required checks",
             self.page,
         )
 

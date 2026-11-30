@@ -68,6 +68,7 @@ NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4}
 # The event types a bare `pull_request:` trigger fires on. A `types:` list that drops one of
 # these leaves some pushes to a pull request without a run.
 DEFAULT_PR_TYPES = {"opened", "synchronize", "reopened"}
+PULL_REQUEST_ONLY_IF = "github.event_name == 'pull_request'"
 # Trigger keys that narrow which pull requests run the workflow at all.
 PR_FILTERS = ("paths", "paths-ignore", "branches", "branches-ignore")
 
@@ -187,7 +188,9 @@ def why_not_every_pull_request(doc: dict, job: dict) -> list[str]:
             reasons.append(f"the `pull_request` trigger has `{key}:` {trigger[key]}")
     if "types" in trigger and not DEFAULT_PR_TYPES <= set(trigger["types"]):
         reasons.append(f"the `pull_request` trigger's `types:` drops {sorted(DEFAULT_PR_TYPES - set(trigger['types']))}")
-    if "if" in job:
+    # An `if:` that only asks whether the event is a pull request is always true on one. The
+    # mutation check carries it so that it does not also run on the push to main.
+    if "if" in job and str(job["if"]).strip() != PULL_REQUEST_ONLY_IF:
         reasons.append(f"the job has `if: {job['if']}`")
     if "needs" in job:
         reasons.append(f"the job `needs:` {job['needs']}, and is skipped when that does not succeed")
@@ -499,13 +502,15 @@ class TheNightlySectionMatchesTheJob(unittest.TestCase):
             "a required check missing live, or required live from a different `integration_id` than the file pins",
             self.text,
         )
+        # One finding per required check the live list lacks or has from another app.
+        pinned = len(self.live_rule(self.ruleset["rules"], "required_status_checks")["required_status_checks"])
         missing = self.live()
         self.live_rule(missing, "required_status_checks")["required_status_checks"] = []
-        self.assertEqual(len(find_weaker_rules(self.ruleset, missing)), 1)
+        self.assertEqual(len(find_weaker_rules(self.ruleset, missing)), pinned)
         foreign = self.live()
         for check in self.live_rule(foreign, "required_status_checks")["required_status_checks"]:
             check["integration_id"] = GITHUB_ACTIONS_APP_ID + 1
-        self.assertEqual(len(find_weaker_rules(self.ruleset, foreign)), 1)
+        self.assertEqual(len(find_weaker_rules(self.ruleset, foreign)), pinned)
 
     def test_the_page_lists_every_way_the_comparison_can_fail(self) -> None:
         # One bullet per kind of finding: a new `findings.append` needs a bullet here.

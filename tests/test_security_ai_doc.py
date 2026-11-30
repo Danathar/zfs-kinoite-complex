@@ -21,6 +21,13 @@ not in another step, not in a `with:` input -- and only by a step that ends in t
 signer. tests/test_workflow_build_container.py holds sign-candidate-image's step env exactly;
 nothing held sign-akmods-cache's, so moving the key up to that job's `env:`, where the
 third-party login action and every other step would see it, passed the suite.
+
+A hard rule sits beside the join, and it does not depend on the inventory row: `SIGNING_SECRET` is
+read only by `build.yml` jobs that declare the `production-signing` environment, that environment
+is named in `build.yml` and nowhere else, and any secret other than `SIGNING_SECRET`,
+`GITHUB_TOKEN` and the ones the inventory names fails. A new workflow reading the signing key
+used to pass because the key already has an inventory row; `SigningSecretBoundaryTests` fails it,
+and its negative cases prove the check fires.
 """
 
 from __future__ import annotations
@@ -202,6 +209,136 @@ class SigningKeySectionTests(unittest.TestCase):
                     step["run"].rstrip().endswith(SIGNER),
                     f"{name}: the step holding the key does not end in the isolated signer",
                 )
+
+
+ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
+BUILD_KEY = "workflows/build.yml"
+SIGNING_SECRET_NAME = "SIGNING_SECRET"
+ENVIRONMENT_LINE_RE = re.compile(r"(?m)^    environment:\s*production-signing\s*$")
+JOB_HEADER_RE = re.compile(r"(?m)^  ([\w-]+):\n")
+
+
+def uncommented(text: str) -> str:
+    """The text without its comment-only lines."""
+
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def ci_texts() -> dict[str, str]:
+    """Every workflow and composite action, keyed by its path under .github, comment lines removed."""
+
+    texts = {f"workflows/{path.name}": uncommented(path.read_text(encoding="utf-8")) for path in workflow_paths()}
+    for pattern in ("*/action.yml", "*/action.yaml"):
+        for path in sorted(ACTIONS_DIR.glob(pattern)):
+            texts[f"actions/{path.parent.name}/{path.name}"] = uncommented(path.read_text(encoding="utf-8"))
+    return texts
+
+
+def signing_secret_readers(texts: dict[str, str]) -> set[str]:
+    """The files that reference `secrets.SIGNING_SECRET`."""
+
+    return {key for key, text in texts.items() if f"secrets.{SIGNING_SECRET_NAME}" in text}
+
+
+def signing_environment_users(texts: dict[str, str]) -> set[str]:
+    """The files that name the `production-signing` environment outside a comment."""
+
+    return {key for key, text in texts.items() if SIGNING_ENV in text}
+
+
+def jobs_by_name(text: str) -> dict[str, str]:
+    """Each job of a workflow's text -> its block, split on the two-space job headers under `jobs:`."""
+
+    parts = JOB_HEADER_RE.split(text.split("\njobs:\n", 1)[1])
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def jobs_reading_key_without_environment(build_text: str) -> list[str]:
+    """The build.yml jobs that read the signing secret without declaring `environment: production-signing`."""
+
+    return [
+        name
+        for name, block in jobs_by_name(build_text).items()
+        if f"secrets.{SIGNING_SECRET_NAME}" in block and not ENVIRONMENT_LINE_RE.search(block)
+    ]
+
+
+def secrets_beyond(texts: dict[str, str], allowed: set[str]) -> dict[str, list[str]]:
+    """Each secret name a file references that `allowed` does not contain -> the files that do."""
+
+    found: dict[str, list[str]] = {}
+    for key, text in sorted(texts.items()):
+        for name in sorted(set(SECRET_REF_RE.findall(text)) - allowed):
+            found.setdefault(name, []).append(key)
+    return found
+
+
+class SigningSecretBoundaryTests(unittest.TestCase):
+    """The signing key and its environment stay inside build.yml, whatever the inventory says."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.texts = ci_texts()
+        cls.rows = inventory(SECURITY_AI.read_text(encoding="utf-8"))
+
+    def test_only_build_yml_reads_the_signing_secret(self) -> None:
+        self.assertEqual(signing_secret_readers(self.texts), {BUILD_KEY})
+
+    def test_every_build_job_that_reads_it_declares_the_production_signing_environment(self) -> None:
+        build = self.texts[BUILD_KEY]
+        self.assertTrue(
+            [name for name, block in jobs_by_name(build).items() if f"secrets.{SIGNING_SECRET_NAME}" in block],
+            "no build.yml job reads the signing secret any more; update or drop this test",
+        )
+        self.assertEqual(jobs_reading_key_without_environment(build), [])
+
+    def test_the_production_signing_environment_appears_only_in_build_yml(self) -> None:
+        self.assertEqual(signing_environment_users(self.texts), {BUILD_KEY})
+
+    def test_no_secret_beyond_the_signing_key_the_token_and_the_inventory_is_referenced(self) -> None:
+        allowed = {SIGNING_SECRET_NAME} | MINTED | set(self.rows)
+        self.assertEqual(
+            secrets_beyond(self.texts, allowed),
+            {},
+            "secrets referenced that docs/SECURITY-AI.md's Secret inventory does not name",
+        )
+
+
+class SigningSecretBoundaryNegativeTests(unittest.TestCase):
+    """The checks above fail on the trees they exist to refuse."""
+
+    BUILD = (
+        "name: Build\non:\n  push:\n\njobs:\n  sign:\n    runs-on: x\n    environment: production-signing\n"
+        "    steps:\n      - run: echo ${{ secrets.SIGNING_SECRET }}\n"
+    )
+    OTHER = "name: Other\non:\n  push:\n\njobs:\n  leak:\n    runs-on: x\n    steps:\n      - run: echo ${{ secrets.SIGNING_SECRET }}\n"
+
+    def test_a_workflow_reading_the_signing_secret_outside_build_yml_is_caught(self) -> None:
+        clean = {BUILD_KEY: self.BUILD}
+        self.assertEqual(signing_secret_readers(clean), {BUILD_KEY})
+        leaky = {BUILD_KEY: self.BUILD, "workflows/other.yml": self.OTHER}
+        self.assertEqual(signing_secret_readers(leaky), {BUILD_KEY, "workflows/other.yml"})
+        self.assertNotEqual(signing_secret_readers(leaky), {BUILD_KEY})
+
+    def test_a_composite_action_reading_the_signing_secret_is_caught(self) -> None:
+        texts = {BUILD_KEY: self.BUILD, "actions/x/action.yml": self.OTHER}
+        self.assertEqual(signing_secret_readers(texts), {BUILD_KEY, "actions/x/action.yml"})
+
+    def test_a_comment_mentioning_the_secret_is_not_a_read(self) -> None:
+        self.assertEqual(signing_secret_readers({"workflows/c.yml": uncommented("# secrets.SIGNING_SECRET\non: push\n")}), set())
+
+    def test_a_build_job_reading_the_key_without_the_environment_is_caught(self) -> None:
+        self.assertEqual(jobs_reading_key_without_environment(self.BUILD), [])
+        self.assertEqual(jobs_reading_key_without_environment(self.OTHER), ["leak"])
+
+    def test_the_environment_named_outside_build_yml_is_caught(self) -> None:
+        texts = {BUILD_KEY: self.BUILD, "workflows/other.yml": "jobs:\n  j:\n    environment: production-signing\n"}
+        self.assertEqual(signing_environment_users(texts), {BUILD_KEY, "workflows/other.yml"})
+
+    def test_an_unlisted_secret_is_caught_and_a_listed_one_is_not(self) -> None:
+        texts = {"workflows/a.yml": "x: ${{ secrets.NEW_KEY }} ${{ secrets.GITHUB_TOKEN }} ${{ secrets.LISTED }}"}
+        self.assertEqual(secrets_beyond(texts, {SIGNING_SECRET_NAME, "GITHUB_TOKEN", "LISTED"}), {"NEW_KEY": ["workflows/a.yml"]})
+        self.assertEqual(secrets_beyond(texts, {"NEW_KEY", "GITHUB_TOKEN", "LISTED"}), {})
 
 
 if __name__ == "__main__":

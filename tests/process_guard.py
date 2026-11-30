@@ -34,9 +34,13 @@ start (`sudo` is a guarded tool, so only a stub of it is ever allowed, and the s
     names one, which is how a repository script starts a shell with no `bash` in the argv. The
     one exception is the call tests/bash_launcher.py makes, which marks itself with
     `launcher_call` for exactly the bash it found.
+  * A script in this repository that is started through its shebang, whatever interpreter it
+    names (`REPO_ROOT`). A test starts the interpreter itself, or runs the script through the
+    launcher.
   * A program in UNFOLLOWED (`xargs`, `flock`, `chrt`, `taskset`, `unshare`, `script`,
     `systemd-run`, `busybox`, `run0`, `pkexec`, `doas`, `su`, `host-spawn`, `flatpak-spawn`,
-    `distrobox-host-exec`), whatever it is given. Each starts another program as another user, on
+    `distrobox-host-exec`, `chroot`, `nsenter`, `runuser`, `setpriv`, `distrobox`,
+    `distrobox-enter`, `toolbox`), whatever it is given. Each starts another program as another user, on
     the host outside the toolbox, in a systemd unit, from a command string or its own applets, or
     from words this hook does not read, so the hook cannot tell what would run.
   * `shell=True` and `os.system`, which start `/bin/sh`. `subprocess.getoutput` and
@@ -53,6 +57,28 @@ refusal is a ProcessRefused here. `pty.spawn` raises its own `pty.spawn` event b
 and is refused here too. On Linux `os.spawn*` raises no event of its own: it forks, and the child
 raises `os.exec`, so the refusal happens in the child, which exits 127, and the caller sees an
 exit status of 127 rather than an exception. Nothing ran in either case.
+
+Shared design with zfs-aurora-complex, where it keeps the same guard as `tests/subprocess_guard.py`
+(#670). Both repositories take the stricter choice on each point where they differed:
+
+  * The refusal is a BaseException, and a guard that cannot decide refuses, so the audit hook
+    never raises an ordinary Exception that code under test could swallow.
+  * A guarded tool that resolves to nothing is refused, and a stub directory is judged by the
+    real path of the file, never by the name it was found under.
+  * Only tests/bash_launcher.py may name the launcher's mark, and the mark allows one bash.
+  * UNFOLLOWED is the same list in both: every program that starts another in a way the hook
+    does not read.
+  * A chain of wrappers deeper than MAX_WRAPPER_DEPTH (8), or a wrapper option the hook cannot
+    read, is refused.
+  * A repository script started through its shebang is refused, whatever interpreter it names.
+  * The hook is installed from conftest.py, from tests/_guard/__init__.py and on import of the
+    guard module or the launcher.
+
+Where this copy is still stricter, and zfs-aurora-complex should take the same choice: it looks
+through `python3 -c` children by their prologue (`python_c`), and it refuses `pty.spawn`.
+Where zfs-aurora-complex is still stricter, and this copy should take the same choice: a guarded
+tool found in the process-wide stub directory is refused there, where here its refusing stub
+runs and exits 97; and `tests/e2e/__init__.py` installs the guard there too.
 
 What it does not do, so no one reads it as more: a child Python started with a script or `-m`
 has no hook of its own, so it is covered only by the PATH it gets (a guarded tool it starts by
@@ -116,9 +142,18 @@ WRAPPERS = frozenset({"env", "timeout", "nice", "stdbuf", "nohup", "setsid", "io
 # options, `systemd-run` starts the program in a unit outside this process, `run0`, `pkexec`,
 # `doas` and `su` start it as another user, and `host-spawn`, `flatpak-spawn` and
 # `distrobox-host-exec` start it on the host, outside the toolbox, with the host's PATH, where no
-# stub is. No test needs any of them, so refusing is cheaper than reading each one's options.
+# stub is. `chroot`, `nsenter`, `runuser`, `setpriv`, `distrobox`, `distrobox-enter` and `toolbox`
+# do the same from another root, namespace, user or container. No test needs any of them, so
+# refusing is cheaper than reading each one's options. zfs-aurora-complex refuses the same list.
 UNFOLLOWED = frozenset(
     {
+        "chroot",
+        "distrobox",
+        "distrobox-enter",
+        "nsenter",
+        "runuser",
+        "setpriv",
+        "toolbox",
         "xargs",
         "flock",
         "chrt",
@@ -180,6 +215,7 @@ _OPTIONS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # under the one name `tests.process_guard`, which installs the hook in the child. The hook
 # refuses `sys.executable -c CODE` unless CODE begins with exactly this.
 _THIS_FILE = str(Path(__file__).resolve())
+REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 CHILD_PROLOGUE = (
     "import importlib.util as _guard_util, sys as _guard_sys\n"
     "_guard_spec = _guard_util.spec_from_file_location(\n"
@@ -355,8 +391,8 @@ def _resolve(program: str, cwd: str | None, env: Mapping[str, str]) -> str | Non
     return os.path.realpath(found) if found else None
 
 
-def _shebang_shell(path: str) -> str | None:
-    """The shell a script's first line names, or None for a binary or any other interpreter."""
+def _shebang_interpreter(path: str) -> str | None:
+    """The interpreter a script's first line names, or None for a binary or a file with no shebang."""
 
     if not os.path.isfile(path):
         return None
@@ -374,7 +410,7 @@ def _shebang_shell(path: str) -> str | None:
     if interpreter == "env":
         named = [word for word in words[1:] if not word.startswith("-") and "=" not in word]
         interpreter = os.path.basename(named[0]) if named else ""
-    return interpreter if interpreter in SHELLS else None
+    return interpreter
 
 
 def _is_this_python(resolved: str) -> bool:
@@ -475,9 +511,14 @@ def _judge(
             "cannot tell what would run"
         )
     if resolved is not None:
-        interpreter = _shebang_shell(resolved)
-        if interpreter is not None:
+        interpreter = _shebang_interpreter(resolved)
+        if interpreter in SHELLS:
             return f"{resolved} opens with a shebang that starts {interpreter}"
+        if interpreter is not None and resolved.startswith(REPO_ROOT + os.sep):
+            return (
+                f"{resolved} is a script in this repository, started through its shebang "
+                f"({interpreter or 'env'}); start the interpreter yourself"
+            )
     return None
 
 
@@ -605,8 +646,17 @@ def check_launch(event: str, args: Sequence[object]) -> None:
 
 
 def _audit(event: str, args: tuple) -> None:
-    if event in EVENTS:
+    if event not in EVENTS:
+        return
+    try:
         check_launch(event, args)
+    # Fail closed: a guard that cannot decide must not wave the start through, and an ordinary
+    # Exception from here could be swallowed by the code under test.
+    except Exception as error:  # noqa: BLE001
+        raise ProcessRefused(
+            f"the process guard could not decide ({type(error).__name__}: {error}); refusing "
+            f"to start {event}"
+        ) from error
 
 
 # -- installing ------------------------------------------------------------

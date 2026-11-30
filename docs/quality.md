@@ -77,7 +77,7 @@ Two properties of the badge pipeline are deliberate:
 | `Python Unit Tests` (`test.yml`) | every PR and push to `main` | **merging the pull request**, through the ruleset on `main` — not publishing. See below |
 | `ruff check` | same job | same |
 | Per-module coverage floors (`tests/check_coverage.py`) | same job | same |
-| `Mutation check (advisory)` (`test.yml`, `tests/mutation_check.py`) | every PR | nothing — it reports the changed lines no test notices breaking, on the step summary |
+| `Mutation check (advisory)` (`test.yml`, `tests/mutation_check.py`) | every PR | **merging the pull request**, through the ruleset on `main`: a surviving mutant must be killed with a test, or accepted in `.mutation-survivors.json` with a reason, first. It reports the changed lines no test notices breaking, on the step summary |
 | `Evaluate Stable Signal Gate` (`build.yml`) | scheduled and `main` pushes | *skips* the build on a scheduled run when upstream has not moved (`build.yml:154`) — a skip, not a failure |
 | `check-akmods-cache` strict mode | before the candidate build | the build, if the cache does not carry a matching `kmod-zfs` |
 | `ci_tools/sign_image.py` under `python3 -I` | in `sign-akmods-cache` and `sign-candidate-image`, before the candidate tag moves | publishing — an unsigned production image is refused outright, and the candidate tag is pointed only at a digest this signed and verified |
@@ -98,8 +98,8 @@ Two properties of the badge pipeline are deliberate:
 
 ### The first three block a merge, not a publish
 
-`main` has a ruleset that requires `Python Unit Tests` to pass before a pull
-request can merge, and refuses any push to `main` that is not a pull request
+`main` has a ruleset that requires `Python Unit Tests` and `Mutation check
+(advisory)` to pass before a pull request can merge, and refuses any push to `main` that is not a pull request
 merge. [`branch-protection.md`](./branch-protection.md) explains each rule and
 how to check that it is still applied. So a red `Python Unit Tests` stops the
 merge. It does not stop a publish: `build.yml` does not run the unit suite, so

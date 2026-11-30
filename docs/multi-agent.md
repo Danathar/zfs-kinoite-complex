@@ -185,7 +185,7 @@ doing the work has to keep:
 
 ### A green pull request does not have to catch up with `main`
 
-The required check is `Python Unit Tests`. The ruleset in
+The required checks are `Python Unit Tests` and `Mutation check (advisory)`. The ruleset in
 [`.github/rulesets/main-checks.json`](../.github/rulesets/main-checks.json)
 sets `strict_required_status_checks_policy` to `false`. In plain terms: a pull
 request whose check passed on its own head commit can merge even when `main`
@@ -242,9 +242,9 @@ gh pr list --state merged --limit 1000 --json mergedBy \
 
 A merge to `main` builds, signs and promotes the image, so the required checks
 are the gate. The rulesets require a pull request and a passing
-`Python Unit Tests`; they require no approving review, not even the code
+`Python Unit Tests` and `Mutation check (advisory)`; they require no approving review, not even the code
 owner's, and the only bypass actor is the Renovate app, which may merge its
-own pull requests but cannot skip the required check. They apply to the Hive
+own pull requests but cannot skip the required checks. They apply to the Hive
 app as to anyone else.
 
 The App's merges have included pull requests that changed code the signing jobs

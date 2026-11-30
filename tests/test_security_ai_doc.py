@@ -225,6 +225,7 @@ ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
 BUILD_KEY = "workflows/build.yml"
 SIGNING_SECRET_NAME = "SIGNING_SECRET"
 ENVIRONMENT_LINE_RE = re.compile(r"(?m)^    environment:\s*production-signing\s*$")
+JOBS_SECTION_RE = re.compile(r"(?m)^jobs:[ \t]*(?:#.*)?$\n?")
 JOB_HEADER_RE = re.compile(r"(?m)^  ([\w-]+):\n")
 ENVIRONMENT_KEY_RE = re.compile(r"^(\s*)environment:\s*(.*?)\s*$")
 NAME_KEY_RE = re.compile(r"^\s*name:\s*(.*?)\s*$")
@@ -265,9 +266,12 @@ def signing_environment_users(texts: dict[str, str]) -> set[str]:
 
 
 def jobs_by_name(text: str) -> dict[str, str]:
-    """Each job of a workflow's text -> its block, split on the two-space job headers under `jobs:`."""
+    """Each job of a workflow's text -> its block, split on the two-space job headers under `jobs:`.
 
-    parts = JOB_HEADER_RE.split(text.split("\njobs:\n", 1)[1])
+    The `jobs:` line may carry trailing spaces or a trailing comment.
+    """
+
+    parts = JOB_HEADER_RE.split(JOBS_SECTION_RE.split(text, maxsplit=1)[1])
     return dict(zip(parts[1::2], parts[2::2]))
 
 
@@ -346,7 +350,7 @@ def unsafe_job_uses(text: str) -> list[str]:
     repository's `production-signing` environment. A local one is itself scanned.
     """
 
-    if "\njobs:\n" not in text:
+    if not JOBS_SECTION_RE.search(text):
         return []
     bad: list[str] = []
     for name, block in jobs_by_name(text).items():
@@ -492,6 +496,14 @@ class SigningSecretBoundaryNegativeTests(unittest.TestCase):
         self.assertEqual(unsafe_job_uses(text), ["j: uses owner/repo/.github/workflows/x.yml@main"])
         quoted = self.job("    uses: 'owner/repo/.github/workflows/x.yml@main'\n")
         self.assertEqual(unsafe_job_uses(quoted), ["j: uses owner/repo/.github/workflows/x.yml@main"])
+
+    def test_a_remote_workflow_is_caught_when_the_jobs_line_has_trailing_text(self) -> None:
+        body = "    uses: owner/repo/.github/workflows/x.yml@main\n    secrets: inherit\n"
+        for header in ("jobs:", "jobs:  # reusable", "jobs: ", "jobs:\t"):
+            with self.subTest(header=header):
+                text = f"name: Other\non:\n  push:\n\n{header}\n  j:\n{body}"
+                self.assertEqual(unsafe_job_uses(text), ["j: uses owner/repo/.github/workflows/x.yml@main"])
+                self.assertEqual(unsafe_job_uses(f"{header}\n  j:\n    secrets: inherit\n"), ["j: secrets: inherit"])
 
     def test_secrets_inherit_is_caught_unless_the_job_calls_a_local_workflow(self) -> None:
         self.assertEqual(unsafe_job_uses(self.job("    runs-on: x\n    secrets: inherit\n")), ["j: secrets: inherit"])

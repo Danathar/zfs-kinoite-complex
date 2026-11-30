@@ -40,9 +40,10 @@ Labelled `area/safety-critical`.
 - `cosign.pub`, `ci/defaults.json`'s ZFS and base-image values
 - `.github/workflows/`, every workflow and not only `build.yml`, because once a
   workflow is on `main` any job in it can declare the production-signing
-  environment and be handed the key that signs the published image. It is
-  an owner-merge path (below), so every workflow change waits for the owner,
-  except Renovate's own patch, minor, digest and pin updates, which merge
+  environment and be handed the key that signs the published image. Only
+  `build.yml` and `ai-fix.yml` are owner-merge paths (below); a change to
+  another workflow merges on the hive reviewer's approval and green checks.
+  Renovate's own patch, minor, digest and pin updates merge
   themselves on green CI (see
   [`branch-protection.md`](./branch-protection.md#renovate-merges-its-own-non-major-updates))
 - `.github/policies/workflow-permissions.json`, because a token that gains
@@ -50,9 +51,8 @@ Labelled `area/safety-critical`.
 - `.github/rulesets/`, because the ruleset in it is what keeps `main`, and so
   the signing build, behind a pull request. Loosening it reopens the direct
   push; see [`branch-protection.md`](./branch-protection.md)
-- `.github/CODEOWNERS`, because it lists the owner-merge paths below and is
-  one of them. A line dropped from it stops GitHub asking for the owner's
-  review on that path
+- `.github/CODEOWNERS`, because it lists the owner-merge paths below. A line
+  dropped from it stops GitHub asking for the owner's review on that path
 - `.claude/settings.json`, `.claude/hooks/`, `.claude/commands/`, `tests/run_tests.py`:
   together these are the agent permission boundary. The settings file is the permission table: its deny list keeps
   signing, registry pushes, merges and workflow dispatch away from an agent,
@@ -79,15 +79,22 @@ That is not a tier, it is a refusal (`AGENTS.md` section 0 rule 1).
 **Who merges a Tier 3 change.** Since the owner's decision of 2026-11-23, most
 Tier 3 changes merge on the required check and the hive's AI reviewer, with no
 owner review. The tier still sets what review they need, above. The
-exception is the **owner-merge paths**: image signing (`cosign.pub`,
-`ci_tools/sign_image.py`, `ci_tools/promote_stable.py`,
+exception is the **owner-merge paths**, which are the files that hold or reach
+the image-signing key: `cosign.pub`, `ci_tools/sign_image.py`,
 `files/scripts/configure_signing_policy.py`,
-`.github/actions/install-signing-tools/`, `.github/actions/publish-native-image/`),
-every workflow in `.github/workflows/`, `.github/rulesets/` and
-`.github/CODEOWNERS`. Workflows are on the list because the `production-signing` environment has only a branch policy and no required
-reviewer, so any workflow on `main` can request it and be handed the cosign key.
+`.github/actions/install-signing-tools/`,
+`.github/actions/publish-native-image/` and `.github/workflows/build.yml`. The
+list also holds `.github/workflows/ai-fix.yml`, which holds the AI-service
+keys, and `tests/test_security_ai_doc.py`. The owner narrowed it to these on
+2026-11-29. The other workflows, `.github/rulesets/`,
+`ci_tools/promote_stable.py` and `.github/CODEOWNERS` are still Tier 3 but are
+not on it: they merge once the hive reviewer approves, `Python Unit Tests` and
+the mutation check are green, and the owner has no open "changes requested".
+The `production-signing` environment still has only a branch policy and no
+required reviewer, so a workflow off the list could request it; the reviewer
+and the evidence this tier requires are what look for that.
 An agent may not complete a change
-to one of them unattended. It may propose one, with the analysis, on a branch.
+to one of the owner-merge paths unattended. It may propose one, with the analysis, on a branch.
 The hive enforces this, not GitHub: its `auto_merge.human_merge_paths` setting
 lists these paths, and it labels a pull request that touches one
 `needs-owner-merge` and leaves the merge to the owner.
@@ -121,7 +128,7 @@ image build, so say how the change was verified or say plainly that it was not.
 Watch specifically for a new external action in a composite action under
 `.github/actions/`. A widened `permissions:` block, a new secret reference, a
 new `environment:` or a new external action in a workflow is a Tier 3 question,
-and since every workflow file is an owner-merge path it waits for the owner. A
+and the reviewer should read it as one. A
 widened block cannot arrive alone: the unit suite fails until
 `.github/policies/workflow-permissions.json` changes in the same pull request,
 and that file is Tier 3.

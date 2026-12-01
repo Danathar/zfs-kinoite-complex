@@ -38,17 +38,20 @@ structure (so indentation, quoting, flow mappings and trailing comments change n
 another repository (`owner/repo/.github/workflows/`, where a local `./.github/workflows/x.yml`
 does not match). A trailing comment is not stripped, so `foo  # environment: x` is refused too:
 reword the comment. A workflow other than `build.yml` that needs an environment, `inherit` or a
-remote reusable workflow means the owner changes this test. Any use of the `secrets` context
-other than `secrets.NAME` (`secrets['SIGNING_SECRET']`, `toJSON(secrets)`) is refused as well,
-and so are the words `production-signing`, `cosign_private_key` and `signing_secret` in any case.
+remote reusable workflow means the owner changes this test. The words `production-signing`,
+`cosign_private_key` and `signing_secret` are refused in any case. Any use of the `secrets` context
+other than `secrets.NAME` (`secrets['SIGNING_SECRET']`, `toJSON(secrets)`) is refused in every
+file, `build.yml` and the composite actions included, so the inventory above cannot be bypassed
+by a spelling it does not read.
 
 YAML can spell a key or a value so that no line of text holds the word it decodes to: a
 double-quoted escape (`"\\x65nvironment"`), an explicit `? environment` key, an alias used as a
-key, or a double-quoted line continuation. So outside `build.yml` each file is also loaded with
-PyYAML's BaseLoader, which resolves those and keeps every scalar a string, and the decoded tree
-is held to the same rules: no `environment` key, no `inherit` value, no remote reusable workflow,
-no `production-signing`, and no `secrets` other than `secrets.NAME`. The text checks stay; this
-one is added on top. It fails rather than skips without PyYAML, which test.yml installs.
+key, or a double-quoted line continuation. So each file is also loaded with PyYAML's BaseLoader,
+which resolves those and keeps every scalar a string, and the decoded tree is held to the same
+rules: outside `build.yml` no `environment` key, no `inherit` value, no remote reusable workflow
+and none of `production-signing`, `cosign_private_key` and `signing_secret` in any case, and in
+every file, `build.yml` included, no `secrets` other than `secrets.NAME`. The text checks stay;
+this one is added on top. It fails rather than skips without PyYAML, which test.yml installs.
 """
 
 from __future__ import annotations
@@ -371,12 +374,14 @@ def signing_words(text: str) -> list[str]:
     return [word for word in SIGNING_WORDS if word in lowered]
 
 
-def decoded_yaml_findings(text: str) -> list[str]:
+def decoded_yaml_findings(text: str, outside_build_yml: bool = True) -> list[str]:
     """What the text refuses once YAML has decoded it: escapes, explicit keys, aliases, continuations.
 
-    Every mapping and list is walked. A key equal to `environment` is refused, and every key and
-    scalar is refused when it equals `inherit`, names a remote reusable workflow, contains
-    `production-signing` or uses `secrets` other than as `secrets.NAME`. A `secrets:` key is a
+    Every mapping and list is walked. In every file, `build.yml` included, a key or scalar is refused
+    when it uses `secrets` other than as `secrets.NAME`. Outside `build.yml` (the default) a key equal
+    to `environment` is refused too, and so is every key and scalar that equals `inherit`, names a
+    remote reusable workflow or contains `production-signing`, `cosign_private_key` or
+    `signing_secret` in any case, as signing_words() does for the text. A `secrets:` key is a
     declaration, as in odd_secrets_contexts(), so a key is checked for that with its colon.
     """
 
@@ -385,18 +390,16 @@ def decoded_yaml_findings(text: str) -> list[str]:
     found: list[str] = []
 
     def check(value: str, secrets_text: str) -> None:
-        if (
-            value == "inherit"
-            or REMOTE_WORKFLOW_RE.search(value)
-            or SIGNING_ENV in value
-            or odd_secrets_contexts(secrets_text)
+        if odd_secrets_contexts(secrets_text) or (
+            outside_build_yml
+            and (value == "inherit" or REMOTE_WORKFLOW_RE.search(value) or signing_words(value))
         ):
             found.append(value)
 
     def walk(node: object) -> None:
         if isinstance(node, dict):
             for key, value in node.items():
-                if key == "environment":
+                if outside_build_yml and key == "environment":
                     found.append(key)
                 else:
                     check(key, f"{key}:")
@@ -409,6 +412,12 @@ def decoded_yaml_findings(text: str) -> list[str]:
 
     walk(yaml.load(text, Loader=yaml.BaseLoader))
     return found
+
+
+def every_file(texts: dict[str, str], check: Callable[[str], list[str]]) -> dict[str, list[str]]:
+    """Each file, build.yml included -> what `check` finds in it, for the files where it finds anything."""
+
+    return {key: found for key, text in sorted(texts.items()) if (found := check(text))}
 
 
 def outside_build(texts: dict[str, str], check: Callable[[str], list[str]]) -> dict[str, list[str]]:
@@ -450,8 +459,8 @@ class SigningSecretBoundaryTests(unittest.TestCase):
     def test_no_environment_key_outside_build_yml(self) -> None:
         self.assertEqual(outside_build(self.texts, environment_keys), {})
 
-    def test_no_secrets_context_outside_build_yml_is_spelled_other_than_secrets_dot_name(self) -> None:
-        self.assertEqual(outside_build(self.texts, odd_secrets_contexts), {})
+    def test_no_secrets_context_in_any_file_is_spelled_other_than_secrets_dot_name(self) -> None:
+        self.assertEqual(every_file(self.texts, odd_secrets_contexts), {})
 
     def test_no_inherit_outside_build_yml(self) -> None:
         self.assertEqual(outside_build(self.texts, inherit_lines), {})
@@ -464,6 +473,9 @@ class SigningSecretBoundaryTests(unittest.TestCase):
 
     def test_the_decoded_yaml_outside_build_yml_passes_the_same_rules(self) -> None:
         self.assertEqual(outside_build(ci_files(), decoded_yaml_findings), {})
+
+    def test_the_decoded_yaml_of_build_yml_uses_the_secrets_context_only_as_secrets_dot_name(self) -> None:
+        self.assertEqual(decoded_yaml_findings(ci_files()[BUILD_KEY], outside_build_yml=False), [])
 
 
 class SigningSecretBoundaryNegativeTests(unittest.TestCase):
@@ -689,6 +701,56 @@ class DecodedYamlNegativeTests(unittest.TestCase):
         self.assertEqual(signing_environment_users({"workflows/o.yml": text}), set())
         self.assertEqual(signing_words(text), [])
         self.assertEqual(decoded_yaml_findings(text), ["echo production-signing"])
+
+    def test_an_escaped_signing_word_is_caught_in_any_case(self) -> None:
+        for escaped, decoded, word in (
+            ("production\\x2dsigning", "production-signing", "production-signing"),
+            ("PRODUCTION\\x2dSIGNING", "PRODUCTION-SIGNING", "production-signing"),
+            ("COSIGN\\x5fPRIVATE_KEY", "COSIGN_PRIVATE_KEY", "cosign_private_key"),
+            ("cosign\\x5fprivate_key", "cosign_private_key", "cosign_private_key"),
+            ("${{ secrets.SIGNING\\x5fSECRET }}", "${{ secrets.SIGNING_SECRET }}", "signing_secret"),
+            ("${{ secrets.signing\\x5fsecret }}", "${{ secrets.signing_secret }}", "signing_secret"),
+        ):
+            with self.subTest(word=word, escaped=escaped):
+                text = self.HEAD + f"    steps:\n      - run: \"echo {escaped}\"\n"
+                self.assertEqual(signing_words(text), [])
+                self.assertEqual(decoded_yaml_findings(text), [f"echo {decoded}"])
+                self.assertEqual(signing_words(f"echo {decoded}"), [word])
+
+    def test_an_escaped_signing_word_is_caught_in_a_key(self) -> None:
+        text = self.HEAD + "    env:\n      \"COSIGN\\x5fPRIVATE_KEY\": x\n"
+        self.assertEqual(signing_words(text), [])
+        self.assertEqual(decoded_yaml_findings(text), ["COSIGN_PRIVATE_KEY"])
+
+    def test_the_signing_words_are_not_refused_in_build_yml_by_the_decoded_check(self) -> None:
+        text = self.HEAD + "    environment: production-signing\n    steps:\n      - run: echo ${{ secrets.SIGNING_SECRET }}\n"
+        self.assertEqual(decoded_yaml_findings(text, outside_build_yml=False), [])
+        self.assertNotEqual(decoded_yaml_findings(text), [])
+
+    def test_the_secrets_context_is_caught_in_build_yml_in_the_text_and_the_decoded_pass(self) -> None:
+        clean = (
+            "name: Build\non:\n  push:\n\njobs:\n  sign:\n    runs-on: x\n"
+            "    environment: production-signing\n    steps:\n"
+        )
+        for expression in ("secrets['OTHER']", "toJSON(secrets)"):
+            with self.subTest(expression=expression):
+                text = clean + f"      - run: echo ${{{{ {expression} }}}}\n"
+                self.assertNotEqual(odd_secrets_contexts(text), [])
+                self.assertEqual(decoded_yaml_findings(text, outside_build_yml=False), [f"echo ${{{{ {expression} }}}}"])
+        plain = clean + "      - if: ${{ secrets.SIGNING_SECRET != '' }}\n        run: echo ${{ secrets.SIGNING_SECRET }}\n"
+        self.assertEqual(odd_secrets_contexts(plain), [])
+        self.assertEqual(decoded_yaml_findings(plain, outside_build_yml=False), [])
+
+    def test_an_escaped_secrets_context_is_caught_in_build_yml_and_a_composite_action_too(self) -> None:
+        workflow = self.HEAD + "    steps:\n      - run: \"echo ${{ toJSON(s\\x65crets) }}\"\n"
+        action = (
+            "name: Action\nruns:\n  using: composite\n  steps:\n"
+            "    - run: \"echo ${{ toJSON(s\\x65crets) }}\"\n      shell: bash\n"
+        )
+        for text in (workflow, action):
+            with self.subTest(text=text):
+                self.assertEqual(odd_secrets_contexts(text), [])
+                self.assertEqual(decoded_yaml_findings(text, outside_build_yml=False), ["echo ${{ toJSON(secrets) }}"])
 
     def test_an_escaped_secrets_context_is_caught(self) -> None:
         text = self.HEAD + "    steps:\n      - run: \"echo ${{ toJSON(s\\x65crets) }}\"\n"

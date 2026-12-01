@@ -51,6 +51,12 @@ GITHUB_BASH_ARGS = ["-e"]
 SIGNATURE = "— hive: agent=quality backend=claude model=claude-opus-5-5"
 # The spelling the Hive writes since 2026-11-18 (hive v5.322.0), as on #604.
 CURRENT_SIGNATURE = "-- hive: agent=scanner backend=claude model=claude-sonnet-5-5 effort=high claude=2.1.327"
+# Lines a tool may add below the signature; none of them is a signature or unsigns one.
+ATTRIBUTION_LINES = (
+    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+    "Co-Authored-By: Example <example@example.com>",
+    "https://claude.ai/code/session_example",
+)
 DEFINITION_RE = re.compile(r"^signature_def='([^']*)'$", re.MULTILINE)
 
 
@@ -183,6 +189,26 @@ class SignatureStepTests(unittest.TestCase):
 
     def test_a_line_without_a_key_value_field_does_not_sign(self) -> None:
         self.assertUnsigned("Closes #1\n\n— hive: scanner\n")
+
+    def test_attribution_lines_below_the_signature_do_not_unsign_it(self) -> None:
+        for tail in (*ATTRIBUTION_LINES, "\n".join(ATTRIBUTION_LINES)):
+            with self.subTest(tail=tail):
+                self.assertSigned(f"Closes #1\n\n{SIGNATURE}\n{tail}\n")
+        self.assertSigned(
+            f"Closes #1\r\n\r\n{CURRENT_SIGNATURE}\r\n\r\n{ATTRIBUTION_LINES[0]}\r\n",
+            CURRENT_SIGNATURE,
+        )
+
+    def test_attribution_lines_do_not_stand_in_for_a_signature(self) -> None:
+        tail = "\n".join(ATTRIBUTION_LINES)
+        for description in (
+            f"{tail}\n",
+            f"Closes #1\n\n{tail}\n",
+            f"The line looks like\n\n{SIGNATURE}\n\nand this closes #1.\n\n{tail}\n",
+            f"Closes #1\n\n{SIGNATURE}\nThe footer was {ATTRIBUTION_LINES[0]}\n",
+        ):
+            with self.subTest(description=description):
+                self.assertUnsigned(description)
 
     def test_the_current_two_hyphen_signature_passes(self) -> None:
         self.assertSigned(f"Closes #1\n\n{CURRENT_SIGNATURE}\n", CURRENT_SIGNATURE)

@@ -280,7 +280,9 @@ Every file in `.github/workflows/` has an entry here.
   runs on a pull request that `danathar-atomic-hive[bot]` opened or that comes
   from an `ai-fix/` branch, and is skipped on every other one. It fails when
   the description's last line is not a `-- hive:` (or older `— hive:`)
-  signature line, judged by the same definition the audit uses. Its token has no permissions.
+  signature line, judged by the same definition the audit uses. Both skip hidden
+  HTML comments and attribution lines (`Generated with`, `Co-Authored-By:`, a
+  session link), so those may follow the signature. Its token has no permissions.
 - **Advisory:** it is not a required check, so a red run does not stop a
   merge. It can be made required once it has run clean for a month.
 - **First, if it is red:** add the signature line as the last line of the

@@ -60,6 +60,12 @@ RENOVATE = {"login": "app/renovate", "is_bot": True}
 SIGNATURE = "— hive: agent=quality backend=claude model=claude-opus-5-5"
 # The spelling the Hive writes since 2026-11-18 (hive v5.322.0), as on #604.
 CURRENT_SIGNATURE = "-- hive: agent=scanner backend=claude model=claude-sonnet-5-5 effort=high claude=2.1.327"
+# Lines a tool may add below the signature; none of them is a signature or unsigns one.
+ATTRIBUTION_LINES = (
+    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+    "Co-Authored-By: Example <example@example.com>",
+    "https://claude.ai/code/session_example",
+)
 ENFORCED = "2026-10-08T12:00:00Z"
 BEFORE = "2026-10-07T12:00:00Z"
 
@@ -353,6 +359,27 @@ class AuditStepTests(unittest.TestCase):
         result = self._run([_pr(26, [_branch_commit()], body=body)])
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertTrue(self._findings()[0].startswith("#26: opened by the Hive app with no"))
+
+    def test_attribution_lines_below_the_signature_do_not_unsign_it(self) -> None:
+        tails = [*ATTRIBUTION_LINES, "\n".join(ATTRIBUTION_LINES)]
+        bodies = [f"Closes #1\n\n{SIGNATURE}\n{tail}\n" for tail in tails]
+        bodies.append(f"Closes #1\r\n\r\n{CURRENT_SIGNATURE}\r\n\r\n{ATTRIBUTION_LINES[0]}\r\n")
+        prs = [_pr(n, [_branch_commit()], body=b) for n, b in enumerate(bodies, start=60)]
+        self.assertPasses(self._run(prs))
+
+    def test_attribution_lines_do_not_stand_in_for_a_signature(self) -> None:
+        tail = "\n".join(ATTRIBUTION_LINES)
+        bodies = {
+            70: f"{tail}\n",
+            71: f"Closes #1\n\n{tail}\n",
+            72: f"The line looks like\n\n{SIGNATURE}\n\nand this closes #1.\n\n{tail}\n",
+            73: f"Closes #1\n\n{SIGNATURE}\nThe footer was {ATTRIBUTION_LINES[0]}\n",
+        }
+        result = self._run([_pr(n, [_branch_commit()], body=b) for n, b in bodies.items()])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(
+            sorted(f.split(":")[0] for f in self._findings()), sorted(f"#{n}" for n in bodies)
+        )
 
     def test_the_current_two_hyphen_signature_signs_like_the_em_dash_one(self) -> None:
         prs = [

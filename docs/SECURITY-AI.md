@@ -121,6 +121,12 @@ So:
 - **Automation here must never apply a label that means approval.**
   [`.github/labeler.yml`](../.github/labeler.yml) uses a separate `area/*`
   namespace for its descriptive labels, and says so in its own comments.
+- **One exception, decided by the owner on 2026-11-29 and 2026-11-30:**
+  [`renovate.json`](../renovate.json) puts `hive-review` on minor, patch,
+  digest and pin updates, cosign patch updates included, and Hive merges such a
+  pull request once CI is green. Major updates get no `hive-review`. OpenZFS
+  updates and cosign minor and major updates get `hold` instead, and Hive does
+  not merge a pull request that carries it.
 - Before adding a label to any automation's vocabulary, check its description:
   `gh label list --json name,description`.
 - Treat the list above as a snapshot, not a constant. It is owned by an external

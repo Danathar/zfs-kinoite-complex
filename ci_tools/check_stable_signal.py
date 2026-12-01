@@ -54,8 +54,10 @@ from ci_tools.held_base_copy import (
 )
 from ci_tools.prune_registry import STABLE_RE
 from ci_tools.resolve_build_inputs import (
+    BASE_IMAGE_LABEL,
     BASE_VERSION_LABEL,
     KERNEL_HOLD_MAX_DAYS,
+    ZFS_VERSION_LABEL,
     dated_base_version_key,
     kernel_exceeds_maximum,
 )
@@ -63,12 +65,11 @@ from ci_tools.zfs_release import resolve_linux_maximum, select_zfs_version
 
 STABLE_SIGNAL_IMAGE_LABEL = "org.zfs-kinoite-complex.stable-signal-image"
 STABLE_SIGNAL_DIGEST_LABEL = "org.zfs-kinoite-complex.stable-signal-digest"
-ZFS_VERSION_LABEL = "org.zfs-kinoite-complex.zfs-version"
 KERNEL_HELD_FROM_LABEL = "org.zfs-kinoite-complex.kernel-held-from"
-# The digest-pinned base the image was built on. A held image's copy keeps that digest.
-BASE_IMAGE_LABEL = "org.zfs-kinoite-complex.base-image"
-# BASE_VERSION_LABEL, imported above and re-read by promote_stable.py, is
-# inherited from the Kinoite base, so it names the dated base the image was built on.
+# BASE_IMAGE_LABEL, BASE_VERSION_LABEL and ZFS_VERSION_LABEL are imported above
+# from resolve_build_inputs, which defines each once, and are re-read from here by
+# promote_stable.py. BASE_VERSION_LABEL is inherited from the Kinoite base, so it
+# names the dated base the image was built on.
 
 # A literal copy of `on.push.paths-ignore` in .github/workflows/build.yml. A
 # push that changes only these paths starts no build, so a commit that changes

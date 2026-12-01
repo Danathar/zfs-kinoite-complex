@@ -343,7 +343,12 @@ class ScheduledBuildTests(unittest.TestCase):
         self.assertIn(
             'STABLE_SIGNAL_DIGEST_LABEL = "org.zfs-kinoite-complex.stable-signal-digest"', source
         )
-        self.assertIn('ZFS_VERSION_LABEL = "org.zfs-kinoite-complex.zfs-version"', source)
+        # The gate reads the label by the name input resolution defines once.
+        self.assertIn(
+            'ZFS_VERSION_LABEL = "org.zfs-kinoite-complex.zfs-version"',
+            RESOLVE.read_text(encoding="utf-8"),
+        )
+        self.assertIn(".get(ZFS_VERSION_LABEL)", source)
         self.assertIn("select_zfs_version", source)
 
     @unittest.skipIf(yaml is None, "PyYAML not installed")

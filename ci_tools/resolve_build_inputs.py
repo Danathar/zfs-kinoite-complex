@@ -84,8 +84,8 @@ BASE_VERSION_LABEL = "org.opencontainers.image.version"
 # The digest-pinned base an image was built on, written by `build-native-image`.
 BASE_IMAGE_LABEL = "org.zfs-kinoite-complex.base-image"
 # The exact OpenZFS release an image carries, written by `build-native-image`.
-# `ci_tools.check_stable_signal.ZFS_VERSION_LABEL` is the same name; that module
-# imports this one, so it cannot be imported from there.
+# `ci_tools.check_stable_signal` imports this and `BASE_IMAGE_LABEL` from here, so
+# each label name is defined once.
 ZFS_VERSION_LABEL = "org.zfs-kinoite-complex.zfs-version"
 
 

@@ -20,7 +20,7 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from ci_tools import zfs_release
+from ci_tools import check_stable_signal, resolve_build_inputs, zfs_release
 from ci_tools.check_stable_signal import (
     AUDIT_TAG_WALK_DEADLINE_SECONDS,
     COMPARE_FILES_CAP,
@@ -1390,6 +1390,19 @@ class BypassDecisionTests(unittest.TestCase):
             _bypass_decision("quay.io/fedora-ostree-desktops/kinoite:44")
 
         resolve_zfs.assert_not_called()
+
+
+class SharedLabelNameTests(unittest.TestCase):
+    def test_label_names_are_one_definition_shared_with_input_resolution(self) -> None:
+        # Promotion reads these names from check_stable_signal, while input
+        # resolution and registry pruning read them from resolve_build_inputs.
+        # Two literal copies could drift apart with every test still green, so
+        # both modules must hold the same object, not just an equal string.
+        for name in ("BASE_IMAGE_LABEL", "BASE_VERSION_LABEL", "ZFS_VERSION_LABEL"):
+            with self.subTest(name=name):
+                self.assertIs(
+                    getattr(check_stable_signal, name), getattr(resolve_build_inputs, name)
+                )
 
 
 if __name__ == "__main__":

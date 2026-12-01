@@ -28,12 +28,26 @@ is named in `build.yml` and nowhere else, and any secret other than `SIGNING_SEC
 `GITHUB_TOKEN` and the ones the inventory names fails. A new workflow reading the signing key
 used to pass because the key already has an inventory row; `SigningSecretBoundaryTests` fails it,
 and its negative cases prove the check fires.
+
+Naming the key or the environment in plain text is not the only way to reach them, so outside
+`build.yml` the rule also refuses the spellings that do not contain either word. Three are refused
+outright, anywhere in the file, on any line that is not comment-only, without reading YAML
+structure (so indentation, quoting, flow mappings and trailing comments change nothing): an
+`environment` key (GitHub evaluates expressions there, and a literal name could be
+`production-signing`), the word `inherit` (`secrets: inherit`), and a reusable workflow from
+another repository (`owner/repo/.github/workflows/`, where a local `./.github/workflows/x.yml`
+does not match). A trailing comment is not stripped, so `foo  # environment: x` is refused too:
+reword the comment. A workflow other than `build.yml` that needs an environment, `inherit` or a
+remote reusable workflow means the owner changes this test. Any use of the `secrets` context
+other than `secrets.NAME` (`secrets['SIGNING_SECRET']`, `toJSON(secrets)`) is refused as well.
+The checks are plain text so they run without PyYAML.
 """
 
 from __future__ import annotations
 
 import re
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 
 try:
@@ -215,7 +229,13 @@ ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
 BUILD_KEY = "workflows/build.yml"
 SIGNING_SECRET_NAME = "SIGNING_SECRET"
 ENVIRONMENT_LINE_RE = re.compile(r"(?m)^    environment:\s*production-signing\s*$")
-JOB_HEADER_RE = re.compile(r"(?m)^  ([\w-]+):\n")
+JOBS_SECTION_RE = re.compile(r"(?m)^jobs:[ \t]*(?:#.*)?$\n?")
+JOB_HEADER_RE = re.compile(r"(?m)^  ([\w-]+):[ \t]*(?:#.*)?\n")
+ENVIRONMENT_KEY_RE = re.compile(r"""["']?\benvironment\b["']?\s*:""")
+INHERIT_RE = re.compile(r"\binherit\b")
+REMOTE_WORKFLOW_RE = re.compile(r"[\w.-]+/[\w.-]+/\.github/workflows/")
+SECRETS_WORD_RE = re.compile(r"\bsecrets\b", re.IGNORECASE)
+SECRETS_NAME_RE = re.compile(r"\.[A-Za-z_]")
 
 
 def uncommented(text: str) -> str:
@@ -247,9 +267,12 @@ def signing_environment_users(texts: dict[str, str]) -> set[str]:
 
 
 def jobs_by_name(text: str) -> dict[str, str]:
-    """Each job of a workflow's text -> its block, split on the two-space job headers under `jobs:`."""
+    """Each job of a workflow's text -> its block, split on the two-space job headers under `jobs:`.
 
-    parts = JOB_HEADER_RE.split(text.split("\njobs:\n", 1)[1])
+    The `jobs:` line may carry trailing spaces or a trailing comment.
+    """
+
+    parts = JOB_HEADER_RE.split(JOBS_SECTION_RE.split(text, maxsplit=1)[1])
     return dict(zip(parts[1::2], parts[2::2]))
 
 
@@ -271,6 +294,64 @@ def secrets_beyond(texts: dict[str, str], allowed: set[str]) -> dict[str, list[s
         for name in sorted(set(SECRET_REF_RE.findall(text)) - allowed):
             found.setdefault(name, []).append(key)
     return found
+
+
+def matching_lines(text: str, pattern: re.Pattern[str]) -> list[str]:
+    """Each line that is not comment-only and matches `pattern`, stripped. No YAML structure is read."""
+
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if not line.lstrip().startswith("#") and pattern.search(line)
+    ]
+
+
+def environment_keys(text: str) -> list[str]:
+    """Each line holding an `environment` key, at any indent, quoted or not, or inside a flow mapping.
+
+    Outside build.yml nothing may name an environment: GitHub evaluates expressions in the value, and
+    a literal could be `production-signing`.
+    """
+
+    return matching_lines(text, ENVIRONMENT_KEY_RE)
+
+
+def inherit_lines(text: str) -> list[str]:
+    """Each line holding the word `inherit` (`secrets: inherit`), which hands every secret to a callee."""
+
+    return matching_lines(text, INHERIT_RE)
+
+
+def remote_workflow_lines(text: str) -> list[str]:
+    """Each line naming a reusable workflow of another repository, `owner/repo/.github/workflows/...`.
+
+    A local `./.github/workflows/x.yml` does not match: only `.` stands before `/.github`.
+    """
+
+    return matching_lines(text, REMOTE_WORKFLOW_RE)
+
+
+def odd_secrets_contexts(text: str) -> list[str]:
+    """Each spelling of the `secrets` context other than `secrets.NAME`: `secrets[...]`, `toJSON(secrets)`, `Secrets.X`.
+
+    A `secrets:` key (a `workflow_call` declaration or a job's `secrets: inherit`) is not a read;
+    inherit_lines() refuses `secrets: inherit`.
+    """
+
+    bad: list[str] = []
+    for match in SECRETS_WORD_RE.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        if text[match.end() : match.end() + 1] == ":" and not text[line_start : match.start()].strip():
+            continue
+        if match.group() != "secrets" or not SECRETS_NAME_RE.match(text, match.end()):
+            bad.append(text[match.start() : match.end() + 12])
+    return bad
+
+
+def outside_build(texts: dict[str, str], check: Callable[[str], list[str]]) -> dict[str, list[str]]:
+    """Each file other than build.yml -> what `check` finds in it, for the files where it finds anything."""
+
+    return {key: found for key, text in sorted(texts.items()) if key != BUILD_KEY and (found := check(text))}
 
 
 class SigningSecretBoundaryTests(unittest.TestCase):
@@ -302,6 +383,18 @@ class SigningSecretBoundaryTests(unittest.TestCase):
             {},
             "secrets referenced that docs/SECURITY-AI.md's Secret inventory does not name",
         )
+
+    def test_no_environment_key_outside_build_yml(self) -> None:
+        self.assertEqual(outside_build(self.texts, environment_keys), {})
+
+    def test_no_secrets_context_outside_build_yml_is_spelled_other_than_secrets_dot_name(self) -> None:
+        self.assertEqual(outside_build(self.texts, odd_secrets_contexts), {})
+
+    def test_no_inherit_outside_build_yml(self) -> None:
+        self.assertEqual(outside_build(self.texts, inherit_lines), {})
+
+    def test_no_remote_reusable_workflow_outside_build_yml(self) -> None:
+        self.assertEqual(outside_build(self.texts, remote_workflow_lines), {})
 
 
 class SigningSecretBoundaryNegativeTests(unittest.TestCase):
@@ -339,6 +432,130 @@ class SigningSecretBoundaryNegativeTests(unittest.TestCase):
         texts = {"workflows/a.yml": "x: ${{ secrets.NEW_KEY }} ${{ secrets.GITHUB_TOKEN }} ${{ secrets.LISTED }}"}
         self.assertEqual(secrets_beyond(texts, {SIGNING_SECRET_NAME, "GITHUB_TOKEN", "LISTED"}), {"NEW_KEY": ["workflows/a.yml"]})
         self.assertEqual(secrets_beyond(texts, {"NEW_KEY", "GITHUB_TOKEN", "LISTED"}), {})
+
+    @staticmethod
+    def job(body: str) -> str:
+        return "name: Other\non:\n  push:\n\njobs:\n  j:\n" + body
+
+    def test_an_environment_built_by_an_expression_is_caught(self) -> None:
+        for value in (
+            "${{ format('production-{0}', 'signing') }}",
+            "production-${{ 'signing' }}",
+            "${{ vars.X }}",
+            "'${{ vars.X }}'",
+            "{ name: ${{ vars.X }} }",
+            "{ name: production-signing }",
+        ):
+            with self.subTest(value=value):
+                self.assertNotEqual(environment_keys(self.job(f"    environment: {value}\n")), [])
+
+    def test_an_environment_name_built_by_an_expression_under_name_is_caught(self) -> None:
+        for value in ("${{ format('production-{0}', 'signing') }}", "production-${{ 'signing' }}", "${{ vars.X }}"):
+            with self.subTest(value=value):
+                text = self.job(f"    environment:\n      name: {value}\n      url: https://x\n    runs-on: x\n")
+                self.assertEqual(environment_keys(text), ["environment:"])
+
+    def test_an_environment_key_is_caught_in_every_spelling_even_a_plain_literal(self) -> None:
+        cases = {
+            "plain literal": "    environment: staging\n",
+            "signing literal": "    environment: production-signing\n",
+            "quoted literal with comment": "    environment: 'staging'  # why\n",
+            "name form": "    environment:\n      name: staging\n    runs-on: x\n",
+            "2-space indent": "  environment: staging\n",
+            "4-space indent": "    environment: staging\n",
+            "6-space indent": "      environment: staging\n",
+            "8-space indent": "        environment: staging\n",
+            "tab indent": "\tenvironment: staging\n",
+            "double-quoted key": '    "environment": staging\n',
+            "single-quoted key": "    'environment': staging\n",
+            "flow mapping": "    {environment: staging}\n",
+            "flow mapping job": "    { runs-on: x, environment: staging }\n",
+            "trailing comment on the line": "    runs-on: x  # environment: x\n",
+        }
+        for label, body in cases.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(environment_keys(self.job(body)), [])
+        for header in ("jobs:  # c", "jobs: "):
+            with self.subTest(header=header):
+                text = f"on:\n  push:\n{header}\n  j:  # c\n    environment: staging\n"
+                self.assertEqual(environment_keys(text), ["environment: staging"])
+        self.assertNotEqual(environment_keys("jobs: {j: {environment: staging, runs-on: x}}\n"), [])
+
+    def test_a_comment_only_line_and_a_longer_word_are_not_an_environment_key(self) -> None:
+        for text in ("# environment: staging\n", "    # environment: x\n", "    env: {X: 1}\n", "    environments: [a]\n", "    run: echo environment\n"):
+            with self.subTest(text=text):
+                self.assertEqual(environment_keys(self.job(text)), [])
+
+    def test_a_secrets_context_other_than_secrets_dot_name_is_caught(self) -> None:
+        for expression in (
+            "secrets['SIGNING_SECRET']",
+            "secrets[format('SIGNING_{0}', 'SECRET')]",
+            "toJSON(secrets)",
+            "secrets",
+            "Secrets.SIGNING_SECRET",
+        ):
+            with self.subTest(expression=expression):
+                text = self.job("    steps:\n      - run: echo ${{ " + expression + " }}\n")
+                self.assertNotEqual(odd_secrets_contexts(text), [])
+
+    def test_secrets_dot_name_and_a_secrets_key_are_not_flagged(self) -> None:
+        text = "on:\n  workflow_call:\n    secrets:\n      X:\n"
+        self.assertEqual(odd_secrets_contexts(text + "x: ${{ secrets.X != '' }}\nif: secrets.X\n"), [])
+
+    def test_a_remote_reusable_workflow_is_caught_in_every_spelling(self) -> None:
+        uses = "owner/repo/.github/workflows/x.yml@main"
+        cases = {
+            "plain": f"    uses: {uses}\n",
+            "quoted value": "    uses: 'owner/repo/.github/workflows/x.yml@main'\n",
+            "double-quoted key": f'    "uses": {uses}\n',
+            "2-space indent": f"  uses: {uses}\n",
+            "6-space indent": f"      uses: {uses}\n",
+            "tab indent": f"\tuses: {uses}\n",
+            "flow mapping job": f"  j: {{uses: {uses}}}\n",
+            "trailing comment": f"    uses: {uses}  # reusable\n",
+        }
+        for label, body in cases.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(remote_workflow_lines(f"name: Other\njobs:\n{body}"), [])
+        for header in ("jobs:", "jobs:  # reusable", "jobs: ", "jobs:\t"):
+            for job_header in ("  j:", "  j:  # reusable", "  j: ", "    j:"):
+                with self.subTest(header=header, job_header=job_header):
+                    text = f"name: Other\n{header}\n{job_header}\n    uses: {uses}\n"
+                    self.assertEqual(remote_workflow_lines(text), [f"uses: {uses}"])
+
+    def test_a_local_reusable_workflow_and_a_step_action_are_not_remote_workflows(self) -> None:
+        for body in (
+            "    uses: ./.github/workflows/x.yml\n",
+            "    runs-on: x\n    steps:\n      - uses: actions/checkout@v4\n",
+            "    # uses: owner/repo/.github/workflows/x.yml@main\n",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(remote_workflow_lines(self.job(body)), [])
+
+    def test_inherit_is_caught_in_every_spelling(self) -> None:
+        cases = {
+            "plain": "    secrets: inherit\n",
+            "2-space indent": "  secrets: inherit\n",
+            "6-space indent": "      secrets: inherit\n",
+            "tab indent": "\tsecrets: inherit\n",
+            "quoted key": '    "secrets": inherit\n',
+            "quoted value": "    secrets: 'inherit'\n",
+            "flow mapping job": "  j: {uses: ./.github/workflows/x.yml, secrets: inherit}\n",
+            "local callee": "    uses: ./.github/workflows/x.yml\n    secrets: inherit\n",
+            "trailing comment": "    secrets: inherit  # all\n",
+        }
+        for label, body in cases.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(inherit_lines(self.job(body)), [])
+        for header in ("jobs:", "jobs:  # c", "jobs: "):
+            with self.subTest(header=header):
+                self.assertEqual(inherit_lines(f"{header}\n  j:  # c\n    secrets: inherit\n"), ["secrets: inherit"])
+        self.assertEqual(inherit_lines(self.job("    # secrets: inherit\n    secrets:\n      X: 1\n")), [])
+
+    def test_outside_build_yml_runs_each_check_on_every_file_but_build_yml(self) -> None:
+        leaky = self.job("    environment: ${{ vars.X }}\n")
+        texts = {BUILD_KEY: leaky, "workflows/o.yml": leaky}
+        self.assertEqual(outside_build(texts, environment_keys), {"workflows/o.yml": ["environment: ${{ vars.X }}"]})
 
 
 if __name__ == "__main__":

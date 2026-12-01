@@ -100,6 +100,15 @@ that GitHub asks for the owner's review
 reviewer, so a workflow that is not on the list could request it and be handed
 the cosign key. The hive reviewer and the Tier 3 evidence in
 [`risk-tiers.md`](./risk-tiers.md) are what look for that.
+The guard in `tests/test_security_ai_doc.py` keeps that request inside `build.yml`, and it does not
+rely on the name appearing in text: outside `build.yml` it refuses, on any line that is not
+comment-only and whatever the indentation, quoting or flow-mapping spelling, an `environment` key
+(GitHub evaluates expressions there, so `${{ vars.X }}` or a `format(...)` call can name
+`production-signing`), the word `inherit` (`secrets: inherit`), and a reusable workflow from another
+repository (`owner/repo/.github/workflows/`; a local `./.github/workflows/x.yml` is fine). No
+environment, no `inherit`, no remote reusable workflow outside `build.yml`. It also refuses any use of
+the `secrets` context other than `secrets.NAME` (`secrets['SIGNING_SECRET']`, `toJSON(secrets)`).
+A trailing comment is not stripped, so `foo  # environment: x` is refused too: reword it.
 
 Some labels also have a description that calls them an **approval to auto-merge
 on green CI**. As of this writing, every label whose description says so:

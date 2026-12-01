@@ -7,7 +7,7 @@
     "ci_tools/boot_test.py": 153,
     "ci_tools/check_akmods_cache.py": 97,
     "ci_tools/check_ruleset_drift.py": 170,
-    "ci_tools/check_stable_signal.py": 213,
+    "ci_tools/check_stable_signal.py": 211,
     "ci_tools/classify_akmods_failure.py": 145,
     "ci_tools/cli.py": 45,
     "ci_tools/common.py": 215,

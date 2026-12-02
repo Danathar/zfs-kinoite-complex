@@ -2578,6 +2578,24 @@ CORPUS: tuple[Row, ...] = (
     ),
     Row(
         "directory change",
+        "git diff -- README.md && cd tests && git log -1",
+        "allowed",
+        "git diff is a git read: it makes no directory entry, so the cd is still read from the disk",
+    ),
+    Row(
+        "directory change",
+        "git log -1 && cd tests && git log -1",
+        "allowed",
+        "git log is a git read: it makes no directory entry, so the cd is still read from the disk",
+    ),
+    Row(
+        "directory change",
+        "git show -s HEAD && cd tests && git log -1",
+        "allowed",
+        "git show is a git read: it makes no directory entry, so the cd is still read from the disk",
+    ),
+    Row(
+        "directory change",
         'mkdir -p b && cd "$CLAUDE_PROJECT_DIR" && git status',
         "allowed",
         "the project root stays inside after any earlier command",
@@ -3990,6 +4008,19 @@ CORPUS: tuple[Row, ...] = (
         "refused",
         "prlimit runs env, and env -C starts git in /tmp; read only from git on, it is a plain git diff",
         "env -C DIR",
+    ),
+    Row(
+        "directory change",
+        "prlimit --nofile=64 env -C /tmp `true` git diff -- x .env",
+        "refused",
+        "a backtick substitution between the wrapper and git does not end the wrapper's command",
+        "as a command of its own, and that command is refused here on its own",
+    ),
+    Row(
+        "directory change",
+        "echo `prlimit --nofile=64 env` -C /tmp git diff -- x .env",
+        "allowed",
+        "the wrapper's command ends at the backtick that closes its substitution; what follows is echo's arguments",
     ),
     Row(
         "directory change",

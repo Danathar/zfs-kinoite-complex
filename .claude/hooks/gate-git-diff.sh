@@ -1928,7 +1928,7 @@ ARITHMETIC_ENV_MSG='blocked: an arithmetic command ((...)) or arithmetic expansi
 DIRECTORY_CHANGE_MSG='blocked: a cd, pushd or popd that may move the shell out of this checkout stands before git or an allow-listed command of the same string. Every operand check in this hook resolves paths against the checkout, so `cd /tmp && git diff -- x .env` passed as two in-tree operands while git ran outside any repository, fell back to --no-index on its own and printed both files. It is the shell'"'"'s spelling of `git -C DIR`, which is refused for the same reason. A cd to the project root (`cd "$CLAUDE_PROJECT_DIR"`) or into a literal relative path inside the checkout (`cd tests`) is not refused. A cd with no operand (HOME), `cd -`, an option, a `~`, a `$`, a backtick, a glob, a brace, a `..` component, an absolute path other than the project root, and every popd are refused, and so is any relative name that is not spelled `./name` while CDPATH is set. Run the command from the checkout and name the paths.'
 
 # shellcheck disable=SC2016 # the message quotes shell spellings as literal text
-WRAPPER_CHDIR_MSG='blocked: a program that starts the command it runs in another directory stands in front of git or an allow-listed command: unshare -w DIR (--wd), or find with -execdir or -okdir, which runs its command in the folder of each match. Every operand check here resolves paths against the checkout, so `unshare -w /tmp git diff -- x .env` and `find /tmp -maxdepth 0 -execdir git diff -- x .env \;` passed as in-tree operands while git ran outside any repository, fell back to --no-index on its own and printed the file. It is the spelling of `cd DIR &&` and of `git -C DIR`, and it is refused wherever DIR points. Run the command from the checkout and name the paths.'
+WRAPPER_CHDIR_MSG='blocked: a program that starts the command it runs in another directory stands in front of git or an allow-listed command: unshare -w DIR (--wd) or -R DIR (--root), or find with -execdir or -okdir, which runs its command in the folder of each match. Every operand check here resolves paths against the checkout, so `unshare -w /tmp git diff -- x .env` and `find /tmp -maxdepth 0 -execdir git diff -- x .env \;` passed as in-tree operands while git ran outside any repository, fell back to --no-index on its own and printed the file. It is the spelling of `cd DIR &&` and of `git -C DIR`, and it is refused wherever DIR points. Run the command from the checkout and name the paths.'
 
 # Whether the text between the parentheses of an arithmetic command or
 # expansion names a variable git or the shell already exports. Every whole
@@ -1978,7 +1978,14 @@ done
 # (HOME), `-` (OLDPWD), an option, a `~`, a `$`, a backtick, a glob, a brace,
 # and every popd, which returns to a directory this string does not name.
 # With CDPATH set, bash searches it for a relative name that does not start
-# with `./`, so those leave too. Returns 0 when it may leave.
+# with `./`, so those leave too. The real path is read from the disk as it is
+# before the string runs, so once `dir_changed` is set -- an earlier command of
+# the string was neither a directory change nor a plain git read -- a relative
+# operand leaves too: `ln -s / t && cd t` named a missing folder inside the
+# checkout while bash followed the link the string had just made. The project
+# root, spelled out or as $CLAUDE_PROJECT_DIR, still stays.
+# Returns 0 when it may leave.
+dir_changed=0
 directory_change_leaves() {
   local at="$1" name="${seg_words[$1]}" target raw root candidate
   local operands=$((${#seg_words[@]} - at - 1))
@@ -2000,6 +2007,7 @@ directory_change_leaves() {
     return 0
   fi
   [[ "/${target}/" == */../* ]] && return 0
+  ((dir_changed)) && return 0
   if [[ "${target}" != ./* ]] && [[ -n "${CDPATH-}" || "${command_string}" == *CDPATH* ]]; then
     return 0
   fi
@@ -2025,7 +2033,7 @@ left=''
 seg_words=()
 seg_raws=()
 check_directory_segment() {
-  local n=${#seg_words[@]} i=0 w moved=0 unshare=0 find=0
+  local n=${#seg_words[@]} i=0 w opt moved=0 unshare=0 find=0
   ((n)) || return 0
   if [[ -n "${left}" ]]; then
     words_name_gated "${seg_words[@]}" && refuse "${DIRECTORY_CHANGE_MSG}"
@@ -2037,7 +2045,14 @@ check_directory_segment() {
     find) find=1 ;;
     *) ;;
     esac
-    ((unshare)) && [[ "${w}" == -w* || "${w}" == --wd* ]] && moved=1
+    if ((unshare)); then
+      # -w DIR (--wd) and -R DIR (--root) start the command in DIR. unshare
+      # takes any unique prefix of a long option, and --wd and --root are the
+      # only ones starting with w and r, so --w and --r name them too.
+      opt="${w%%=*}"
+      [[ "${w}" =~ ^-[A-Za-z]*[wR] ]] && moved=1
+      ((${#opt} >= 3)) && [[ "${opt}" == --* ]] && [[ --wd == "${opt}"* || --root == "${opt}"* ]] && moved=1
+    fi
     ((find)) && [[ "${w}" == -execdir || "${w}" == -okdir ]] && moved=1
   done
   ((moved)) && words_name_gated "${seg_words[@]}" && refuse "${WRAPPER_CHDIR_MSG}"
@@ -2058,7 +2073,16 @@ check_directory_segment() {
   cd | pushd | popd)
     directory_change_leaves "${i}" && left="${seg_words[i]}"
     ;;
-  *) ;;
+  git)
+    # A git read makes, renames and removes no directory entry, so a cd after
+    # one is still read from the disk. Any other git command (`git checkout`
+    # writes a committed symlink into the tree) may.
+    case "${seg_words[i + 1]:-}" in
+    status | diff | log | show) ;;
+    *) dir_changed=1 ;;
+    esac
+    ;;
+  *) dir_changed=1 ;;
   esac
   return 0
 }
@@ -2853,6 +2877,16 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     else
       read_alone "${command_text}"
     fi
+  fi
+  # A wrapper behind the program is read from its own name, so its options
+  # are read too: `prlimit --nofile=64 env -C /tmp git diff -- x .env` starts
+  # git in /tmp, which reading only from the `git` word on never sees. Read
+  # alone, the wrapper is refused only when what it runs is.
+  if is_wrapper "${word##*/}"; then
+    in_tick=0
+    ((${#seg_stack[@]})) && [[ "${seg_stack[-1]}" == 'b '* ]] && in_tick=1
+    command_text_from "${idx}" "${in_tick}"
+    read_alone "${command_text}"
   fi
   # A command string, looked for only in a word that names a gated command
   # somewhere in it, or that carries an ANSI-C quote that could spell one.

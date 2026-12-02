@@ -2128,6 +2128,13 @@ CORPUS: tuple[Row, ...] = (
     ),
     Row(
         "environment",
+        "flock /tmp/l unset GIT_CONFIG_COUNT",
+        "refused",
+        "a program the wrapper walk does not step over runs the unset behind it, which is no wrapper to read from its own name",
+        "settings environment",
+    ),
+    Row(
+        "environment",
         "flock /tmp/l env -i git log -p",
         "refused",
         "env behind flock and its lock file still empties the environment",
@@ -2159,6 +2166,13 @@ CORPUS: tuple[Row, ...] = (
         "refused",
         "an env behind another wrapper and its option values is still in the command's chain",
         "settings environment",
+    ),
+    Row(
+        "environment",
+        "timeout -s KILL 5 let GIT_CONFIG_COUNT=0",
+        "refused",
+        "the option's value and the duration are stepped over to reach a let, which no tail read or wrapper read finds",
+        "a shell builtin that writes a variable",
     ),
     Row(
         "environment",
@@ -4401,8 +4415,8 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "a gated command behind a program read as a command of its own",
-        'read_alone "${command_text}"',
-        "true",
+        '      read_alone "${command_text}"\n    fi\n  fi\n  # A wrapper behind the program',
+        '      true\n    fi\n  fi\n  # A wrapper behind the program',
         "setarch x86_64 gh pr view 1 --json number --jq env",
     ),
     (
@@ -4522,7 +4536,7 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         "reading the tail behind a program the wrapper walk does not step over",
         'env | exec | unset | export | declare | typeset | local | readonly)\n        check_settings_env_segment "${seg[@]:k}"',
         'env | exec | unset | export | declare | typeset | local | readonly)\n        true',
-        "flock /tmp/l env -i git log -p",
+        "flock /tmp/l unset GIT_CONFIG_COUNT",
     ),
     (
         "env -a taking its name as a value",
@@ -4594,7 +4608,7 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         "stepping over another wrapper's option values",
         'elif [[ "${word}" =~ ^[0-9.]+[smhd]?$ ]] || ((prev_opt)); then',
         "elif false; then",
-        "timeout -s KILL 5 /usr/bin/env -i git log -p",
+        "timeout -s KILL 5 let GIT_CONFIG_COUNT=0",
     ),
     (
         "reading a # that begins a token as a comment",

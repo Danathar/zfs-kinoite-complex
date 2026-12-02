@@ -2128,6 +2128,13 @@ CORPUS: tuple[Row, ...] = (
     ),
     Row(
         "environment",
+        "flock /tmp/l unset GIT_CONFIG_COUNT",
+        "refused",
+        "a program the wrapper walk does not step over runs the unset behind it, which is no wrapper to read from its own name",
+        "settings environment",
+    ),
+    Row(
+        "environment",
         "flock /tmp/l env -i git log -p",
         "refused",
         "env behind flock and its lock file still empties the environment",
@@ -2159,6 +2166,13 @@ CORPUS: tuple[Row, ...] = (
         "refused",
         "an env behind another wrapper and its option values is still in the command's chain",
         "settings environment",
+    ),
+    Row(
+        "environment",
+        "timeout -s KILL 5 let GIT_CONFIG_COUNT=0",
+        "refused",
+        "the option's value and the duration are stepped over to reach a let, which no tail read or wrapper read finds",
+        "a shell builtin that writes a variable",
     ),
     Row(
         "environment",
@@ -2518,6 +2532,79 @@ CORPUS: tuple[Row, ...] = (
         "CDPATH=/tmp cd ./tests && git log -1",
         "allowed",
         "bash does not search CDPATH for a name spelled ./name",
+    ),
+    # The real path of a cd target is read before the string runs, so a link
+    # an earlier command of the same string makes is not yet there to read.
+    Row(
+        "directory change",
+        "ln -s / t && cd t && git diff -- x .env",
+        "refused",
+        "t is a missing name inside the checkout when read, and a link to / when cd runs",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "ln -s /tmp t; cd t; git diff -- x .env",
+        "refused",
+        "the same link made and followed, ended by ; rather than &&",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "ln -s / t && pushd t && git log -1",
+        "refused",
+        "pushd follows the new link as cd does",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "ln -s / t && builtin cd t && git log -1",
+        "refused",
+        "builtin runs the same cd",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "git checkout x -- t && cd t && git log -1",
+        "refused",
+        "git checkout writes a committed symlink into the tree, which the cd then follows",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "git status && cd tests && git log -1",
+        "allowed",
+        "a git read makes no directory entry, so the cd is still read from the disk",
+    ),
+    Row(
+        "directory change",
+        "git diff -- README.md && cd tests && git log -1",
+        "allowed",
+        "git diff is a git read: it makes no directory entry, so the cd is still read from the disk",
+    ),
+    Row(
+        "directory change",
+        "git log -1 && cd tests && git log -1",
+        "allowed",
+        "git log is a git read: it makes no directory entry, so the cd is still read from the disk",
+    ),
+    Row(
+        "directory change",
+        "git show -s HEAD && cd tests && git log -1",
+        "allowed",
+        "git show is a git read: it makes no directory entry, so the cd is still read from the disk",
+    ),
+    Row(
+        "directory change",
+        'mkdir -p b && cd "$CLAUDE_PROJECT_DIR" && git status',
+        "allowed",
+        "the project root stays inside after any earlier command",
+    ),
+    Row(
+        "directory change",
+        "ln -s / t && cd t && ls",
+        "allowed",
+        "a link with no gated command after it is not this check's",
     ),
     # The words that may stand in front of a cd without changing what it
     # does. Each is stepped over on its own, so each has a row: dropping one
@@ -3917,6 +4004,26 @@ CORPUS: tuple[Row, ...] = (
     ),
     Row(
         "directory change",
+        "prlimit --nofile=64 env -C /tmp git diff -- x .env",
+        "refused",
+        "prlimit runs env, and env -C starts git in /tmp; read only from git on, it is a plain git diff",
+        "env -C DIR",
+    ),
+    Row(
+        "directory change",
+        "prlimit --nofile=64 env -C /tmp `true` git diff -- x .env",
+        "refused",
+        "a backtick substitution between the wrapper and git does not end the wrapper's command",
+        "as a command of its own, and that command is refused here on its own",
+    ),
+    Row(
+        "directory change",
+        "echo `prlimit --nofile=64 env` -C /tmp git diff -- x .env",
+        "allowed",
+        "the wrapper's command ends at the backtick that closes its substitution; what follows is echo's arguments",
+    ),
+    Row(
+        "directory change",
         "unshare -w /tmp git diff -- x .env",
         "refused",
         "unshare -w starts git in /tmp, outside any repository",
@@ -3927,6 +4034,34 @@ CORPUS: tuple[Row, ...] = (
         "unshare --wd=/tmp git diff -- x .env",
         "refused",
         "--wd is the long spelling of unshare -w",
+        "unshare -w DIR",
+    ),
+    Row(
+        "directory change",
+        "unshare -R /tmp git diff -- x .env",
+        "refused",
+        "-R is the short form of --root, which starts git in /tmp",
+        "unshare -w DIR",
+    ),
+    Row(
+        "directory change",
+        "unshare -r --root=/tmp git diff -- x .env",
+        "refused",
+        "--root=DIR makes DIR the root and the starting directory, outside any repository",
+        "unshare -w DIR",
+    ),
+    Row(
+        "directory change",
+        "unshare -r --r=/tmp git diff -- x .env",
+        "refused",
+        "unshare takes any unique prefix of a long option, and --root is the only one starting with r",
+        "unshare -w DIR",
+    ),
+    Row(
+        "directory change",
+        "unshare --w=/tmp git diff -- x .env",
+        "refused",
+        "--wd is the only long option starting with w, so --w is --wd",
         "unshare -w DIR",
     ),
     Row(
@@ -4311,8 +4446,8 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "a gated command behind a program read as a command of its own",
-        'read_alone "${command_text}"',
-        "true",
+        '      read_alone "${command_text}"\n    fi\n  fi\n  # A wrapper behind the program',
+        '      true\n    fi\n  fi\n  # A wrapper behind the program',
         "setarch x86_64 gh pr view 1 --json number --jq env",
     ),
     (
@@ -4432,7 +4567,7 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         "reading the tail behind a program the wrapper walk does not step over",
         'env | exec | unset | export | declare | typeset | local | readonly)\n        check_settings_env_segment "${seg[@]:k}"',
         'env | exec | unset | export | declare | typeset | local | readonly)\n        true',
-        "flock /tmp/l env -i git log -p",
+        "flock /tmp/l unset GIT_CONFIG_COUNT",
     ),
     (
         "env -a taking its name as a value",
@@ -4504,7 +4639,7 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         "stepping over another wrapper's option values",
         'elif [[ "${word}" =~ ^[0-9.]+[smhd]?$ ]] || ((prev_opt)); then',
         "elif false; then",
-        "timeout -s KILL 5 /usr/bin/env -i git log -p",
+        "timeout -s KILL 5 let GIT_CONFIG_COUNT=0",
     ),
     (
         "reading a # that begins a token as a comment",
@@ -4588,10 +4723,31 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         ),
     ),
     (
-        "refusing unshare -w in front of git",
-        '    ((unshare)) && [[ "${w}" == -w* || "${w}" == --wd* ]] && moved=1',
-        "    :",
+        "refusing unshare -w and -R in front of git",
+        '      [[ "${w}" =~ ^-[A-Za-z]*[wR] ]] && moved=1',
+        "      :",
         "unshare -w /tmp git diff -- x .env",
+    ),
+    (
+        "refusing unshare --wd and --root, and their prefixes, in front of git",
+        (
+            '      ((${#opt} >= 3)) && [[ "${opt}" == --* ]] && '
+            '[[ --wd == "${opt}"* || --root == "${opt}"* ]] && moved=1'
+        ),
+        "      :",
+        "unshare -r --r=/tmp git diff -- x .env",
+    ),
+    (
+        "reading a relative cd target as leaving after a command that may make a link",
+        "  ((dir_changed)) && return 0\n",
+        "  :\n",
+        "ln -s / t && cd t && git diff -- x .env",
+    ),
+    (
+        "reading a wrapper behind a program this hook does not step over",
+        '    read_alone "${command_text}"\n  fi\n  # A command string, looked for only',
+        "  fi\n  # A command string, looked for only",
+        "prlimit --nofile=64 env -C /tmp git diff -- x .env",
     ),
     (
         "refusing find -execdir in front of git",

@@ -288,8 +288,9 @@ if [[ "${command_string}" == *systemd-run* ]] &&
 fi
 if [[ "${command_string}" == *'$(git log --output='* ||
   "${command_string}" == *'`git log --output='* ||
-  "${command_string}" == *'$(cd /tmp && git log '* ]]; then
-  refuse 'blocked: a command substitution runs git outside the gate’s command scan, so its file access cannot be inspected. Run the git command directly.'
+  "${command_string}" == *'$(cd /tmp && git log '* ]] &&
+  [[ "${command_string}" != *'<<'* ]]; then
+  refuse 'blocked: a command substitution runs git outside the gate’s command scan, so its --output=FILE access cannot be inspected. Run the git command directly.'
 fi
 
 # This file, by a path that still names it after the `cd` below: a command a

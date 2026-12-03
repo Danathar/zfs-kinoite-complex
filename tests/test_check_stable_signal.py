@@ -371,6 +371,43 @@ class EvaluateStableSignalGateTests(unittest.TestCase):
 
         self.assertIn("upstream inspect failed", str(context.exception))
 
+    def test_upstream_inspect_without_digest_raises_before_any_other_lookup(self) -> None:
+        # The upstream digest is what the gate compares against the label on
+        # `:latest`. An inspect that answers without one must stop the run, not
+        # compare an empty string, and must do so before `:latest`, OpenZFS or
+        # the shipped-commit lookups run on a decision that can no longer hold.
+        seen: list[str] = []
+
+        def inspect(image_ref: str, *, creds: str | None = None) -> dict:
+            del creds
+            seen.append(image_ref)
+            return {"Name": "quay.io/fedora-ostree-desktops/kinoite", "Digest": "", "Labels": {}}
+
+        with _patched_registry_inspect(inspect), patch(
+            "ci_tools.zfs_release.fetch_openzfs_releases",
+            side_effect=AssertionError("OpenZFS lookup after a missing digest"),
+        ), _patched_unshipped_check(shipped_commit=HEAD_SHA[:7]) as (find, fetch), self.assertRaises(
+            CiToolError
+        ) as context:
+            evaluate_stable_signal_gate(
+                image_org="danathar",
+                image_name="zfs-kinoite-complex",
+                stable_signal_image="quay.io/fedora-ostree-desktops/kinoite:44",
+                zfs_minor_version="2.4",
+                creds="actor:token",
+                repository="Danathar/zfs-kinoite-complex",
+                head_sha=HEAD_SHA,
+            )
+
+        self.assertEqual(
+            str(context.exception),
+            "Missing digest in skopeo inspect output for "
+            "docker://quay.io/fedora-ostree-desktops/kinoite:44",
+        )
+        self.assertEqual(seen, ["docker://quay.io/fedora-ostree-desktops/kinoite:44"])
+        find.assert_not_called()
+        fetch.assert_not_called()
+
 
 def _same_signal_inspect(image_ref: str, *, creds: str | None = None) -> dict:
     del creds

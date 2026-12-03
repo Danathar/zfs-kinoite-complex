@@ -104,8 +104,38 @@ class GitLsRemoteResolveTests(unittest.TestCase):
         self.assertEqual(self._resolve(output, "main"), self.BRANCH_SHA)
 
     def test_raises_when_no_resolvable_sha(self) -> None:
-        with self.assertRaises(CiToolError):
+        with self.assertRaises(CiToolError) as context:
             self._resolve("not-a-sha\trefs/heads/main\n", "main")
+        self.assertEqual(
+            str(context.exception),
+            "git ls-remote did not return a resolvable commit SHA for main "
+            "at https://example.invalid/repo.git",
+        )
+
+    def test_falls_back_to_first_sha_when_no_known_name_matches(self) -> None:
+        # A ref spelled as a pattern (`v2.4*`) lists names that are none of the
+        # forms the preference loop asks for. The first line's commit is the
+        # answer, and a blank line in the output is skipped, not misread.
+        output = (
+            "\n"
+            f"{self.BRANCH_SHA}\trefs/tags/v2.4.1\n"
+            f"{self.LIGHTWEIGHT_SHA}\trefs/tags/v2.4.2\n"
+        )
+        self.assertEqual(self._resolve(output, "v2.4*"), self.BRANCH_SHA)
+
+    def test_empty_repo_url_or_ref_refuses_before_running_git(self) -> None:
+        cases = (
+            ("", "main", "git_ls_remote_resolve requires a non-empty repo_url"),
+            ("https://example.invalid/repo.git", "", "git_ls_remote_resolve requires a non-empty ref"),
+        )
+        for repo_url, ref, message in cases:
+            with self.subTest(repo_url=repo_url, ref=ref):
+                with patch("ci_tools.common.run_cmd") as run_cmd_mock, self.assertRaises(
+                    CiToolError
+                ) as context:
+                    git_ls_remote_resolve(repo_url, ref)
+                self.assertEqual(str(context.exception), message)
+                run_cmd_mock.assert_not_called()
 
 
 class CommonTests(unittest.TestCase):

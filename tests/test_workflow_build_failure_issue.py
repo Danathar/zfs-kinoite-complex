@@ -94,11 +94,11 @@ class BuildFailureIssueTests(unittest.TestCase):
         # auto-issues.yml's convention: `Scheduled run failing:` and the workflow's name.
         self.title = f"Scheduled run failing: {build['name']}"
 
-    def run_step(self, step_name: str, issues: list[dict]) -> list[list]:
+    def run_step(self, step_name: str, issues: list[dict], run: dict = RUN) -> list[list]:
         self.assertIn(step_name, self.steps, f"no step named {step_name!r}; was it renamed?")
         step = self.steps[step_name]
         self.assertTrue(step["uses"].startswith("actions/github-script@"), step["uses"])
-        payload = {"script": step["with"]["script"], "run": RUN, "issues": issues}
+        payload = {"script": step["with"]["script"], "run": run, "issues": issues}
         result = subprocess.run(
             [NODE, "-e", HARNESS],
             input=json.dumps(payload),
@@ -140,6 +140,16 @@ class BuildFailureIssueTests(unittest.TestCase):
         calls = self.run_step(OPEN_STEP, [issue(7, self.title)])
         self.assertEqual(self.writes(calls), [("createComment", 7)])
         self.assertEqual(calls[0][1]["body"], self.failure_line())
+
+    def test_a_cancelled_build_opens_an_issue_that_says_what_cancelled_means(self) -> None:
+        calls = self.run_step(OPEN_STEP, [], run={**RUN, "conclusion": "cancelled"})
+        self.assertEqual(self.writes(calls), [("create", None)])
+        body = calls[0][1]["body"]
+        self.assertIn(f"ended with cancelled on {RUN['head_sha']}.", body)
+        self.assertIn("a run stopped at a job's time limit", body)
+        # A cancelled run may have been stopped during the akmods build, so the issue must not
+        # claim otherwise.
+        self.assertNotIn("is not the akmods build", body)
 
     def test_a_same_titled_issue_opened_by_someone_else_is_never_written_to(self) -> None:
         # The repository is public: anyone can open an issue with this title.

@@ -293,14 +293,14 @@ class AkmodsBuildAndPublishTests(unittest.TestCase):
             self.assertFalse(tmp.exists())
 
     def test_host_backed_tmpdir_unsets_tmpdir_when_it_was_unset(self) -> None:
-        with tempfile.TemporaryDirectory() as tempdir:
-            with (
-                patch.object(script, "BUILDAH_TMPDIR", Path(tempdir) / "akmods-tmp"),
-                patch.dict(script.os.environ, {}, clear=True),
-            ):
-                with script.host_backed_tmpdir():
-                    pass
-                self.assertNotIn("TMPDIR", script.os.environ)
+        with (
+            tempfile.TemporaryDirectory() as tempdir,
+            patch.object(script, "BUILDAH_TMPDIR", Path(tempdir) / "akmods-tmp"),
+            patch.dict(script.os.environ, {}, clear=True),
+        ):
+            with script.host_backed_tmpdir():
+                pass
+            self.assertNotIn("TMPDIR", script.os.environ)
 
     def test_host_backed_tmpdir_restores_tmpdir_and_cleans_up_on_error(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:

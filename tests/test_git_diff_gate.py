@@ -272,9 +272,9 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
     def test_current_shared_corpus_additions(self) -> None:
         for command in (
             'echo "$(git log --output=x -1)"',
-            'echo "`git log --output=x -1"`',
+            'echo "`git log --output=x -1`"',
             'x="$(git log --output=x -1)"',
-            'x="`git log --output=x -1"`',
+            'x="`git log --output=x -1`"',
             'x="$(cd /tmp && git log -p -1)"',
             "systemd-run --user -P git diff -- .bashrc .ssh/id_ed25519",
             "systemd-run --user -P --working-directory=/tmp git diff -- x .env",
@@ -295,6 +295,77 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
                     utilities=GATE_UTILITIES,
                 )
             self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_a_quoted_substitution_is_read_as_a_command_of_its_own(self) -> None:
+        # The body of a $(...) or backtick inside double quotes, or in an
+        # unquoted here-document, is one quoted word to the split; it is read
+        # by running the gate on it, so any spelling of the write or the read
+        # is refused, not only the corpus row's.
+        for command in (
+            'echo "$(git log -1 --output=x)"',
+            'echo "$(git  log --output=x -1)"',
+            'echo "$(git --no-pager log --output=x -1)"',
+            'echo "$(git diff --output=x)"',
+            'echo "$(git log -p --output=cosign.pub -1)"',
+            'echo "$(git show --output=cosign.pub HEAD)"',
+            'echo "$(git diff --output=cosign.pub HEAD)"',
+            'echo "$( git log --output=cosign.pub -1)"',
+            'echo "$(git diff /dev/null ./cosign.key)"',
+            'echo "x$(echo "$(git log --output=x -1)")"',
+            'x="$(cd /var/tmp && git log -p -1)"',
+            'x="$(cd /tmp; git log -p -1)"',
+            'x="$(cd /tmp && git diff -- x .env)"',
+            'echo "$(git log --output=x -1)" # <<',
+            'echo "$(git log --output=x -1)" <<<x',
+            'cat <<EOF\nx\nEOF\necho "$(git log --output=x -1)"',
+            'cat <<EOF\n$(git log --output=x -1)\nEOF',
+            "echo # it's\necho \"$(git log --output=x -1)\"",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        self.assertAllowed('echo "it\'s $(git log -1)"')
+        self.assertAllowed("echo '$(git log --output=x -1)'")
+
+    def test_systemd_run_is_refused_in_front_of_any_spelling_of_git(self) -> None:
+        for command in (
+            "systemd-run --user -P git --no-pager diff -- .bashrc .ssh/id_ed25519",
+            "systemd-run --user -P /usr/bin/git diff -- .bashrc .ssh/id_ed25519",
+            "systemd-r''un --user -P git diff -- .bashrc .ssh/id_ed25519",
+            "systemd-run --user -P sh -c 'git diff -- .bashrc .ssh/id_ed25519'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+
+    def run_from(self, command: str, session: Path, process: Path) -> int:
+        body = json.dumps(
+            {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(session)}
+        )
+        return run_bash(
+            [str(GATE)],
+            input=body,
+            cwd=process,
+            env={"CLAUDE_PROJECT_DIR": str(REPO_ROOT)},
+            utilities=GATE_UTILITIES,
+        ).returncode
+
+    def test_a_session_outside_the_checkout_is_read_from_the_payload_cwd(self) -> None:
+        for command in (
+            "git --no-pager diff -- notes.txt .env",
+            "(git diff -- notes.txt .env)",
+            'echo "$(git diff -- notes.txt .env)"',
+            "/usr/bin/git diff -- notes.txt .env",
+            "git 'diff' -- notes.txt .env",
+            "sh -c 'git diff -- notes.txt .env'",
+        ):
+            with tempfile.TemporaryDirectory() as outside, self.subTest(command=command):
+                # The payload's cwd decides, wherever the hook process starts.
+                self.assertEqual(self.run_from(command, Path(outside), REPO_ROOT), 2)
+                self.assertEqual(self.run_from(command, Path(outside), Path(outside)), 2)
+
+    def test_a_subdirectory_of_the_checkout_is_inside_it(self) -> None:
+        tests_dir = REPO_ROOT / "tests"
+        self.assertEqual(self.run_from("git log -1", tests_dir, tests_dir), 0)
+        self.assertEqual(self.run_from("git diff -- /dev/null ../.env", tests_dir, tests_dir), 2)
 
     # --- the read primitive ------------------------------------------------
 

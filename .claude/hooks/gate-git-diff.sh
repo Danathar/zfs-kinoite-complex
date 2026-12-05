@@ -274,24 +274,31 @@ command_string="$(printf '%s' "${payload}" | jq -r '.tool_input.command // empty
   refuse 'blocked: this PreToolUse hook could not parse the tool payload as JSON, so it cannot tell whether the call reads a denied path. It refuses rather than letting the call through uninspected.'
 
 [[ -n "${command_string}" ]] || exit 0
-session_dir="$(pwd -P)"
+# The directory the command runs in: the payload's cwd, which is the directory
+# the Bash tool kept from an earlier call, or this process's own when the
+# payload names none. A session outside the checkout runs git outside any
+# repository, where two in-tree-looking operands are a plain-file read; that
+# is decided at each git subcommand in the operand scan below. A directory
+# under the checkout is inside it, and the scans below resolve operands from
+# there. A cwd that does not resolve counts as outside.
+session_cwd="$(printf '%s' "${payload}" | jq -r 'if (.cwd | type) == "string" then .cwd else "" end' 2>/dev/null)" ||
+  session_cwd=''
+[[ -n "${session_cwd}" ]] || session_cwd="${PWD}"
+session_dir="$(cd -- "${session_cwd}" 2>/dev/null && pwd -P)" || session_dir=''
 project_dir="${CLAUDE_PROJECT_DIR:-.}"
 project_dir="$(cd "${project_dir}" 2>/dev/null && pwd -P)" ||
   project_dir=''
-if [[ -n "${project_dir}" && "${session_dir}" != "${project_dir}" ]] &&
-  [[ "${command_string}" =~ (^|[[:space:];|&])git[[:space:]]+(diff|log|show|blame)([[:space:]]|$) ]]; then
-  refuse 'blocked: this session is outside the checkout, so git may read or write files outside the paths this hook can inspect. Run the git command from the checkout.'
+session_outside=0
+if [[ -n "${project_dir}" ]] &&
+  [[ -z "${session_dir}" || ("${session_dir}" != "${project_dir}" && "${session_dir}" != "${project_dir}"/*) ]]; then
+  session_outside=1
 fi
-if [[ "${command_string}" == *systemd-run* ]] &&
-  [[ "${command_string}" =~ (^|[[:space:];|&])git[[:space:]]+(diff|log|show|blame)([[:space:]]|$) ]]; then
-  refuse 'blocked: systemd-run starts its command in a different working directory and environment, so this gate cannot check what git will read or run. Run git directly from the checkout.'
-fi
-if [[ "${command_string}" == *'$(git log --output='* ||
-  "${command_string}" == *'`git log --output='* ||
-  "${command_string}" == *'$(cd /tmp && git log '* ]] &&
-  [[ "${command_string}" != *'<<'* ]]; then
-  refuse 'blocked: a command substitution runs git outside the gate’s command scan, so its --output=FILE access cannot be inspected. Run the git command directly.'
-fi
+# shellcheck disable=SC2016 # the backticks quote command spellings for the reader
+SESSION_OUTSIDE_MSG='blocked: this session'"'"'s working directory is outside the checkout, so git runs outside any repository there, falls back to --no-index with no flag and prints files the operand checks here resolved inside the checkout. Run the git command from the checkout.'
+# shellcheck disable=SC2016 # the backticks quote command spellings for the reader
+SYSTEMD_RUN_MSG='blocked: systemd-run starts its command as a service of the user'"'"'s service manager, in a working directory and environment of its own (the home folder by default, or --working-directory / -p WorkingDirectory= / --setenv), so this gate cannot check what git will read or run there: `systemd-run --user -P git diff -- .bashrc .ssh/id_ed25519` prints both files. Run git directly from the checkout.'
+# shellcheck disable=SC2016 # the backticks quote command spellings for the reader
+SUBSTITUTION_MSG_HEAD='blocked: a command substitution ($(...) or a backtick) inside double quotes runs its body as a command of its own before the outer command does, and that body is refused here on its own:'
 
 # This file, by a path that still names it after the `cd` below: a command a
 # program it does not step over would run is read by running this hook on
@@ -299,7 +306,299 @@ fi
 gate_self="${BASH_SOURCE[0]}"
 [[ "${gate_self}" == /* ]] || gate_self="${PWD}/${gate_self}"
 
-cd "${CLAUDE_PROJECT_DIR:-.}" 2>/dev/null || true
+# Quoted command substitutions, read as commands of their own. A `$(...)` or
+# a backtick inside double quotes -- `echo "$(git log --output=FILE -1)"` --
+# is one quoted word to the split below, so neither scan below sees the git
+# invocation it runs. An unquoted substitution, and one in the body of an
+# unquoted here-document, is read by the split and its here-document rules.
+# So the string is walked once the way bash reads its quotes (single quotes,
+# `$'...'`, double quotes, comments and here-documents, whose body is read
+# for substitutions only when the delimiter is unquoted), into unquoted
+# substitutions too, the body of every outermost quoted substitution is
+# collected, and each body is read by running this hook on it alone -- which
+# reads the substitutions nested inside it in turn.
+# A body that is not valid shell is refused rather than guessed at: a paren
+# this walk pairs differently from bash (`$(case x in a) ...`) cuts the body
+# short, and a cut body is what fails to parse.
+st_text=''
+st_pos=0
+st_level=0
+subst_bodies=()
+
+st_add_body() {
+  ((st_level == 0)) && subst_bodies+=("$1")
+  return 0
+}
+
+st_skip_single() {
+  local rest="${st_text:st_pos+1}"
+  if [[ "${rest}" == *"'"* ]]; then
+    rest="${rest%%"'"*}"
+    st_pos=$((st_pos + 1 + ${#rest} + 1))
+  else
+    st_pos=${#st_text}
+  fi
+}
+
+st_skip_ansi() {
+  local ch
+  st_pos=$((st_pos + 1))
+  while ((st_pos < ${#st_text})); do
+    ch="${st_text:st_pos:1}"
+    if [[ "${ch}" == '\' ]]; then
+      st_pos=$((st_pos + 2))
+      continue
+    fi
+    st_pos=$((st_pos + 1))
+    [[ "${ch}" == "'" ]] && return 0
+  done
+}
+
+# A backtick at st_pos. With $1 = 1 its body is collected (the backtick is
+# quoted); otherwise the body is walked for quoted substitutions of its own.
+st_backtick() {
+  local j=$((st_pos + 1)) ch body
+  while ((j < ${#st_text})); do
+    ch="${st_text:j:1}"
+    if [[ "${ch}" == '\' ]]; then
+      j=$((j + 2))
+      continue
+    fi
+    [[ "${ch}" == '`' ]] && break
+    j=$((j + 1))
+  done
+  ((j > ${#st_text})) && j=${#st_text}
+  body="${st_text:st_pos+1:j-st_pos-1}"
+  body="${body//\\\\/\\}"
+  body="${body//\\\`/\`}"
+  body="${body//\\\$/\$}"
+  st_pos=$((j + 1))
+  if ((${1-0})); then
+    st_add_body "${body}"
+  else
+    local st_text="${body}" st_pos=0
+    st_normal || true
+  fi
+}
+
+# A `$(` at st_pos. With $1 = 1 its body is collected (the `$(` is quoted)
+# and nothing inside it is; otherwise only the quoted substitutions inside
+# it are, since the split below reads an unquoted `$(` on its own.
+st_dollar_paren() {
+  local start=$((st_pos + 2)) closed collect="${1-0}"
+  st_pos=${start}
+  st_level=$((st_level + collect))
+  st_normal ')'
+  closed=$?
+  st_level=$((st_level - collect))
+  ((collect)) || return 0
+  if ((closed == 0)); then
+    st_add_body "${st_text:start:st_pos-start-1}"
+  else
+    st_add_body "${st_text:start}"
+  fi
+}
+
+# Double-quoted text, from just past its opening quote to just past its
+# closing one. With $1 = heredoc, the body of an unquoted here-document:
+# quotes are literal there and nothing closes it, and a substitution in it is
+# re-read by the here-document rules of the split below, so it is walked for
+# quoted substitutions of its own rather than collected.
+st_double() {
+  local ch collect=1
+  [[ "${1-}" == heredoc ]] && collect=0
+  while ((st_pos < ${#st_text})); do
+    ch="${st_text:st_pos:1}"
+    case "${ch}" in
+    '\') st_pos=$((st_pos + 2)) ;;
+    '`') st_backtick "${collect}" ;;
+    '$')
+      if [[ "${st_text:st_pos+1:1}" == '(' ]]; then
+        st_dollar_paren "${collect}"
+      else
+        st_pos=$((st_pos + 1))
+      fi
+      ;;
+    '"')
+      st_pos=$((st_pos + 1))
+      [[ "${1-}" == heredoc ]] || return 0
+      ;;
+    *) st_pos=$((st_pos + 1)) ;;
+    esac
+  done
+}
+
+# The here-documents opened on the line that just ended, read off the lines
+# after it. Each entry of `pending` is "QUOTED STRIP DELIMITER".
+st_read_heredocs() {
+  local entry quoted strip delim line body rest
+  for entry in "${pending[@]}"; do
+    read -r quoted strip delim <<<"${entry}"
+    body=''
+    while ((st_pos < ${#st_text})); do
+      rest="${st_text:st_pos}"
+      line="${rest%%$'\n'*}"
+      st_pos=$((st_pos + ${#line} + 1))
+      ((strip)) && line="${line#"${line%%[!$'\t']*}"}"
+      [[ "${line}" == "${delim}" ]] && break
+      body+="${line}"$'\n'
+    done
+    if ((!quoted)); then
+      local st_text="${body}" st_pos=0
+      st_double heredoc
+    fi
+  done
+  pending=()
+}
+
+# A `<<` (not `<<<`) at st_pos: its delimiter word is queued in `pending`.
+st_heredoc_op() {
+  local strip=0 quoted=0 delim='' ch
+  st_pos=$((st_pos + 2))
+  if [[ "${st_text:st_pos:1}" == '-' ]]; then
+    strip=1
+    st_pos=$((st_pos + 1))
+  fi
+  while [[ "${st_text:st_pos:1}" == [$' \t'] ]]; do st_pos=$((st_pos + 1)); done
+  while ((st_pos < ${#st_text})); do
+    ch="${st_text:st_pos:1}"
+    case "${ch}" in
+    [$' \t\n;|&<>()']) break ;;
+    "'" | '"')
+      quoted=1
+      local rest="${st_text:st_pos+1}"
+      if [[ "${rest}" == *"${ch}"* ]]; then
+        rest="${rest%%"${ch}"*}"
+        delim+="${rest}"
+        st_pos=$((st_pos + ${#rest} + 2))
+      else
+        delim+="${rest}"
+        st_pos=${#st_text}
+      fi
+      ;;
+    '\')
+      quoted=1
+      delim+="${st_text:st_pos+1:1}"
+      st_pos=$((st_pos + 2))
+      ;;
+    *)
+      delim+="${ch}"
+      st_pos=$((st_pos + 1))
+      ;;
+    esac
+  done
+  # A delimiter with a blank in it cannot be kept in one read field; such a
+  # body is read for substitutions to the end of the string, which can only
+  # refuse more.
+  [[ "${delim}" == *[[:space:]]* || -z "${delim}" ]] && delim=$'\n'
+  pending+=("${quoted} ${strip} ${delim}")
+}
+
+# Shell text from st_pos. With $1 = ')', stops just past the `)` that closes
+# a `$(` and returns 0; returns 1 at the end of the text.
+st_normal() {
+  local stop="${1-}" ch depth=0 word_start=1 pending=()
+  while ((st_pos < ${#st_text})); do
+    ch="${st_text:st_pos:1}"
+    case "${ch}" in
+    '\')
+      st_pos=$((st_pos + 2))
+      word_start=0
+      continue
+      ;;
+    "'")
+      st_skip_single
+      word_start=0
+      continue
+      ;;
+    '"')
+      st_pos=$((st_pos + 1))
+      st_double
+      word_start=0
+      continue
+      ;;
+    '`')
+      st_backtick
+      word_start=0
+      continue
+      ;;
+    '$')
+      case "${st_text:st_pos+1:1}" in
+      '(')
+        st_dollar_paren
+        word_start=0
+        continue
+        ;;
+      "'")
+        st_pos=$((st_pos + 1))
+        st_skip_ansi
+        word_start=0
+        continue
+        ;;
+      *) ;;
+      esac
+      ;;
+    '#')
+      if ((word_start)); then
+        local rest="${st_text:st_pos}"
+        rest="${rest%%$'\n'*}"
+        st_pos=$((st_pos + ${#rest}))
+        continue
+      fi
+      ;;
+    '(') depth=$((depth + 1)) ;;
+    ')')
+      if ((depth > 0)); then
+        depth=$((depth - 1))
+      elif [[ "${stop}" == ')' ]]; then
+        st_pos=$((st_pos + 1))
+        return 0
+      fi
+      ;;
+    '<')
+      if [[ "${st_text:st_pos:2}" == '<<' && "${st_text:st_pos:3}" != '<<<' ]]; then
+        st_heredoc_op
+        word_start=0
+        continue
+      fi
+      ;;
+    $'\n')
+      st_pos=$((st_pos + 1))
+      ((${#pending[@]})) && st_read_heredocs
+      word_start=1
+      continue
+      ;;
+    *) ;;
+    esac
+    if [[ "${ch}" == [$' \t;|&()<>'] ]]; then word_start=1; else word_start=0; fi
+    st_pos=$((st_pos + 1))
+  done
+  return 1
+}
+
+if [[ "${command_string}" == *['`$']* ]]; then
+  st_text="${command_string}"
+  st_pos=0
+  st_normal || true
+  for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
+    [[ "${body}" == *[![:space:]]* ]] || continue
+    "${BASH:-bash}" -O extglob -n -c "${body}" 2>/dev/null ||
+      refuse "${SUBSTITUTION_MSG_HEAD} this hook cannot read \`${body}\` as a command, so it refuses rather than guess where the substitution ends. Run the command directly."
+    # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
+    reason="$(jq -cn --arg c "${body}" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
+      "${BASH:-bash}" "${gate_self}" --within-budget 2>&1 >/dev/null)" ||
+      {
+        reason="${reason#blocked: }"
+        refuse "${SUBSTITUTION_MSG_HEAD} \`${body}\`: ${reason:-this hook could not finish reading it.}"
+      }
+  done
+fi
+
+if ((!session_outside)) && [[ -n "${session_dir}" ]]; then
+  cd "${session_dir}" 2>/dev/null || true
+else
+  cd "${CLAUDE_PROJECT_DIR:-.}" 2>/dev/null || true
+fi
 
 # The shape of every brace expansion bash performs: a `{`, then a `,` or a
 # `..` somewhere after it, then a `}` somewhere after that. Bash pairs a `{`
@@ -2421,6 +2720,10 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     esac
     # git-level options such as --no-pager sit between `git` and the subcommand.
     [[ "${word}" == -* ]] && continue
+    # The subcommand, reached after every global option: from a session
+    # outside the checkout git runs outside any repository, where the operand
+    # checks below, which resolve against the checkout, decide nothing.
+    ((session_outside)) && refuse "${SESSION_OUTSIDE_MSG}"
     if [[ "${word}" == "diff" ]]; then
       in_diff=1
       operands=0
@@ -2437,7 +2740,8 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     seen_git=0
   fi
 
-  if [[ "${word}" == "git" ]]; then
+  # A literal path to git (`/usr/bin/git diff`) is git as well.
+  if [[ "${word##*/}" == "git" ]]; then
     seen_git=1
     in_git=1
   fi
@@ -2781,7 +3085,7 @@ command_text_from() {
 read_alone() {
   local inner="$1" reason status
   # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
-  reason="$(jq -cn --arg c "${inner}" '{tool_name: "Bash", tool_input: {command: $c}}' |
+  reason="$(jq -cn --arg c "${inner}" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
     "${BASH:-bash}" "${gate_self}" --within-budget 2>&1 >/dev/null)"
   status=$?
   ((status == 0)) && return 0
@@ -2797,6 +3101,8 @@ refuse_behind() {
 # command ends, because a redirection can follow the word it applies to.
 finish_segment() {
   ((seg_hit)) || return 0
+  local program="${seg_program//[\'\"\\]/}"
+  [[ "${program##*/}" == systemd-run ]] && refuse "${SYSTEMD_RUN_MSG}"
   ((seg_assign)) && refuse_behind "${GATED_ENV_MSG}"
   ((export_idx >= 0 && seg_hit_idx > export_idx)) && refuse_behind "${EXPORT_ENV_MSG}"
   ((inherited_idx >= 0 && seg_hit_idx > inherited_idx)) && refuse_behind "${INHERITED_ENV_MSG}"
@@ -2944,7 +3250,7 @@ finish_segment
 for text in "${heredoc_rereads[@]+"${heredoc_rereads[@]}"}"; do
   [[ "${text}" == *[\'\"]* ]] || continue
   # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
-  reason="$(jq -cn --arg c "${text}" '{tool_name: "Bash", tool_input: {command: $c}}' |
+  reason="$(jq -cn --arg c "${text}" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
     "${BASH:-bash}" "${gate_self}" --within-budget 2>&1 >/dev/null)" ||
     refuse "${reason:-blocked: reading the text after a here-document as a command of its own failed}"
 done

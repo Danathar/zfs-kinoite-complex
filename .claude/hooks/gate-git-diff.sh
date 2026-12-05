@@ -174,8 +174,8 @@
 #
 # What it still cannot see, stated rather than implied: a command such a
 # program takes from somewhere this hook cannot read -- a file, standard
-# input, a variable -- one that changes directory out of the repository
-# first, and anything a command reads or writes once it has started. A git argument built at runtime (`git diff $x $y`,
+# input, a variable -- and anything a command reads or writes once it has
+# started. A git argument built at runtime (`git diff $x $y`,
 # `$(...)`, a backtick, `$'\x74'`) is no longer waved through -- every `$` and
 # backtick in a word of a git invocation is refused, see `EXPAND_MSG` -- but
 # that is a refusal, not an inspection. `xargs` is the one runtime reader
@@ -296,7 +296,7 @@ fi
 # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
 SESSION_OUTSIDE_MSG='blocked: this session'"'"'s working directory is outside the checkout, so git runs outside any repository there, falls back to --no-index with no flag and prints files the operand checks here resolved inside the checkout. Run the git command from the checkout.'
 # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
-SYSTEMD_RUN_MSG='blocked: systemd-run starts its command as a service of the user'"'"'s service manager, in a working directory and environment of its own (the home folder by default, or --working-directory / -p WorkingDirectory= / --setenv), so this gate cannot check what git will read or run there: `systemd-run --user -P git diff -- .bashrc .ssh/id_ed25519` prints both files. Run git directly from the checkout.'
+SYSTEMD_RUN_MSG='blocked: systemd-run starts its command as a service of the user'"'"'s service manager, in a working directory and environment of its own (the home folder by default, or --working-directory / -p WorkingDirectory= / --setenv), so this gate cannot check what git or an allow-listed command will read, write or run there: `systemd-run --user -P git diff -- .bashrc .ssh/id_ed25519` prints both files. Run the command directly from the checkout.'
 # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
 SUBSTITUTION_MSG_HEAD='blocked: a command substitution ($(...) or a backtick) inside double quotes runs its body as a command of its own before the outer command does, and that body is refused here on its own:'
 

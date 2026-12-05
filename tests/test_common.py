@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ci_tools.common import (
     COSIGN_TIMEOUT,
@@ -27,6 +27,7 @@ from ci_tools.common import (
     REGISTRY_TRANSFER_TIMEOUT,
     CiToolError,
     cosign_verify,
+    extract_fedora_version,
     git_ls_remote_resolve,
     is_missing_image_error,
     is_registry_permission_error,
@@ -34,6 +35,7 @@ from ci_tools.common import (
     registry_auth_file,
     registry_creds_from_env,
     registry_host,
+    require_env_or_default,
     run_cmd,
     run_cmd_with_retries,
     run_json_cmd,
@@ -493,6 +495,106 @@ class CommonTests(unittest.TestCase):
             )
 
 
+class GithubFileDelimiterTests(unittest.TestCase):
+    """
+    The heredoc delimiter that fences each value in GITHUB_OUTPUT/GITHUB_ENV.
+
+    A value that contains its own delimiter line would end the heredoc early,
+    and whatever followed would be read as further `NAME=value` lines: an
+    image tag or branch name could then set an output or environment variable
+    of its own choosing. The writer draws a fresh delimiter until the value
+    no longer contains it. These tests force the first draw to collide.
+    """
+
+    COLLIDING = "a" * 32
+    FRESH = "b" * 32
+
+    def _write_with_collision(self, writer, env_name: str, key: str) -> tuple[str, Path]:
+        injected = f"tag\nEOF_{self.COLLIDING}\nINJECTED=1"
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        target = Path(temp_dir.name) / "file"
+        draws = [Mock(hex=self.COLLIDING), Mock(hex=self.FRESH)]
+        with (
+            patch.dict(os.environ, {env_name: str(target)}, clear=False),
+            patch("ci_tools.common.uuid.uuid4", side_effect=draws) as uuid4,
+        ):
+            writer({key: injected})
+        self.assertEqual(uuid4.call_count, 2)
+        return injected, target
+
+    def test_output_value_containing_the_delimiter_gets_a_fresh_one(self) -> None:
+        injected, target = self._write_with_collision(write_github_outputs, "GITHUB_OUTPUT", "tag")
+        self.assertEqual(
+            target.read_text(encoding="utf-8"),
+            f"tag<<EOF_{self.FRESH}\n{injected}\nEOF_{self.FRESH}\n",
+        )
+        self.assertEqual(parse_github_file(target), {"tag": injected})
+
+    def test_env_value_containing_the_delimiter_gets_a_fresh_one(self) -> None:
+        injected, target = self._write_with_collision(write_github_env, "GITHUB_ENV", "TAG")
+        self.assertEqual(
+            target.read_text(encoding="utf-8"),
+            f"TAG<<EOF_{self.FRESH}\n{injected}\nEOF_{self.FRESH}\n",
+        )
+        self.assertEqual(parse_github_file(target), {"TAG": injected})
+
+
+class RepoDefaultsRefusalTests(unittest.TestCase):
+    """A setting missing from both the environment and ci/defaults.json stops the command."""
+
+    def test_missing_defaults_file_is_refused(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        missing = Path(temp_dir.name) / "defaults.json"
+        with (
+            patch("ci_tools.common.REPO_DEFAULTS_FILE", missing),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("ZKC_TEST_UNSET_SETTING", None)
+            with self.assertRaisesRegex(CiToolError, r"^Missing repository defaults file: "):
+                require_env_or_default("ZKC_TEST_UNSET_SETTING")
+
+    def test_setting_in_neither_env_nor_defaults_is_refused(self) -> None:
+        for env in ({}, {"ZKC_TEST_UNSET_SETTING": ""}):
+            with (
+                self.subTest(env=env),
+                patch("ci_tools.common.load_repo_defaults", return_value={"OTHER": "x"}),
+                patch.dict(os.environ, env, clear=False),
+            ):
+                if not env:
+                    os.environ.pop("ZKC_TEST_UNSET_SETTING", None)
+                with self.assertRaisesRegex(
+                    CiToolError,
+                    r"^Missing required environment variable: ZKC_TEST_UNSET_SETTING ",
+                ):
+                    require_env_or_default("ZKC_TEST_UNSET_SETTING")
+
+    def test_empty_default_is_refused_not_returned(self) -> None:
+        with (
+            patch(
+                "ci_tools.common.load_repo_defaults",
+                return_value={"ZKC_TEST_UNSET_SETTING": ""},
+            ),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("ZKC_TEST_UNSET_SETTING", None)
+            with self.assertRaises(CiToolError):
+                require_env_or_default("ZKC_TEST_UNSET_SETTING")
+
+
+class ExtractFedoraVersionTests(unittest.TestCase):
+    def test_reads_the_fedora_release_off_a_kernel_release(self) -> None:
+        self.assertEqual(extract_fedora_version("6.18.12-200.fc43.x86_64"), "43")
+
+    def test_kernel_release_without_a_fedora_tag_is_refused(self) -> None:
+        for release in ("6.18.12-200.el10.x86_64", "", "not-a-kernel"):
+            with self.subTest(release=release), self.assertRaisesRegex(
+                CiToolError, r"^Failed to extract Fedora version from kernel release "
+            ):
+                extract_fedora_version(release)
+
+
 class RegistryAuthDirTests(unittest.TestCase):
     """
     The file that replaced the credential flags.
@@ -566,6 +668,8 @@ class RegistryAuthDirTests(unittest.TestCase):
             "containers-storage:localhost/image:tag": "",
             # A short reference is a Docker Hub namespace, not a hostname.
             "library/fedora:43": "https://index.docker.io/v1/",
+            # A bare name with no slash at all is a Docker Hub image too.
+            "fedora:43": "https://index.docker.io/v1/",
         }
         for image_ref, expected in cases.items():
             with self.subTest(image_ref=image_ref):

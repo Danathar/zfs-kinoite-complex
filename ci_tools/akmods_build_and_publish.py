@@ -9,8 +9,11 @@ Goal: Publish the akmods cache image consumed by later build steps.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
+from collections.abc import Iterator
 from pathlib import Path
 
 from ci_tools.common import (
@@ -28,6 +31,37 @@ AKMODS_WORKTREE = Path("/tmp/akmods")
 # this workflow uses, and `pin_akmods_cache` checks the amd64 child of the
 # pushed manifest list against the ID recorded here.
 BUILT_IMAGE_ARCH = "x86_64"
+
+# Where buildah keeps its scratch files during the akmods podman commands.
+# In the job container `/tmp` and `/var/tmp` sit on the container's own overlay
+# filesystem. The pinned devcontainer's buildah mounts an overlay over the build
+# context with its upper and work dirs under TMPDIR (default `/var/tmp`), and
+# the kernel refuses an overlay whose upper dir is on another overlay ("mount
+# overlay ... invalid argument", #702). build.yml bind-mounts
+# `/var/lib/containers` from the host, so a directory under it is host-backed.
+BUILDAH_TMPDIR = Path("/var/lib/containers/akmods-tmp")
+
+
+@contextlib.contextmanager
+def host_backed_tmpdir() -> Iterator[Path]:
+    """
+    Point TMPDIR at `BUILDAH_TMPDIR` for the commands run inside the block.
+
+    The directory is created first and removed afterwards, and the previous
+    TMPDIR is put back, so nothing outside the block sees the change. The build
+    context (`/tmp/akmods`) is not moved.
+    """
+    BUILDAH_TMPDIR.mkdir(parents=True, exist_ok=True)
+    previous = os.environ.get("TMPDIR")
+    os.environ["TMPDIR"] = str(BUILDAH_TMPDIR)
+    try:
+        yield BUILDAH_TMPDIR
+    finally:
+        if previous is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = previous
+        shutil.rmtree(BUILDAH_TMPDIR, ignore_errors=True)
 
 
 def kernel_name_for_flavor(kernel_flavor: str) -> str:
@@ -183,9 +217,10 @@ def main() -> None:
         "Building akmods only for the supported primary kernel. "
         "Recovery from a bad image is handled by image rollback."
     )
-    run_cmd(["just", "login"], cwd=str(AKMODS_WORKTREE), capture_output=False)
-    build_and_push_kernel_release(kernel_release)
-    run_cmd(["just", "manifest"], cwd=str(AKMODS_WORKTREE), capture_output=False)
+    with host_backed_tmpdir():
+        run_cmd(["just", "login"], cwd=str(AKMODS_WORKTREE), capture_output=False)
+        build_and_push_kernel_release(kernel_release)
+        run_cmd(["just", "manifest"], cwd=str(AKMODS_WORKTREE), capture_output=False)
 
 
 if __name__ == "__main__":

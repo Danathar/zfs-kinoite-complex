@@ -367,6 +367,16 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             f'cat <<"EOF"\nx\nEOF\necho {write}',
             # an unquoted backtick, and an unquoted here-document's body, are
             # walked for quoted substitutions of their own
+            # a here-string is not a here-document: no later line is its body
+            f"cat <<<'x'\necho {write}",
+            f"cat <<<x\necho {write}",
+            'cat <<<x\necho "$(git diff /dev/null ./cosign.key)"',
+            'grep x <<<"$v"\necho "$(git diff /dev/null ./cosign.key)"',
+            # a delimiter with a blank in it ends its body at its own line
+            f"cat <<'E F'\n\n'\nE F\necho {write}",
+            # `$$` is the process id: the quote after it is a plain one
+            f"echo $$'\\' {write} ''",
+            f'echo "$$" {write}',
             f"echo `{write}`",
             'cat <<EOF\n`echo "$(case x in a) echo;; esac)"`\nEOF',
             # a body the walk cut short is refused, not guessed at
@@ -394,9 +404,25 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             "systemd-run --user -P /usr/bin/git diff -- .bashrc .ssh/id_ed25519",
             "systemd-r''un --user -P git diff -- .bashrc .ssh/id_ed25519",
             "systemd-run --user -P sh -c 'git diff -- .bashrc .ssh/id_ed25519'",
+            # behind a wrapper that takes an argument, or one not listed
+            "timeout 5 systemd-run --user -P git diff -- x .env",
+            "setsid systemd-run --user -P git diff -- x .env",
+            "stdbuf -o0 systemd-run --user -P git diff -- x .env",
+            "setarch x86_64 systemd-run --user -P git diff -- .bashrc .ssh/id_ed25519",
+            "strace -o log systemd-run --user -P git diff -- .bashrc .ssh/id_ed25519",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.run_gate(command).returncode, 2, command)
+
+    def test_an_assignment_earlier_in_the_string_reaches_a_quoted_substitution(
+        self,
+    ) -> None:
+        for command in (
+            'export GIT_EXTERNAL_DIFF=./x; echo "$(git diff HEAD)"',
+            'HOME=planted; echo "$(git diff HEAD)"',
+        ):
+            with self.subTest(command=command):
+                self.assertSubstitutionRefused(command)
 
     def run_from(self, command: str, session: Path, process: Path) -> int:
         body = json.dumps(

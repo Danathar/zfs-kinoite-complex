@@ -413,7 +413,9 @@ st_double() {
     '\') st_pos=$((st_pos + 2)) ;;
     '`') st_backtick "${collect}" ;;
     '$')
-      if [[ "${st_text:st_pos+1:1}" == '(' ]]; then
+      if [[ "${st_text:st_pos+1:1}" == '$' ]]; then
+        st_pos=$((st_pos + 2))
+      elif [[ "${st_text:st_pos+1:1}" == '(' ]]; then
         st_dollar_paren "${collect}"
       else
         st_pos=$((st_pos + 1))
@@ -433,7 +435,10 @@ st_double() {
 st_read_heredocs() {
   local entry quoted strip delim line body rest
   for entry in "${pending[@]}"; do
-    read -r quoted strip delim <<<"${entry}"
+    quoted="${entry%%' '*}"
+    entry="${entry#*' '}"
+    strip="${entry%%' '*}"
+    delim="${entry#*' '}"
     body=''
     while ((st_pos < ${#st_text})); do
       rest="${st_text:st_pos}"
@@ -487,10 +492,10 @@ st_heredoc_op() {
       ;;
     esac
   done
-  # A delimiter with a blank in it cannot be kept in one read field; such a
-  # body is read for substitutions to the end of the string, which can only
-  # refuse more.
-  [[ "${delim}" == *[[:space:]]* || -z "${delim}" ]] && delim=$'\n'
+  # The delimiter is kept whole, blanks and all, as the text after the second
+  # space of the entry: bash ends the body at the first line equal to it (an
+  # empty one at the first empty line), and a delimiter holding a newline
+  # matches no line, so its body runs to the end of the string.
   pending+=("${quoted} ${strip} ${delim}")
 }
 
@@ -524,6 +529,13 @@ st_normal() {
       ;;
     '$')
       case "${st_text:st_pos+1:1}" in
+      '$')
+        # `$$` is the shell's process id: the character after it is read on
+        # its own (`$$'x'` is the pid then a plain single-quoted word).
+        st_pos=$((st_pos + 2))
+        word_start=0
+        continue
+        ;;
       '(')
         st_dollar_paren
         word_start=0
@@ -556,7 +568,14 @@ st_normal() {
       fi
       ;;
     '<')
-      if [[ "${st_text:st_pos:2}" == '<<' && "${st_text:st_pos:3}" != '<<<' ]]; then
+      # A here-string `<<<` is consumed whole, so its second `<` is never
+      # taken for the start of a here-document.
+      if [[ "${st_text:st_pos:3}" == '<<<' ]]; then
+        st_pos=$((st_pos + 3))
+        word_start=1
+        continue
+      fi
+      if [[ "${st_text:st_pos:2}" == '<<' ]]; then
         st_heredoc_op
         # The delimiter word ends at a blank, an operator or a newline, and
         # that character sets word_start itself, so it is left as it is.
@@ -594,6 +613,15 @@ if [[ "${command_string}" == *['`$']* ]]; then
       }
   done
 fi
+
+# A quoted substitution body read again behind $1, a statement that arms the
+# export or inherited-variable rule; refused with $3 when that reading is.
+read_body_armed() {
+  jq -cn --arg c "$1; $2" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
+    "${BASH:-bash}" "${gate_self}" --within-budget >/dev/null 2>&1 ||
+    refuse "${SUBSTITUTION_MSG_HEAD} \`$2\`, behind an assignment this string makes earlier or later: ${3#blocked: }"
+  return 0
+}
 
 if ((!session_outside)) && [[ -n "${session_dir}" ]]; then
   cd "${session_dir}" 2>/dev/null || true
@@ -1937,6 +1965,18 @@ check_gated_command
 # command it arms, and only then does it reach it.
 ((export_idx >= 0 && gate_idx > export_idx)) && refuse "${EXPORT_ENV_MSG}"
 ((inherited_idx >= 0 && gate_idx > inherited_idx)) && refuse "${INHERITED_ENV_MSG}"
+# A quoted substitution's body was read alone above, without the exports and
+# assignments of the string around it, and the scan here never sees its git:
+# `export GIT_EXTERNAL_DIFF=./x; echo "$(git diff HEAD)"`. When this string
+# arms either one anywhere, each body is read again behind an armed
+# statement of the same kind, which refuses it when it runs a gated command
+# or git. An export written after the substitution is refused too, the
+# over-refusing direction.
+for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
+  [[ "${body}" == *[![:space:]]* ]] || continue
+  ((export_idx >= 0)) && read_body_armed 'export GATE_ARMED=1' "${body}" "${EXPORT_ENV_MSG}"
+  ((inherited_idx >= 0)) && read_body_armed 'HOME=.' "${body}" "${INHERITED_ENV_MSG}"
+done
 
 # Whether a word (`NAME` or `NAME=value`, quotes already removed) names one of
 # the variables .claude/settings.json uses to set safe.bareRepository=explicit.
@@ -3102,8 +3142,7 @@ refuse_behind() {
 # command ends, because a redirection can follow the word it applies to.
 finish_segment() {
   ((seg_hit)) || return 0
-  local program="${seg_program//[\'\"\\]/}"
-  [[ "${program##*/}" == systemd-run ]] && refuse "${SYSTEMD_RUN_MSG}"
+  ((seg_sdrun_idx >= 0 && seg_sdrun_idx <= seg_hit_idx)) && refuse "${SYSTEMD_RUN_MSG}"
   ((seg_assign)) && refuse_behind "${GATED_ENV_MSG}"
   ((export_idx >= 0 && seg_hit_idx > export_idx)) && refuse_behind "${EXPORT_ENV_MSG}"
   ((inherited_idx >= 0 && seg_hit_idx > inherited_idx)) && refuse_behind "${INHERITED_ENV_MSG}"
@@ -3124,6 +3163,7 @@ reset_segment() {
   seg_git=0    # and that command is git
   seg_writes=0 # a redirection of this command opens a path for writing
   seg_reads=0  # or puts a file on stdin
+  seg_sdrun_idx=-1 # the first word naming systemd-run, behind any wrapper
   seg_program=''
 }
 
@@ -3145,13 +3185,13 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       opens=b
     fi
     if [[ -n "${opens}" ]]; then
-      seg_stack+=("${opens} ${seg_named} ${seg_reading} ${seg_assign} ${seg_hit} ${seg_hit_idx} ${seg_git} ${seg_writes} ${seg_reads} ${seg_program}")
+      seg_stack+=("${opens} ${seg_named} ${seg_reading} ${seg_assign} ${seg_hit} ${seg_hit_idx} ${seg_git} ${seg_writes} ${seg_reads} ${seg_sdrun_idx} ${seg_program}")
       reset_segment
       continue
     fi
     finish_segment
     if [[ (-n "${top}") && ("${word}" == '$)' && "${top}" == s || "${word}" == ')' && "${top}" == p || "${word}" == '`' && "${top}" == b) ]]; then
-      read -r _ seg_named seg_reading seg_assign seg_hit seg_hit_idx seg_git seg_writes seg_reads seg_program <<<"${seg_stack[-1]}"
+      read -r _ seg_named seg_reading seg_assign seg_hit seg_hit_idx seg_git seg_writes seg_reads seg_sdrun_idx seg_program <<<"${seg_stack[-1]}"
       unset 'seg_stack[-1]'
       continue
     fi
@@ -3165,6 +3205,14 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     ;;
   *) ;;
   esac
+  # systemd-run as any word of the command, quotes and backslashes removed:
+  # behind a wrapper that takes an argument of its own (`timeout 5`,
+  # `strace -o log`) or one is_wrapper does not list (`setsid`), it is not
+  # the program, and the git it starts still runs as a service elsewhere.
+  if ((seg_sdrun_idx < 0)); then
+    typed="${raw_words[idx]//[\'\"\\]/}"
+    [[ "${typed##*/}" == systemd-run ]] && seg_sdrun_idx=${idx}
+  fi
   if ((!seg_named)); then
     if ((${command_names[idx]:-0} == 0)); then
       ((${name_assignments[idx]:-0})) && seg_assign=1

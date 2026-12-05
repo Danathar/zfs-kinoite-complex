@@ -326,6 +326,68 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
         self.assertAllowed('echo "it\'s $(git log -1)"')
         self.assertAllowed("echo '$(git log --output=x -1)'")
 
+    def assertSubstitutionRefused(self, command: str) -> None:
+        result = self.run_gate(command)
+        self.assertEqual(result.returncode, 2, f"{command!r} was not refused")
+        self.assertIn(
+            "inside double quotes runs its body as a command of its own",
+            result.stderr,
+            f"{command!r} was refused for another reason: {result.stderr!r}",
+        )
+
+    def test_the_substitution_walk_reads_quotes_comments_and_heredocs_as_bash_does(
+        self,
+    ) -> None:
+        # Each command hides a quoted `$(git log --output=x -1)` behind one
+        # piece of shell the walk must read the way bash does: a misread
+        # quote, comment or here-document turns that substitution into
+        # unquoted or commented text, which neither scan reads as git.
+        write = '"$(git log --output=x -1)"'
+        for command in (
+            write,  # the walk starts at the first character
+            f"echo 'x' {write}",  # a closed single quote
+            f"echo $'\\'' {write}",  # a backslash inside $'...'
+            f"echo $'a\"c' {write}",  # $'...' ends at its own quote only
+            # a word ends a `#` comment's chance after each kind of token
+            f"echo \\x# {write}",
+            f"echo 'a'# {write}",
+            f'echo "a"# {write}',
+            f"echo `true`# {write}",
+            f"echo $(true)# {write}",
+            f"echo $'a'# {write}",
+            f"echo a# {write}",
+            # and a `#` that does start a word starts a comment
+            f'# x "\necho {write}',
+            f'echo a\n# "\necho {write}',
+            # here-documents end at their delimiter line, read as bash reads it
+            f'cat <<EOF\nx\nit"s\nEOF\necho {write}',
+            f'cat <<EOF\n\tEOF\n"\nEOF\necho {write}',
+            f"cat <<-EOF\n\tEOF\necho {write}",
+            f"cat <<'EOF'\nx\nEOF\necho {write}",
+            f'cat <<"EOF"\nx\nEOF\necho {write}',
+            # an unquoted backtick, and an unquoted here-document's body, are
+            # walked for quoted substitutions of their own
+            f"echo `{write}`",
+            'cat <<EOF\n`echo "$(case x in a) echo;; esac)"`\nEOF',
+            # a body the walk cut short is refused, not guessed at
+            'echo "$(case x in a) echo;; esac)"',
+        ):
+            with self.subTest(command=command):
+                self.assertSubstitutionRefused(command)
+        # From outside the checkout every git subcommand is refused, not only
+        # one whose operands look like a read.
+        with tempfile.TemporaryDirectory() as outside:
+            self.assertEqual(self.run_from("git log -1", Path(outside), REPO_ROOT), 2)
+        for command in (
+            'echo "`git log -1`"',  # a quoted backtick closes at its backtick
+            "echo \"a\" '$(' x",  # double quotes close at their quote
+            # a quoted here-document's body is text, not commands
+            f"cat <<'EOF'\nx $(echo {write})\nEOF",
+            f"cat <<\\EOF\nx $(echo {write})\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_systemd_run_is_refused_in_front_of_any_spelling_of_git(self) -> None:
         for command in (
             "systemd-run --user -P git --no-pager diff -- .bashrc .ssh/id_ed25519",

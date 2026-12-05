@@ -320,8 +320,8 @@ gate_self="${BASH_SOURCE[0]}"
 # A body that is not valid shell is refused rather than guessed at: a paren
 # this walk pairs differently from bash (`$(case x in a) ...`) cuts the body
 # short, and a cut body is what fails to parse.
+# st_pos is set where the walk starts, below.
 st_text=''
-st_pos=0
 st_level=0
 subst_bodies=()
 
@@ -558,7 +558,8 @@ st_normal() {
     '<')
       if [[ "${st_text:st_pos:2}" == '<<' && "${st_text:st_pos:3}" != '<<<' ]]; then
         st_heredoc_op
-        word_start=0
+        # The delimiter word ends at a blank, an operator or a newline, and
+        # that character sets word_start itself, so it is left as it is.
         continue
       fi
       ;;

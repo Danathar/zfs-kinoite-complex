@@ -177,6 +177,9 @@ class RunCommandTests(unittest.TestCase):
             run_command(python_c(only_stdout))
         self.assertTrue(str(raised.exception).endswith("\nto-stdout"), str(raised.exception))
 
+    def test_uncaptured_output_returns_an_empty_string(self) -> None:
+        self.assertEqual(run_command(python_c("pass"), capture_output=False), "")
+
     def test_env_is_added_to_the_inherited_environment(self) -> None:
         # cosign needs PATH, HOME and the registry login from the job's own
         # environment as well as the key, so `env` extends os.environ, and wins

@@ -470,6 +470,16 @@ class ReportZfsLineMoveTests(unittest.TestCase):
         self.assertIn("zpool upgrade", written)
         self.assertIn("will not import on the previous image", written)
 
+    def test_without_a_step_summary_the_move_is_still_printed(self) -> None:
+        out = io.StringIO()
+        with (
+            patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}),
+            redirect_stdout(out),
+        ):
+            report_zfs_line_move(candidate_labels={ZFS: "2.5.1"}, latest_labels={ZFS: "2.4.4"})
+
+        self.assertIn("OpenZFS moved from 2.4 to 2.5", out.getvalue())
+
     def test_nothing_is_reported_without_a_line_move(self) -> None:
         for candidate, latest in (
             ("2.4.5", {ZFS: "2.4.4"}),

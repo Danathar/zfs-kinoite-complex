@@ -107,8 +107,21 @@ comment-only and whatever the indentation, quoting or flow-mapping spelling, an 
 `production-signing`), the word `inherit` (`secrets: inherit`), and a reusable workflow from another
 repository (`owner/repo/.github/workflows/`; a local `./.github/workflows/x.yml` is fine). No
 environment, no `inherit`, no remote reusable workflow outside `build.yml`. It also refuses any use of
-the `secrets` context other than `secrets.NAME` (`secrets['SIGNING_SECRET']`, `toJSON(secrets)`).
+the `secrets` context other than `secrets.NAME` (`secrets['SIGNING_SECRET']`, `toJSON(secrets)`;
+`needs.a.outputs.secrets` is an output, not the context), and the words `production-signing`,
+`cosign_private_key` and `signing_secret` in any case. The `secrets` rule covers every file,
+`build.yml` and the composite actions included, so the secret inventory and the `secrets.NAME`
+checks above cannot be bypassed by a spelling they do not read; `build.yml` itself uses only
+`secrets.SIGNING_SECRET` and `secrets.SIGNING_SECRET != ''`.
 A trailing comment is not stripped, so `foo  # environment: x` is refused too: reword it.
+Those checks read text, and YAML can spell a word so that no line holds it: a double-quoted escape
+(`"\x65nvironment"`), an explicit `? environment` key, an alias used as a key, or a double-quoted
+line continuation. So the guard also loads each file with PyYAML and holds the decoded keys and
+values to the same rules: outside `build.yml`, no `environment` key, no `inherit`, no remote
+reusable workflow and none of `production-signing`, `cosign_private_key` and `signing_secret` in
+any case (so `${{ secrets.SIGNING\x5fSECRET }}` in a double-quoted string is refused); in every
+file, `build.yml` included, no `secrets` other than `secrets.NAME`. Without PyYAML that check fails
+rather than skips.
 
 Some labels also have a description that calls them an **approval to auto-merge
 on green CI**. As of this writing, every label whose description says so:

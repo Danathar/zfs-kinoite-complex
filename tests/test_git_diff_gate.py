@@ -269,24 +269,12 @@ class GateRunner:
 class GateBehaviourTests(GateRunner, unittest.TestCase):
     """Run the hook. Each case is a command line and the exit code it must produce."""
 
-    def test_current_shared_corpus_additions(self) -> None:
-        for command in (
-            'echo "$(git log --output=x -1)"',
-            'echo "`git log --output=x -1`"',
-            'x="$(git log --output=x -1)"',
-            'x="`git log --output=x -1`"',
-            'x="$(cd /tmp && git log -p -1)"',
-            "systemd-run --user -P git diff -- .bashrc .ssh/id_ed25519",
-            "systemd-run --user -P --working-directory=/tmp git diff -- x .env",
-            "systemd-run --user -P -p WorkingDirectory=/tmp git diff -- x .env",
-            "systemd-run --user -P --setenv=HOME=/tmp git diff",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(self.run_gate(command).returncode, 2, command)
-        self.assertAllowed('echo "$(git log -1)"')
-        self.assertAllowed('x="$(git log -1)"')
+    def test_a_payload_without_a_cwd_is_read_from_the_hook_process_directory(
+        self,
+    ) -> None:
+        # A payload with no cwd falls back to the directory the hook runs in.
         for command in ("git diff -- notes.txt .env", "git diff -- notes.txt README.md"):
-            with tempfile.TemporaryDirectory() as outside:
+            with tempfile.TemporaryDirectory() as outside, self.subTest(command=command):
                 result = run_bash(
                     [str(GATE)],
                     input=payload(command),
@@ -294,13 +282,14 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
                     env={"CLAUDE_PROJECT_DIR": str(REPO_ROOT)},
                     utilities=GATE_UTILITIES,
                 )
-            self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.returncode, 2, result.stderr)
 
     def test_a_quoted_substitution_is_read_as_a_command_of_its_own(self) -> None:
-        # The body of a $(...) or backtick inside double quotes, or in an
-        # unquoted here-document, is one quoted word to the split; it is read
-        # by running the gate on it, so any spelling of the write or the read
-        # is refused, not only the corpus row's.
+        # The body of a $(...) or backtick inside double quotes is one quoted
+        # word to the split; it is read by running the gate on it, so any
+        # spelling of the write or the read is refused, not only the corpus
+        # row's. A substitution in an unquoted here-document body is read by
+        # the split itself.
         for command in (
             'echo "$(git log -1 --output=x)"',
             'echo "$(git  log --output=x -1)"',
@@ -365,11 +354,12 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             f"cat <<-EOF\n\tEOF\necho {write}",
             f"cat <<'EOF'\nx\nEOF\necho {write}",
             f'cat <<"EOF"\nx\nEOF\necho {write}',
-            # an unquoted backtick, and an unquoted here-document's body, are
-            # walked for quoted substitutions of their own
             # a here-string is not a here-document: no later line is its body
             f"cat <<<'x'\necho {write}",
             f"cat <<<x\necho {write}",
+            # bash reads a `#` right after `<<<` as a comment, as it does
+            # after any operator (and then fails on the missing word)
+            f'cat <<<# "\necho {write}',
             'cat <<<x\necho "$(git diff /dev/null ./cosign.key)"',
             'grep x <<<"$v"\necho "$(git diff /dev/null ./cosign.key)"',
             # a delimiter with a blank in it ends its body at its own line
@@ -377,6 +367,10 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             # `$$` is the process id: the quote after it is a plain one
             f"echo $$'\\' {write} ''",
             f'echo "$$" {write}',
+            # and a `#` after it is part of the word, not a comment
+            'echo $$#"$(git diff /dev/null ./cosign.key)"',
+            # an unquoted backtick, and an unquoted here-document's body, are
+            # walked for quoted substitutions of their own
             f"echo `{write}`",
             'cat <<EOF\n`echo "$(case x in a) echo;; esac)"`\nEOF',
             # a body the walk cut short is refused, not guessed at
@@ -384,10 +378,6 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertSubstitutionRefused(command)
-        # From outside the checkout every git subcommand is refused, not only
-        # one whose operands look like a read.
-        with tempfile.TemporaryDirectory() as outside:
-            self.assertEqual(self.run_from("git log -1", Path(outside), REPO_ROOT), 2)
         for command in (
             'echo "`git log -1`"',  # a quoted backtick closes at its backtick
             "echo \"a\" '$(' x",  # double quotes close at their quote
@@ -449,6 +439,10 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
                 # The payload's cwd decides, wherever the hook process starts.
                 self.assertEqual(self.run_from(command, Path(outside), REPO_ROOT), 2)
                 self.assertEqual(self.run_from(command, Path(outside), Path(outside)), 2)
+        # From outside the checkout every git subcommand is refused, not only
+        # one whose operands look like a read.
+        with tempfile.TemporaryDirectory() as outside:
+            self.assertEqual(self.run_from("git log -1", Path(outside), REPO_ROOT), 2)
 
     def test_a_subdirectory_of_the_checkout_is_inside_it(self) -> None:
         tests_dir = REPO_ROOT / "tests"

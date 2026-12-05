@@ -306,6 +306,15 @@ SUBSTITUTION_MSG_HEAD='blocked: a command substitution ($(...) or a backtick) in
 gate_self="${BASH_SOURCE[0]}"
 [[ "${gate_self}" == /* ]] || gate_self="${PWD}/${gate_self}"
 
+# Run this hook on the command text $1 alone, from this session's working
+# directory and inside the budget this run is already under. Its exit status
+# is the run's, and its refusal reason is printed on stdout.
+gate_alone() {
+  # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
+  jq -cn --arg c "$1" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
+    "${BASH:-bash}" "${gate_self}" --within-budget 2>&1 >/dev/null
+}
+
 # Quoted command substitutions, read as commands of their own. A `$(...)` or
 # a backtick inside double quotes -- `echo "$(git log --output=FILE -1)"` --
 # is one quoted word to the split below, so neither scan below sees the git
@@ -604,9 +613,7 @@ if [[ "${command_string}" == *['`$']* ]]; then
     [[ "${body}" == *[![:space:]]* ]] || continue
     "${BASH:-bash}" -O extglob -n -c "${body}" 2>/dev/null ||
       refuse "${SUBSTITUTION_MSG_HEAD} this hook cannot read \`${body}\` as a command, so it refuses rather than guess where the substitution ends. Run the command directly."
-    # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
-    reason="$(jq -cn --arg c "${body}" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
-      "${BASH:-bash}" "${gate_self}" --within-budget 2>&1 >/dev/null)" ||
+    reason="$(gate_alone "${body}")" ||
       {
         reason="${reason#blocked: }"
         refuse "${SUBSTITUTION_MSG_HEAD} \`${body}\`: ${reason:-this hook could not finish reading it.}"
@@ -617,8 +624,7 @@ fi
 # A quoted substitution body read again behind $1, a statement that arms the
 # export or inherited-variable rule; refused with $3 when that reading is.
 read_body_armed() {
-  jq -cn --arg c "$1; $2" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
-    "${BASH:-bash}" "${gate_self}" --within-budget >/dev/null 2>&1 ||
+  gate_alone "$1; $2" >/dev/null ||
     refuse "${SUBSTITUTION_MSG_HEAD} \`$2\`, behind an assignment this string makes earlier or later: ${3#blocked: }"
   return 0
 }
@@ -3125,9 +3131,7 @@ command_text_from() {
 # hook fails closed on a reading it could not finish.
 read_alone() {
   local inner="$1" reason status
-  # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
-  reason="$(jq -cn --arg c "${inner}" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
-    "${BASH:-bash}" "${gate_self}" --within-budget 2>&1 >/dev/null)"
+  reason="$(gate_alone "${inner}")"
   status=$?
   ((status == 0)) && return 0
   reason="${reason#blocked: }"
@@ -3298,9 +3302,7 @@ finish_segment
 # inside the same time budget as the rest.
 for text in "${heredoc_rereads[@]+"${heredoc_rereads[@]}"}"; do
   [[ "${text}" == *[\'\"]* ]] || continue
-  # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
-  reason="$(jq -cn --arg c "${text}" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
-    "${BASH:-bash}" "${gate_self}" --within-budget 2>&1 >/dev/null)" ||
+  reason="$(gate_alone "${text}")" ||
     refuse "${reason:-blocked: reading the text after a here-document as a command of its own failed}"
 done
 

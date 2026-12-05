@@ -136,6 +136,7 @@ This page defines terms used across this repository's docs and workflow comments
 - `IMAGE_NAME`: final OS image repository name.
 - `IMAGE_TAG`: image tag being pushed or promoted.
 - `HAS_SIGNING_SECRET`: workflow-local boolean that records whether `SIGNING_SECRET` is configured.
+- `CANDIDATE_DIGEST`: digest `sign-candidate-image` signed in this run, passed to `promote-stable`, which refuses when the candidate tag no longer resolves to it.
 - `IMAGE_DIGEST`: digest of the image being signed. `ci_tools/sign_image.py` signs exactly this digest and never resolves a tag, because a tag another run can republish could have moved meanwhile.
 
 ### Workflow Control And Audit

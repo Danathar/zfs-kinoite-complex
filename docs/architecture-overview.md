@@ -253,7 +253,7 @@ the job's token (`REGISTRY_ACTOR`/`REGISTRY_TOKEN`); without one, as in a pull
 request from a fork, the floor is the configured line.
 
 A move is the only way the kernel can be supported, and it is never a step back:
-promotion refuses a candidate on an older line than `:latest` (step 5 under
+promotion refuses a candidate on an older line than `:latest` (step 6 under
 "Promotion And Signing"). When a promoted build is on a newer line than the
 previous `:latest`, promotion writes a notice to its step summary, and
 `akmods-failure-triage.yml` opens or updates one informational issue,
@@ -799,20 +799,29 @@ Promotion is a separate job.
 It:
 
 1. resolves the candidate tag digest
-2. re-verifies that digest's cosign signature against the committed `cosign.pub`
-3. refuses to go on if a newer run has already promoted, that is if any
+2. refuses to go on if that is not the digest `sign-candidate-image` signed in
+   this run
+3. re-verifies that digest's cosign signature against the committed `cosign.pub`
+4. refuses to go on if a newer run has already promoted, that is if any
    `stable-<run>-<sha>` tag carries a higher run number than this run's
-4. refuses a held candidate (one with a `kernel-held-from` label) built on an
+5. refuses a held candidate (one with a `kernel-held-from` label) built on an
    older base than `latest`, compared by the `org.opencontainers.image.version`
    both inherit from their base
-5. refuses a candidate on an older OpenZFS line than `latest`, compared by the
+6. refuses a candidate on an older OpenZFS line than `latest`, compared by the
    line of each image's `zfs-version` label
-6. copies that digest to `stable-<run>-<sha>` (the immutable audit tag)
-7. copies that digest to `latest`
-8. when the candidate is on a newer OpenZFS line than the previous `latest`,
+7. copies that digest to `stable-<run>-<sha>` (the immutable audit tag)
+8. copies that digest to `latest`
+9. when the candidate is on a newer OpenZFS line than the previous `latest`,
    writes that notice to the run log and step summary
 
-Step 2 is deliberately redundant with the signing that already happened during
+Step 2 exists because the candidate tag carries no run id, so every run of one
+commit and Fedora version moves the same tag. A later run of the same commit
+that does not promote can sign a new image under it, and re-running the earlier
+run's failed promotion would then publish that image. "Re-run failed jobs" keeps
+the outputs of jobs that already succeeded, so the re-run still compares against
+the digest its own run signed. If this check refuses, neither tag moves.
+
+Step 3 is deliberately redundant with the signing that already happened during
 candidate publication. Promotion runs as a separate job on a fresh runner, and
 it is the step that actually points `latest` at a digest, so it verifies
 locally rather than inferring from an earlier job that the digest it is about
@@ -821,21 +830,22 @@ baked into the image and enforced by booted systems, so a key mismatch or a
 missing signature fails in CI instead of at a user's next `bootc upgrade`. If
 verification fails, neither tag moves.
 
-Step 3 exists because re-running an old, finished workflow run keeps that run's
+Step 4 exists because re-running an old, finished workflow run keeps that run's
 number, and the `concurrency` cancel only stops runs that are still in
 progress. Without it, a re-run of an older build would move `latest` back to an
 older image, which may not be able to import pools whose features a newer image
-enabled. A re-run of the same run is allowed; a deliberate rollback is a new
-run, which gets a higher number. If this check refuses, neither tag moves.
+enabled. This check allows a re-run of the same run (step 2 still applies); a
+deliberate rollback is a new run, which gets a higher number. If this check
+refuses, neither tag moves.
 
-Step 5 exists because input resolution never selects an older OpenZFS line than
+Step 6 exists because input resolution never selects an older OpenZFS line than
 `latest` runs, but a lock-file replay keeps its locked version and a manual
 dispatch promotes by default, so a replay of an old lock could otherwise move
 users back to an older line. With no `latest` it promotes. With a `latest`
 whose `zfs-version` label is missing or unreadable, it promotes only when the
 candidate's line is not older than the configured `DEFAULT_ZFS_MINOR_VERSION`,
 and says so in the run log. A candidate without a readable `zfs-version` label
-is refused. Like step 3, a refusal moves neither tag.
+is refused. Like step 4, a refusal moves neither tag.
 
 Audit-before-`latest` is deliberate: `build.yml` cancels an in-progress
 promotion when a newer push starts a fresh run (see the workflow's

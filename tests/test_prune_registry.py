@@ -109,6 +109,7 @@ class ProducerTagContract(unittest.TestCase):
             "IMAGE_NAME": "zfs-kinoite-complex",
             "GITHUB_RUN_NUMBER": "1234",
             "GITHUB_SHA": self.SHA,
+            "CANDIDATE_DIGEST": "sha256:abc",
         }
         with (
             mock.patch.dict(os.environ, env, clear=True),

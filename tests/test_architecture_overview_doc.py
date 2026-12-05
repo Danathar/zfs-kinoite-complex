@@ -779,6 +779,7 @@ class PublishedTagShapeTests(unittest.TestCase):
             "REGISTRY_ACTOR": "actor",
             "REGISTRY_TOKEN": "token",
             "FEDORA_VERSION": "<fedora>",
+            "CANDIDATE_DIGEST": "sha256:candidate",
         }
         with (
             patch.dict("os.environ", env, clear=False),
@@ -1101,6 +1102,7 @@ class RechunkBandTests(unittest.TestCase):
 # Each bare call statement in promote_stable.main(), as (call, the phrase its
 # list item must contain). The two copies are told apart by destination.
 PROMOTION_STEP_PHRASES = [
+    ("refuse_moved_candidate_tag", "not the digest `sign-candidate-image` signed in this run"),
     ("verify_candidate_signature", "re-verifies that digest's cosign signature"),
     ("refuse_older_than_published", "higher run number than this run's"),
     ("refuse_held_base_older_than_latest", "older base than `latest`"),
@@ -1188,7 +1190,7 @@ class PublicationAndPromotionTests(unittest.TestCase):
 
     def test_promotion_re_verifies_the_signature_before_moving_a_tag(self) -> None:
         items = numbered_list_after("It:\n")
-        self.assertIn("re-verifies that digest's cosign signature", items[1])
+        self.assertIn("re-verifies that digest's cosign signature", items[2])
         source = read("ci_tools/promote_stable.py")
         verify = source.index("verify_candidate_signature(")
         self.assertLess(verify, source.index("_copy_and_verify_digest("))

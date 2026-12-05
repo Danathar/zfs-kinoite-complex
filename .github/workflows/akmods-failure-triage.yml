@@ -267,16 +267,20 @@ jobs:
       # filed, and :latest stopped moving with only the last-good-build badge
       # to show it. Only scheduled runs count, the rule auto-issues.yml uses
       # for the same reason: whoever pushed or dispatched a run is watching
-      # it. The failed conclusions are the three auto-issues.yml counts.
-      # Title and author follow auto-issues.yml's convention, so the two
-      # workflows' issues read the same and are matched the same way.
+      # it. The failed conclusions are the four auto-issues.yml counts.
+      # `cancelled` is what a run stopped at a job's time limit ends as, the
+      # same as one stopped by hand or replaced by a newer run. It is reported
+      # here even with a payload, because the sticky issue is opened only for
+      # a `failure`. Title and author follow auto-issues.yml's convention, so
+      # the two workflows' issues read the same and are matched the same way.
       - name: Open or update the build failure issue
         if: >-
           github.event.workflow_run.event == 'schedule' &&
-          (github.event.workflow_run.conclusion == 'failure' ||
-           github.event.workflow_run.conclusion == 'timed_out' ||
-           github.event.workflow_run.conclusion == 'startup_failure') &&
-          steps.download.outputs.has_payload != 'true'
+          (github.event.workflow_run.conclusion == 'cancelled' ||
+           ((github.event.workflow_run.conclusion == 'failure' ||
+             github.event.workflow_run.conclusion == 'timed_out' ||
+             github.event.workflow_run.conclusion == 'startup_failure') &&
+            steps.download.outputs.has_payload != 'true'))
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -301,11 +305,14 @@ jobs:
               });
               core.info(`Commented on build failure issue #${match.number}`);
             } else {
+              const why = run.conclusion === 'cancelled'
+                ? 'GitHub gives `cancelled` to a run stopped at a job\'s time limit, and to one stopped by hand or replaced by a newer run, so there may be no failed step: look for the job that was stopped.'
+                : 'The failing step is not the akmods build, so no akmods-failure issue was opened.';
               const created = await github.rest.issues.create({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 title: title,
-                body: `${line}\n\nThe failing step is not the akmods build, so no akmods-failure issue was opened. Later failed scheduled builds comment here, and the next scheduled run that really builds and succeeds closes this issue.`,
+                body: `${line}\n\n${why} Later failed or cancelled scheduled builds comment here, and the next scheduled run that really builds and succeeds closes this issue.`,
               });
               core.info(`Opened build failure issue #${created.data.number}`);
             }

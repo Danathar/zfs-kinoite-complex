@@ -352,7 +352,7 @@ class TriageGuardTests(unittest.TestCase):
     def test_a_build_failure_issue_is_filed_for_a_scheduled_failure_with_no_payload(self) -> None:
         # The akmods sticky issue covers a failure that left a payload; this step covers every
         # other failed scheduled build. A pushed or dispatched run has someone watching it, and
-        # the three failed conclusions are the ones auto-issues.yml counts.
+        # the failed conclusions are the ones auto-issues.yml counts.
         name = "Open or update the build failure issue"
         self.check(
             self.condition(name),
@@ -372,9 +372,26 @@ class TriageGuardTests(unittest.TestCase):
                     {"event": "workflow_dispatch", "conclusion": "failure", "has_payload": "false"},
                     False,
                 ),
-                ({"event": "schedule", "conclusion": "cancelled", "has_payload": "false"}, False),
                 ({"event": "schedule", "conclusion": "success", "has_payload": "false"}, False),
                 ({"event": "schedule", "conclusion": "skipped", "has_payload": "false"}, False),
+            ],
+        )
+
+    def test_a_build_failure_issue_is_filed_for_a_cancelled_scheduled_build(self) -> None:
+        # What GitHub calls a run whose job was stopped by its `timeout-minutes`. The sticky
+        # issue is opened only for a `failure`, so a payload changes nothing here. A newer push
+        # cancels an older build, and that stays ignored.
+        self.check(
+            self.condition("Open or update the build failure issue"),
+            [
+                ({"event": "schedule", "conclusion": "cancelled", "has_payload": "false"}, True),
+                ({"event": "schedule", "conclusion": "cancelled", "has_payload": "true"}, True),
+                ({"event": "schedule", "conclusion": "cancelled"}, True),
+                ({"event": "push", "conclusion": "cancelled", "has_payload": "false"}, False),
+                (
+                    {"event": "workflow_dispatch", "conclusion": "cancelled", "has_payload": "false"},
+                    False,
+                ),
             ],
         )
 

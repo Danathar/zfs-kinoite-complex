@@ -4,8 +4,8 @@ What: Tests the first three github-script steps in .github/workflows/akmods-fail
 the step that looks for the build's artifacts and downloads the akmods failure payload, the step
 that opens or updates the sticky `akmods-failure` issue, and the step that closes those issues
 after a green build and reports whether a build stop just cleared: it closed an open issue,
-or the previous build of the branch failed. tests/test_workflow_rerun_pr_builds.py
-tests the job that reads that report.
+the previous build of the branch failed, or this run's cache signing job succeeded.
+tests/test_workflow_rerun_pr_builds.py tests the job that reads that report.
 Doing: Takes each step's own `script:` text from the workflow, runs it under node with stand-ins
 for `github`, `context` and `core` that record every API call and every step output, in a
 temporary working directory. The sticky issue step reads a payload made by
@@ -73,14 +73,20 @@ const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const calls = [];
 const outputs = [];
 const listForRepo = function listForRepo() { throw new Error('call it through paginate'); };
+const listJobsForWorkflowRun = function listJobs() { throw new Error('call it through paginate'); };
 const record = (name, result) => async (params) => { calls.push([name, params]); return result; };
 const github = {
   paginate: async (method, params) => {
+    if (method === listJobsForWorkflowRun) {
+      calls.push(['listJobsForWorkflowRun', params]);
+      return input.jobs;
+    }
     calls.push(['paginate', { listForRepo: method === listForRepo, ...params }]);
     return input.issues;
   },
   rest: {
     actions: {
+      listJobsForWorkflowRun,
       listWorkflowRunArtifacts: record('listWorkflowRunArtifacts',
         { data: { artifacts: input.artifacts } }),
       downloadArtifact: async (params) => {
@@ -160,6 +166,14 @@ def build(run_id: int, conclusion: str, created_at: str, repo: str = "o/r") -> d
     }
 
 
+def jobs(sign_conclusion: str) -> list[dict]:
+    """The jobs of a green main run, with the cache signing job ending as given."""
+    return [
+        {"name": "Build Shared ZFS Akmods Cache", "conclusion": "success"},
+        {"name": "Sign Shared ZFS Akmods Cache", "conclusion": sign_conclusion},
+    ]
+
+
 def marker(failure: dict) -> str:
     return f"<!-- akmods-failure-key: {failure['key']} -->"
 
@@ -183,6 +197,7 @@ class AkmodsStickyIssueStepTests(unittest.TestCase):
         issues: list[dict] | None = None,
         label_status: int | None = None,
         runs: list[dict] | None = None,
+        jobs: list[dict] | None = None,
         expect_ok: bool = True,
         failing_artifact_ids: list[int] | None = None,
     ) -> tuple[list[list], dict[str, str]]:
@@ -196,6 +211,7 @@ class AkmodsStickyIssueStepTests(unittest.TestCase):
             "issues": issues or [],
             "label_status": label_status,
             "runs": runs or [],
+            "jobs": jobs or [],
             "zip_base64": base64.b64encode(ZIP_BYTES).decode("ascii"),
             "failing_artifact_ids": failing_artifact_ids or [],
         }
@@ -332,9 +348,8 @@ class AkmodsStickyIssueStepTests(unittest.TestCase):
     # --- Open or update the sticky issue ----------------------------------------------------
 
     def writes(self, calls: list[list]) -> list[list]:
-        return [
-            call for call in calls if call[0] not in ("getLabel", "paginate", "listWorkflowRuns")
-        ]
+        reads = ("getLabel", "paginate", "listWorkflowRuns", "listJobsForWorkflowRun")
+        return [call for call in calls if call[0] not in reads]
 
     def check_listing(self, calls: list[list]) -> None:
         listing = [params for name, params in calls if name == "paginate"]
@@ -524,6 +539,35 @@ class AkmodsStickyIssueStepTests(unittest.TestCase):
         _, outputs = self.run_step(CLOSE_STEP, runs=[])
         self.assertEqual(outputs, {"cleared": "false"})
 
+    def listing_of_jobs(self, calls: list[list]) -> list[dict]:
+        return [params for name, params in calls if name == "listJobsForWorkflowRun"]
+
+    def test_a_green_run_that_republished_the_cache_clears_after_a_green_build(self) -> None:
+        # A new kernel or ZFS release arrived between two green main runs: the pull request
+        # builds failed on the stale cache, with no issue open and no main build failed.
+        calls, outputs = self.run_step(
+            CLOSE_STEP,
+            runs=[build(4241, "success", "2026-11-14T05:00:00Z")],
+            jobs=jobs("success"),
+        )
+        self.assertEqual(outputs, {"cleared": "true"})
+        self.assertEqual(self.writes(calls), [])
+        self.assertEqual(
+            self.listing_of_jobs(calls),
+            [{"owner": "o", "repo": "r", "run_id": RUN["id"], "per_page": 100}],
+        )
+
+    def test_a_green_run_that_did_not_sign_a_new_cache_clears_nothing(self) -> None:
+        # The build job's own success says nothing: it also succeeds when it reuses the cache.
+        for conclusion in ("skipped", "failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                _, outputs = self.run_step(
+                    CLOSE_STEP,
+                    runs=[build(4241, "success", "2026-11-14T05:00:00Z")],
+                    jobs=jobs(conclusion),
+                )
+                self.assertEqual(outputs, {"cleared": "false"})
+
     def test_closing_an_open_issue_clears_without_reading_the_run_history(self) -> None:
         calls, outputs = self.run_step(
             CLOSE_STEP,
@@ -532,6 +576,7 @@ class AkmodsStickyIssueStepTests(unittest.TestCase):
         )
         self.assertEqual(outputs, {"cleared": "true"})
         self.assertEqual(self.listing_of_runs(calls), [])
+        self.assertEqual(self.listing_of_jobs(calls), [])
 
 
 if __name__ == "__main__":

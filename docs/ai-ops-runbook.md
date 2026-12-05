@@ -74,6 +74,9 @@ Every file in `.github/workflows/` has an entry here.
 - **Not a failure:** a scheduled run where the job "Evaluate Stable Signal
   Gate" decides upstream has not moved. The build jobs are skipped and the
   run is green. The log line `reason=stable-signal-unchanged` says so.
+- **A cancelled scheduled run does open an issue** (see
+  `akmods-failure-triage.yml` below), because a job stopped at its time limit
+  ends that way.
 - **Never:** dispatch it by hand to "retry". `promote_to_stable` defaults to
   `true`.
 
@@ -184,22 +187,26 @@ Every file in `.github/workflows/` has an entry here.
 - **Means:** runs after `build.yml` finishes. It opens or updates one sticky
   issue for a failed akmods build, closes the open ones after a green run
   that really built something, and refreshes the two README badges. A
-  scheduled build that fails in any other step opens or comments on one
-  issue titled `Scheduled run failing: Build And Promote Main Image`, which
-  the next scheduled run that really builds and succeeds closes. The job is
+  scheduled build that fails in any other step, or ends `cancelled` at any
+  step (a job stopped at its time limit, or a run stopped by hand or replaced
+  by a newer one), opens or comments on one issue titled
+  `Scheduled run failing: Build And Promote Main Image`, which the next
+  scheduled run that really builds and succeeds closes. The job is
   "Manage sticky akmods failure issue". See the next section for the akmods
   issues themselves. After a green build that really built, it also opens,
   refreshes or closes the `Kernel held: waiting for OpenZFS to support the
   newest Fedora kernel` issue, from the run's build-inputs manifest (see "The
   kernel-held issue" below). After a promoted build on a newer OpenZFS line
   than the previous `:latest`, it opens or updates one `OpenZFS moved from X to
-  Y` issue (see "The OpenZFS line-move notice" below). When that job closes a sticky issue, or a green build
+  Y` issue (see "The OpenZFS line-move notice" below). When that job closes a sticky issue, a green build
   follows a failed one (the sticky issue may already have been closed by hand
-  or by a merged pull request), a second job, "Re-run pull request builds
-  stopped by the cleared failure", re-runs the failed jobs
-  of each open pull request's newest `build-pr.yml` run, because those builds
-  failed on the same stop and nothing else starts them again. Pull requests
-  from forks are left alone.
+  or by a merged pull request), or a green build's "Sign Shared ZFS Akmods
+  Cache" job succeeded (it republished the shared akmods cache), a second job,
+  "Re-run pull request builds stopped by the cleared failure", re-runs the
+  failed jobs of each open pull request's newest `build-pr.yml` run, because those builds
+  may have failed on the same stop or on the old cache and nothing else starts
+  them again. A later step of the first job failing does not skip the second.
+  Pull requests from forks are left alone.
 - **First:** if this workflow itself is red, the build it reports on is
   unaffected. Open the run and read the failing step. Until it is fixed the
   issue and badges may be stale.
@@ -219,10 +226,13 @@ Every file in `.github/workflows/` has an entry here.
   followed by the workflow's name, for Boot test too, and its author is
   `app/github-actions`. It applies no label.
 - **First:** open the run linked in the issue and use that workflow's entry on
-  this page. A cancelled run, or a run dispatched by hand, neither opens nor
-  closes the issue: a green dry run of `prune-registry.yml` says nothing about
-  a failed `delete: true` dispatch. An issue with the same title that someone
-  else opened is ignored, and a new one is filed.
+  this page. A tracked run that ends `cancelled` counts as a failure: a job
+  stopped at its time limit ends that way, and so does a run stopped by hand or
+  replaced by a newer one, so there may be no failed step. A skipped run, or a
+  run dispatched by hand, neither opens nor closes the issue: a green dry run of
+  `prune-registry.yml` says nothing about a failed `delete: true` dispatch. An
+  issue with the same title that someone else opened is ignored, and a new one is
+  filed.
 - **Detail:** the header of `.github/workflows/auto-issues.yml`. It says why
   `build.yml` is not watched here: `akmods-failure-triage.yml` files its
   failures, akmods or not, because only it can tell a gate-skipped green run

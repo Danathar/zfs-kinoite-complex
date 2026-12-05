@@ -196,6 +196,7 @@ class AkmodsBuildAndPublishTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tempdir,
             patch.object(script, "AKMODS_WORKTREE", Path(tempdir)),
+            patch.object(script, "BUILDAH_TMPDIR", Path(tempdir) / "akmods-tmp"),
             patch.object(script, "build_and_push_kernel_release") as build_release,
             patch.object(script, "run_cmd") as run_cmd,
             patch.dict(
@@ -220,6 +221,109 @@ class AkmodsBuildAndPublishTests(unittest.TestCase):
                 call(["just", "manifest"], cwd=str(Path(tempdir)), capture_output=False),
             ],
         )
+
+    def test_main_runs_every_akmods_command_with_a_host_backed_tmpdir(self) -> None:
+        # In the job container /var/tmp is on the container's own overlay, and
+        # buildah's overlay over the build context fails there with "invalid
+        # argument" (#702). Every podman-driving `just` command, and the build
+        # and push in between, must see TMPDIR on the host-backed directory.
+        seen: list[tuple[str, str | None, bool]] = []
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            tmp = Path(tempdir) / "akmods-tmp"
+
+            def record_cmd(cmd: list[str], **_kwargs: object) -> str:
+                seen.append((cmd[1], script.os.environ.get("TMPDIR"), tmp.is_dir()))
+                return ""
+
+            def record_build(_release: str) -> None:
+                seen.append(("build", script.os.environ.get("TMPDIR"), tmp.is_dir()))
+
+            with (
+                patch.object(script, "AKMODS_WORKTREE", Path(tempdir)),
+                patch.object(script, "BUILDAH_TMPDIR", tmp),
+                patch.object(script, "build_and_push_kernel_release", side_effect=record_build),
+                patch.object(script, "run_cmd", side_effect=record_cmd),
+                patch.dict(
+                    script.os.environ,
+                    {"KERNEL_RELEASE": "6.18.16-200.fc43.x86_64", "TMPDIR": "/var/tmp"},
+                    clear=True,
+                ),
+            ):
+                script.main()
+                self.assertEqual(script.os.environ["TMPDIR"], "/var/tmp")
+                self.assertFalse(tmp.exists())
+
+        self.assertEqual(
+            seen,
+            [
+                ("login", str(tmp), True),
+                ("build", str(tmp), True),
+                ("manifest", str(tmp), True),
+            ],
+        )
+
+    def test_buildah_tmpdir_is_under_the_host_bind_mount(self) -> None:
+        # build.yml bind-mounts /var/lib/containers from the host; anything
+        # else in the job container is on the container's overlay.
+        self.assertEqual(script.BUILDAH_TMPDIR, Path("/var/lib/containers/akmods-tmp"))
+
+    def test_host_backed_tmpdir_creates_missing_parents(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            tmp = Path(tempdir) / "missing" / "akmods-tmp"
+            with (
+                patch.object(script, "BUILDAH_TMPDIR", tmp),
+                patch.dict(script.os.environ, {}, clear=True),
+                script.host_backed_tmpdir() as yielded,
+            ):
+                self.assertEqual(yielded, tmp)
+                self.assertTrue(tmp.is_dir())
+                self.assertEqual(script.os.environ["TMPDIR"], str(tmp))
+
+    def test_host_backed_tmpdir_accepts_an_existing_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            tmp = Path(tempdir) / "akmods-tmp"
+            tmp.mkdir()
+            with (
+                patch.object(script, "BUILDAH_TMPDIR", tmp),
+                patch.dict(script.os.environ, {}, clear=True),
+                script.host_backed_tmpdir(),
+            ):
+                self.assertTrue(tmp.is_dir())
+            self.assertFalse(tmp.exists())
+
+    def test_host_backed_tmpdir_unsets_tmpdir_when_it_was_unset(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tempdir,
+            patch.object(script, "BUILDAH_TMPDIR", Path(tempdir) / "akmods-tmp"),
+            patch.dict(script.os.environ, {}, clear=True),
+        ):
+            with script.host_backed_tmpdir():
+                pass
+            self.assertNotIn("TMPDIR", script.os.environ)
+
+    def test_host_backed_tmpdir_restores_tmpdir_and_cleans_up_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            tmp = Path(tempdir) / "akmods-tmp"
+            with (
+                patch.object(script, "BUILDAH_TMPDIR", tmp),
+                patch.dict(script.os.environ, {"TMPDIR": "/var/tmp"}, clear=True),
+            ):
+                with self.assertRaises(CiToolError), script.host_backed_tmpdir():
+                    raise CiToolError("build failed")
+                self.assertEqual(script.os.environ["TMPDIR"], "/var/tmp")
+                self.assertFalse(tmp.exists())
+
+    def test_host_backed_tmpdir_tolerates_the_directory_already_gone(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            tmp = Path(tempdir) / "akmods-tmp"
+            with (
+                patch.object(script, "BUILDAH_TMPDIR", tmp),
+                patch.dict(script.os.environ, {}, clear=True),
+                script.host_backed_tmpdir(),
+            ):
+                tmp.rmdir()
+            self.assertFalse(tmp.exists())
 
     def test_main_without_kernel_release_stops_before_any_command(self) -> None:
         # The build step is the only caller and always sets KERNEL_RELEASE.

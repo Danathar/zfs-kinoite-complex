@@ -23,9 +23,10 @@ name: Auto issues
 #     akmods-failure-triage.yml already runs after every build and can tell an
 #     akmods failure and a gate-skipped green run apart, which this file
 #     cannot. It keeps a sticky issue for an akmods build that does not cover
-#     the kernel, and files every other failed scheduled build under the title
-#     this file would use, "Scheduled run failing: Build And Promote Main
-#     Image", closing it after the next scheduled run that really built.
+#     the kernel, and files every other failed or cancelled scheduled build
+#     under the title this file would use, "Scheduled run failing: Build And
+#     Promote Main Image", closing it after the next scheduled run that really
+#     built.
 #   - Every other workflow runs on a pull request, a push to a branch, or a
 #     person's label or comment. Someone is already looking at it.
 #
@@ -39,6 +40,12 @@ name: Auto issues
 # lags. A further failure comments on the open issue instead of filing another.
 # The next passing scheduled run on the default branch closes it, the same way
 # akmods-failure-triage.yml closes its sticky issue on a green build.
+#
+# An unattended run that ends `cancelled` counts as a failure. A job stopped at
+# its `timeout-minutes` ends that way, so a run that hangs every night would
+# otherwise never be seen. A run stopped by hand, or replaced by a newer run in
+# its concurrency group, is reported too. A skipped run neither opens nor
+# closes.
 #
 # Only unattended runs count, in both directions: scheduled runs, and Boot
 # test runs that build.yml's completion started (`workflow_run`), since Boot
@@ -122,10 +129,11 @@ jobs:
               ;;
           esac
 
-          # A cancelled or skipped run is neither a pass nor a failure. Closing
+          # A run stopped at a job's time limit ends `cancelled`, so that counts
+          # as a failure. A skipped run is neither a pass nor a failure. Closing
           # on one would hide a failure nobody has fixed.
           case "$CONCLUSION" in
-            failure|timed_out|startup_failure) failed=true ;;
+            failure|timed_out|startup_failure|cancelled) failed=true ;;
             success) failed=false ;;
             *)
               echo "$WORKFLOW concluded $CONCLUSION; leaving any tracking issue as it is."
@@ -154,8 +162,14 @@ jobs:
                 | gh issue comment "$number" --repo "$REPO" --body-file -
               echo "$WORKFLOW failed again; commented on #$number."
             else
+              verdict=failed
+              note=""
+              if [ "$CONCLUSION" = cancelled ]; then
+                verdict="was cancelled"
+                note=" GitHub gives \`cancelled\` to a run stopped at a job's time limit, and to one stopped by hand or replaced by a newer run, so there may be no failed step: look for the job that was stopped."
+              fi
               printf '%s\n' \
-                "The scheduled **$WORKFLOW** workflow failed on \`$DEFAULT_BRANCH\`. Nobody watches these runs, so this issue is how the failure gets seen." \
+                "The scheduled **$WORKFLOW** workflow $verdict on \`$DEFAULT_BRANCH\`. Nobody watches these runs, so this issue is how the failure gets seen.$note" \
                 "" \
                 "- Run: $RUN_URL" \
                 "- Conclusion: \`$CONCLUSION\`" \

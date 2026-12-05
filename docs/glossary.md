@@ -92,6 +92,7 @@ This page defines terms used across this repository's docs and workflow comments
 - `AKMODS_TARGET`: akmods target name; this repo uses `zfs`.
 - `AKMODS_VERSION`: Fedora major version value passed to upstream akmods tooling.
 - `AKMODS_DESCRIPTION`: human-readable description written into the akmods publish target config.
+- `TMPDIR`: scratch directory the akmods podman commands use. `ci_tools/akmods_build_and_publish.py` points it at the host-backed `/var/lib/containers/akmods-tmp` while they run, then restores the previous value and removes that directory.
 
 ### Image Build Inputs
 

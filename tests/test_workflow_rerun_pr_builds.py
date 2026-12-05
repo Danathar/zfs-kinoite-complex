@@ -1,7 +1,8 @@
 """
 Script: tests/test_workflow_rerun_pr_builds.py
 What: Tests the `rerun-pr-builds` job in .github/workflows/akmods-failure-triage.yml, which
-re-runs the failed pull request image builds once a green main build clears an akmods build stop.
+re-runs the failed pull request image builds once a green main build clears an akmods build stop
+or republishes the shared akmods cache.
 Doing: Checks how the job is wired (it runs only on the triage job's `cleared` output, which only
 the close step sets, and its token holds nothing but `actions: write` and `pull-requests: read`),
 then runs the job's own `script:` text under node with stand-ins for `github`, `context` and
@@ -41,6 +42,7 @@ NODE = shutil.which("node")
 JOB = "rerun-pr-builds"
 STEP = "Re-run failed pull request image builds"
 CLOSE_STEP = "Close stale sticky issues on successful run"
+SIGN_JOB = "Sign Shared ZFS Akmods Cache"
 
 # Runs the step body the way actions/github-script does. `runs` maps a head SHA to the runs the
 # API lists for it, newest first; `rerun_errors` lists the run ids whose re-run is refused.
@@ -103,7 +105,11 @@ class RerunPrBuildsWiringTests(unittest.TestCase):
 
     def test_the_job_runs_only_when_the_triage_job_cleared_a_stop(self) -> None:
         self.assertEqual(self.job["needs"], "triage")
-        self.assertEqual(self.job["if"], "needs.triage.outputs.cleared == 'true'")
+        # Without a status function GitHub also requires `triage` to succeed, so a badge step
+        # failing after the close step would skip the re-run, and no later run repeats it.
+        self.assertEqual(
+            self.job["if"], "${{ !cancelled() && needs.triage.outputs.cleared == 'true' }}"
+        )
 
     def test_the_cleared_output_comes_from_the_close_step(self) -> None:
         triage = self.jobs["triage"]
@@ -112,6 +118,14 @@ class RerunPrBuildsWiringTests(unittest.TestCase):
         )
         by_id = {step.get("id"): step for step in triage["steps"]}
         self.assertEqual(by_id["close_sticky"]["name"], CLOSE_STEP)
+
+    def test_the_job_the_close_step_looks_for_runs_only_when_the_cache_was_rebuilt(self) -> None:
+        build = yaml.safe_load((WORKFLOWS / "build.yml").read_text(encoding="utf-8"))
+        sign = build["jobs"]["sign-akmods-cache"]
+        self.assertEqual(sign["name"], SIGN_JOB)
+        self.assertEqual(sign["if"], "needs.build-zfs-akmods.outputs.rebuilt == 'true'")
+        triage = {step.get("name"): step for step in self.jobs["triage"]["steps"]}
+        self.assertIn(f"j.name === '{SIGN_JOB}'", triage[CLOSE_STEP]["with"]["script"])
 
     def test_the_token_can_re_run_builds_and_nothing_more(self) -> None:
         # `actions: write` stays out of the triage job, whose token can already push.

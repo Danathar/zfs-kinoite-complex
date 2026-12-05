@@ -325,8 +325,12 @@ class QuotedNames(RunbookTest):
         # Stricter than the global check: inside the entry for build-pr.yml, "Build And Promote
         # Main Image" would be a real name from another workflow and still be wrong. The names
         # an entry may quote from a *different* workflow are the ones its text explains (the
-        # required check `Python Unit Tests`, which the ai-fix entry is about).
-        cross = {"ai-fix.yml": {"Python Unit Tests"}}
+        # required check `Python Unit Tests`, which the ai-fix entry is about; the build.yml job
+        # "Sign Shared ZFS Akmods Cache", whose success the triage entry says starts its re-run).
+        cross = {
+            "ai-fix.yml": {"Python Unit Tests"},
+            "akmods-failure-triage.yml": {"Sign Shared ZFS Akmods Cache"},
+        }
         for file, section in self.sections.items():
             names = yaml_names(workflow_text(file)) | cross.get(file, set()) | OTHER_QUOTED
             for quoted in QUOTED_RE.findall(collapse(section)):

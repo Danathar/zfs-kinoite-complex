@@ -52,6 +52,22 @@ class ExportRepoDefaultsTests(unittest.TestCase):
             self.assertIn("IMAGE_NAME<<", env_text)
             self.assertIn("DEFAULT_ZFS_MINOR_VERSION<<", env_text)
 
+    def test_missing_required_keys_are_refused_before_anything_is_written(self) -> None:
+        with (
+            patch("ci_tools.export_repo_defaults.load_repo_defaults", return_value={}),
+            patch("ci_tools.export_repo_defaults.write_github_env") as write_env,
+            patch("ci_tools.export_repo_defaults.write_github_outputs") as write_outputs,
+            self.assertRaises(RuntimeError) as context,
+        ):
+            main()
+
+        message = str(context.exception)
+        self.assertIn("missing required keys", message)
+        self.assertIn("IMAGE_NAME", message)
+        self.assertNotIn("AKMODS_UPSTREAM_REF", message)
+        write_env.assert_not_called()
+        write_outputs.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

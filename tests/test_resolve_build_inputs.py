@@ -128,6 +128,22 @@ class ChooseBaseImageTagTests(unittest.TestCase):
         self.assertIn("latest-20260324", checked)
         self.assertIn("43-43.20260324", checked)
 
+    def test_prefixed_label_without_a_build_number_adds_no_normalized_candidates(self) -> None:
+        # "latest-43.20260324" has no ".N" build number, so stripping it changes
+        # nothing and the normalized variants would only repeat the same tags.
+        tag, checked = choose_base_image_tag(
+            source_tag="latest",
+            version_label="latest-43.20260324",
+            fedora_version="43",
+            expected_digest="sha256:match",
+            digest_lookup=lambda t: "sha256:match" if t == "43-43.20260324" else "sha256:other",
+        )
+        self.assertEqual(tag, "43-43.20260324")
+        self.assertEqual(
+            checked,
+            ["latest-43.20260324", "latest-20260324", "43-20260324", "43-43.20260324"],
+        )
+
     def test_rejects_unexpected_version_label(self) -> None:
         with self.assertRaises(CiToolError):
             choose_base_image_tag(
@@ -568,6 +584,28 @@ class LockFileReplayValidationTests(unittest.TestCase):
                 configured = resolve_configured_inputs()
 
         self.assertEqual(configured.brew_image_ref, "ghcr.io/example/brew@sha256:beefcafe")
+
+    def test_lock_replay_without_a_zfs_line_falls_back_to_default(self) -> None:
+        lock_payload = {
+            "version": 1,
+            "base_image": "ghcr.io/example/base@sha256:deadbeef",
+            "build_container": "ghcr.io/example/build@sha256:cafef00d",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            lock_path = Path(temp_dir) / "inputs.lock.json"
+            lock_path.write_text(json.dumps(lock_payload), encoding="utf-8")
+            env = {
+                "USE_INPUT_LOCK": "true",
+                "LOCK_FILE": str(lock_path),
+                "BUILD_CONTAINER_REF": "ghcr.io/example/build@sha256:cafef00d",
+                "DEFAULT_AKMODS_REF": "a" * 40,
+                "DEFAULT_BREW_IMAGE": "ghcr.io/example/brew@sha256:beefcafe",
+                "DEFAULT_ZFS_MINOR_VERSION": "2.4",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                configured = resolve_configured_inputs()
+
+        self.assertEqual(configured.zfs_minor_version, "2.4")
 
     def test_lock_replay_build_container_mismatch_raises(self) -> None:
         # The build container is no longer settable per run (it selects the
@@ -1712,6 +1750,7 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
         copy_inspect_error: Exception | None = None,
         copy_digest_error: Exception | None = None,
         copy_tag_inspect_error: Exception | None = None,
+        upstream_tag_errors: dict[str, Exception] | None = None,
         linux_maximum: str = "7.2",
         installed: str = "7.2.15-200.fc44.x86_64\n",
         env: dict | None = None,
@@ -1764,6 +1803,8 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
                     raise copy_tag_inspect_error
             elif creds is not None:
                 self.upstream_reads_with_token.append(ref)
+            if repository != self.COPIES and tag in (upstream_tag_errors or {}):
+                raise upstream_tag_errors[tag]
             kernel, version, digest = (copies if repository == self.COPIES else tags)[tag]
             return {
                 "Name": repository,
@@ -2175,6 +2216,22 @@ class ResolveBuildInputsKernelHoldTests(unittest.TestCase):
             self.assertIn(str(error), message)
             self.assertIn("no other base to build on", message)
             self.assertEqual(self.pulled, [])
+
+    def test_a_failed_anonymous_read_of_a_held_upstream_tag_is_passed_on_unchanged(self) -> None:
+        # No token was used for this read, so the error must not be rewritten
+        # into one about this repository's held base copy.
+        error = CiToolError("connection reset by peer")
+        with (
+            patch(
+                "ci_tools.resolve_build_inputs.find_held_base",
+                return_value=(self.NAME, "44.20261110.0", ""),
+            ),
+            self.assertRaises(CiToolError) as caught,
+        ):
+            self._resolve(upstream_tag_errors={"44.20261110.0": error})
+
+        self.assertIs(caught.exception, error)
+        self.assertEqual(self.pulled, [])
 
     def test_a_held_run_says_so_and_exports_the_held_kernel(self) -> None:
         resolution = self._resolve()

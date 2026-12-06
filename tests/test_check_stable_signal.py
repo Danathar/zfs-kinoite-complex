@@ -122,6 +122,12 @@ def _current_latest_inspect(
     }
 
 
+class DockerRefTests(unittest.TestCase):
+    def test_a_ref_that_already_names_the_transport_is_left_alone(self) -> None:
+        ref = "docker://quay.io/fedora-ostree-desktops/kinoite:44"
+        self.assertEqual(check_stable_signal._docker_ref(ref), ref)
+
+
 class EvaluateStableSignalGateTests(unittest.TestCase):
     def test_unchanged_signal_skips_schedule_build(self) -> None:
         def inspect(image_ref: str, *, creds: str | None = None) -> dict:

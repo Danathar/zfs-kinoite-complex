@@ -3002,6 +3002,13 @@ CORPUS: tuple[Row, ...] = (
     ),
     Row(
         "environment",
+        "x=(a (b)) git log -1",
+        "refused",
+        "a bare ( among the values opens a level of its own, so the array ends at the second ), not the first",
+        "an assignment before a command",
+    ),
+    Row(
+        "environment",
         "x=(a) >out git diff HEAD",
         "refused",
         "a redirection after the ) belongs to the command the array is handed to",

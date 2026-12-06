@@ -512,6 +512,19 @@ class MainEdges(unittest.TestCase):
         self.assertEqual(prune_registry.MIN_AGE, timedelta(days=14))
         self.assertEqual(prune_registry.PRUNE_UNTAGGED, frozenset({AKMODS}))
 
+    def test_a_missing_token_or_owner_is_refused_before_any_call(self) -> None:
+        for token, owner in (("", "o"), ("t", "")):
+            env = {"GITHUB_TOKEN": token, "PACKAGE_OWNER": owner, "GITHUB_REPOSITORY_OWNER": ""}
+            api = FakeApi({})
+            with (
+                self.subTest(token=token, owner=owner),
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(prune_registry, "_request", api),
+                self.assertRaises(CiToolError),
+            ):
+                prune_registry.main()
+            self.assertEqual(api.calls, [])
+
     def test_an_old_untagged_image_version_is_never_deleted(self) -> None:
         # Only the akmods cache prunes untagged versions. In the image package
         # they can be the platform manifests of a multi-arch image, and no

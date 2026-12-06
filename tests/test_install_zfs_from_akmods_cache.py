@@ -43,6 +43,19 @@ def _load_helper_module():
 helper = _load_helper_module()
 
 
+class ImageRootImportPathTests(unittest.TestCase):
+    def test_the_image_root_is_added_when_python_did_not_put_it_on_the_path(self) -> None:
+        # Inside the image Python adds only the script's own directory, so the
+        # helper has to add the root that holds `shared/` itself.
+        root = str(Path(__file__).resolve().parents[1])
+        path_without_root = [entry for entry in sys.path if entry != root]
+        with patch.dict(sys.modules), patch.object(sys, "path", path_without_root):
+            module = _load_helper_module()
+            self.assertEqual(sys.path[0], str(module.IMAGE_ROOT))
+
+        self.assertEqual(str(module.IMAGE_ROOT), root)
+
+
 class InstallZfsFromAkmodsCacheTests(unittest.TestCase):
     def test_resolve_akmods_image_prefers_explicit_override(self) -> None:
         image_ref = helper.resolve_akmods_image(

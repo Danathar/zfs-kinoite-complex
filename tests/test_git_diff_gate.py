@@ -455,6 +455,9 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             'x=("$(git log -1)") git diff',
             """GIT_EXTERNAL_DIFF=("$(echo 'true);echo ran >marker;#')") git diff""",
             'x=("$(git log -1)")>f git diff',
+            # Without a closing `)` bash reads a syntax error and runs nothing,
+            # so the values are not passed over as a finished array.
+            'x=("$(git log -1)"',
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.run_gate(command).returncode, 2, command)

@@ -128,6 +128,7 @@ PROMOTE_ENV = {
     "IMAGE_NAME": "zfs-kinoite-complex",
     "GITHUB_RUN_NUMBER": "12",
     "GITHUB_SHA": "deadbeefcafefeed",
+    "CANDIDATE_DIGEST": "sha256:abc",
 }
 
 # Every environment variable the ref cascade reads. Wiped before each execution so a value

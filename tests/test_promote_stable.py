@@ -1,8 +1,8 @@
 """
 Script: tests/test_promote_stable.py
 What: Tests for candidate-to-stable promotion in the single-repository flow.
-Doing: Verifies the candidate tag naming rule, copy order, digest-preserving flags, and the
-refusal to move `latest` backwards.
+Doing: Verifies the candidate tag naming rule, copy order, digest-preserving flags, the
+refusal to promote a candidate tag another run moved, and the refusal to move `latest` backwards.
 Why: Promotion is the safety gate that advances `latest`, so it should be covered directly.
 Goal: Keep the promotion contract explicit while the workflow evolves.
 """
@@ -23,6 +23,7 @@ from ci_tools.promote_stable import (
     list_repository_tags,
     main,
     refuse_held_base_older_than_latest,
+    refuse_moved_candidate_tag,
     refuse_older_than_published,
     refuse_zfs_line_older_than_latest,
     report_zfs_line_move,
@@ -40,6 +41,7 @@ def _env() -> dict[str, str]:
         "IMAGE_NAME": "zfs-kinoite-complex",
         "GITHUB_RUN_NUMBER": "12",
         "GITHUB_SHA": "deadbeefcafefeed",
+        "CANDIDATE_DIGEST": "sha256:abc",
     }
 
 
@@ -371,6 +373,39 @@ class PromoteStableTests(unittest.TestCase):
         self.assertIn("OpenZFS moved from 2.4 to 2.5", text)
         self.assertIn("zpool upgrade", text)
 
+    def test_a_candidate_tag_moved_by_another_run_never_moves_any_tag(self) -> None:
+        # Run 12's promotion failed; run 13 of the same commit, not promoting,
+        # pointed the candidate tag at its own image. Re-running run 12's
+        # promotion must not publish run 13's image.
+        with (
+            patch.dict(os.environ, _env(), clear=True),
+            patch("ci_tools.promote_stable.skopeo_inspect_digest", return_value="sha256:other"),
+            patch("ci_tools.promote_stable.skopeo_copy") as skopeo_copy,
+            patch("ci_tools.promote_stable.run_cmd") as run_cmd,
+            self.assertRaisesRegex(
+                CiToolError,
+                "candidate-deadbee-43 resolves to sha256:other, but this run signed sha256:abc",
+            ),
+        ):
+            main()
+
+        skopeo_copy.assert_not_called()
+        run_cmd.assert_not_called()
+
+    def test_a_missing_signed_digest_never_moves_any_tag(self) -> None:
+        env = _env()
+        del env["CANDIDATE_DIGEST"]
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("ci_tools.promote_stable.skopeo_inspect_digest", return_value="sha256:abc"),
+            patch("ci_tools.promote_stable.skopeo_copy") as skopeo_copy,
+            patch("ci_tools.promote_stable.run_cmd"),
+            self.assertRaisesRegex(CiToolError, "CANDIDATE_DIGEST"),
+        ):
+            main()
+
+        skopeo_copy.assert_not_called()
+
     def test_non_numeric_run_number_is_refused(self) -> None:
         env = _env() | {"GITHUB_RUN_NUMBER": "12a"}
         with (
@@ -399,6 +434,23 @@ class PromoteStableTests(unittest.TestCase):
 
 # The two newest audit tags on ghcr.io when #360 was filed.
 PUBLISHED = ["stable-220-e6f14f7", "stable-221-c6d1dee"]
+
+
+class RefuseMovedCandidateTagTests(unittest.TestCase):
+    def test_allows_the_digest_this_run_signed(self) -> None:
+        refuse_moved_candidate_tag(
+            candidate_tag="candidate-deadbee-43",
+            resolved_digest="sha256:abc",
+            signed_digest="sha256:abc",
+        )
+
+    def test_refuses_any_other_digest(self) -> None:
+        with self.assertRaisesRegex(CiToolError, "Refusing to promote: candidate-deadbee-43"):
+            refuse_moved_candidate_tag(
+                candidate_tag="candidate-deadbee-43",
+                resolved_digest="sha256:def",
+                signed_digest="sha256:abc",
+            )
 
 
 class RefuseZfsLineOlderThanLatestTests(unittest.TestCase):

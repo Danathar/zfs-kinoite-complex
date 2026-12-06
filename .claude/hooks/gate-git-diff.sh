@@ -296,7 +296,7 @@ fi
 # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
 SESSION_OUTSIDE_MSG='blocked: this session'"'"'s working directory is outside the checkout, so git runs outside any repository there, falls back to --no-index with no flag and prints files the operand checks here resolved inside the checkout. Run the git command from the checkout.'
 # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
-SYSTEMD_RUN_MSG='blocked: systemd-run starts its command as a service of the user'"'"'s service manager, in a working directory and environment of its own (the home folder by default, or --working-directory / -p WorkingDirectory= / --setenv), so this gate cannot check what git or an allow-listed command will read, write or run there: `systemd-run --user -P git diff -- .bashrc .ssh/id_ed25519` prints both files. Run the command directly from the checkout.'
+LAUNCHER_MSG='blocked: systemd-run, bwrap, nsenter or flatpak-spawn stands in front of git or an allow-listed command. Each picks the working directory, the file system view or the environment of what it starts (systemd-run runs a service in the home folder by default; bwrap --chdir, nsenter --wd or -w and flatpak-spawn --directory name the folder; flatpak-spawn --env sets variables), so this gate cannot check what git or an allow-listed command will read, write or run there: `bwrap --bind / / --chdir /tmp git diff -- x .env` prints /tmp/.env. Run the command directly from the checkout.'
 # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
 SUBSTITUTION_MSG_HEAD='blocked: a command substitution ($(...) or a backtick) inside double quotes runs its body as a command of its own before the outer command does, and that body is refused here on its own:'
 
@@ -1239,6 +1239,7 @@ xargs_value=0          # the next word is the value of an xargs option
 xargs_cmd=0            # this word is the command xargs runs
 wrapper_name=''
 in_backtick=0
+array_values=0 # inside `NAME=(`, no word but a quoted substitution seen yet
 name_stack=() # the outer command's state, while a `$(...)` is being read
 
 # Whether a word in the name position is spelled literally: no `$`, no
@@ -1286,6 +1287,23 @@ xargs_word_kind() {
 for ((idx = 0; idx < ${#words[@]}; idx++)); do
   case "${kinds[idx]}" in
   sep)
+    # `NAME=(` opens an array assignment (with a space before the `(`, bash
+    # reads a syntax error and runs nothing). Any other separator, a newline
+    # included, ends the reading of its values.
+    array_values=0
+    if [[ "${words[idx]}" == '(' ]] && ((idx && ${name_assignments[idx - 1]:-0})) &&
+      [[ "${raw_words[idx - 1]}" == *= ]]; then
+      # Only an array that is a statement of its own: with a command after the
+      # `)`, bash hands NAME to that command as an environment variable.
+      array_end=$((idx + 1))
+      while ((array_end < ${#words[@]})) && [[ "${kinds[array_end]}" != sep ]]; do
+        ((array_end++))
+      done
+      if [[ "${words[array_end]-}" == ')' || "${words[array_end]-}" == '$)' ]] &&
+        { ((array_end + 1 >= ${#words[@]})) || [[ "${kinds[array_end + 1]}" == sep ]]; }; then
+        array_values=1
+      fi
+    fi
     # A `$(...)` substitution is a nested command: its own words are held
     # to the rule, and the command around it resumes where it left off, so
     # `>$(printf x) git diff HEAD` still finds its name at `git` and
@@ -1329,6 +1347,18 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   ((command_word_pending)) || continue
   raw_word="${raw_words[idx]}"
   word="${words[idx]}"
+  # A double-quoted substitution among an array's values (`x=("$(git log
+  # -1)")`) is a value, not the name of a command, and the command inside it
+  # is read on its own (see `subst_bodies`). Only such words are passed over,
+  # from the `(` on: the first word of any other shape is held to the name
+  # test, and so is every word after it.
+  if ((array_values)); then
+    # shellcheck disable=SC2016 # the literal `"$(` and backtick are matched
+    case "${raw_word}" in
+    '"$('*')"' | '"`'*'`"') continue ;;
+    *) array_values=0 ;;
+    esac
+  fi
   # xargs's own options, read before the assignment and keyword tests
   # because none of them is either, and held to the literal test like any
   # word here. The first word after them is the command xargs runs; once
@@ -3146,7 +3176,7 @@ refuse_behind() {
 # command ends, because a redirection can follow the word it applies to.
 finish_segment() {
   ((seg_hit)) || return 0
-  ((seg_sdrun_idx >= 0 && seg_sdrun_idx <= seg_hit_idx)) && refuse "${SYSTEMD_RUN_MSG}"
+  ((seg_launcher_idx >= 0 && seg_launcher_idx <= seg_hit_idx)) && refuse "${LAUNCHER_MSG}"
   ((seg_assign)) && refuse_behind "${GATED_ENV_MSG}"
   ((export_idx >= 0 && seg_hit_idx > export_idx)) && refuse_behind "${EXPORT_ENV_MSG}"
   ((inherited_idx >= 0 && seg_hit_idx > inherited_idx)) && refuse_behind "${INHERITED_ENV_MSG}"
@@ -3167,7 +3197,7 @@ reset_segment() {
   seg_git=0    # and that command is git
   seg_writes=0 # a redirection of this command opens a path for writing
   seg_reads=0  # or puts a file on stdin
-  seg_sdrun_idx=-1 # the first word naming systemd-run, behind any wrapper
+  seg_launcher_idx=-1 # the first word naming a launcher (below), behind any wrapper
   seg_program=''
 }
 
@@ -3189,13 +3219,13 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       opens=b
     fi
     if [[ -n "${opens}" ]]; then
-      seg_stack+=("${opens} ${seg_named} ${seg_reading} ${seg_assign} ${seg_hit} ${seg_hit_idx} ${seg_git} ${seg_writes} ${seg_reads} ${seg_sdrun_idx} ${seg_program}")
+      seg_stack+=("${opens} ${seg_named} ${seg_reading} ${seg_assign} ${seg_hit} ${seg_hit_idx} ${seg_git} ${seg_writes} ${seg_reads} ${seg_launcher_idx} ${seg_program}")
       reset_segment
       continue
     fi
     finish_segment
     if [[ (-n "${top}") && ("${word}" == '$)' && "${top}" == s || "${word}" == ')' && "${top}" == p || "${word}" == '`' && "${top}" == b) ]]; then
-      read -r _ seg_named seg_reading seg_assign seg_hit seg_hit_idx seg_git seg_writes seg_reads seg_sdrun_idx seg_program <<<"${seg_stack[-1]}"
+      read -r _ seg_named seg_reading seg_assign seg_hit seg_hit_idx seg_git seg_writes seg_reads seg_launcher_idx seg_program <<<"${seg_stack[-1]}"
       unset 'seg_stack[-1]'
       continue
     fi
@@ -3209,13 +3239,18 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     ;;
   *) ;;
   esac
-  # systemd-run as any word of the command, quotes and backslashes removed:
-  # behind a wrapper that takes an argument of its own (`timeout 5`,
-  # `strace -o log`) or one is_wrapper does not list (`setsid`), it is not
-  # the program, and the git it starts still runs as a service elsewhere.
-  if ((seg_sdrun_idx < 0)); then
+  # systemd-run, bwrap, nsenter or flatpak-spawn as any word of the command,
+  # quotes and backslashes removed: behind a wrapper that takes an argument of
+  # its own (`timeout 5`, `strace -o log`) or one is_wrapper does not list
+  # (`setsid`), it is not the program, and the git it starts still runs in the
+  # folder or environment the launcher picks. Each is refused whatever options
+  # it is given.
+  if ((seg_launcher_idx < 0)); then
     typed="${raw_words[idx]//[\'\"\\]/}"
-    [[ "${typed##*/}" == systemd-run ]] && seg_sdrun_idx=${idx}
+    case "${typed##*/}" in
+    systemd-run | bwrap | nsenter | flatpak-spawn) seg_launcher_idx=${idx} ;;
+    *) ;;
+    esac
   fi
   if ((!seg_named)); then
     if ((${command_names[idx]:-0} == 0)); then

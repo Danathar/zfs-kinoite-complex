@@ -1293,7 +1293,16 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     array_values=0
     if [[ "${words[idx]}" == '(' ]] && ((idx && ${name_assignments[idx - 1]:-0})) &&
       [[ "${raw_words[idx - 1]}" == *= ]]; then
-      array_values=1
+      # Only an array that is a statement of its own: with a command after the
+      # `)`, bash hands NAME to that command as an environment variable.
+      array_end=$((idx + 1))
+      while ((array_end < ${#words[@]})) && [[ "${kinds[array_end]}" != sep ]]; do
+        ((array_end++))
+      done
+      if [[ "${words[array_end]-}" == ')' || "${words[array_end]-}" == '$)' ]] &&
+        { ((array_end + 1 >= ${#words[@]})) || [[ "${kinds[array_end + 1]}" == sep ]]; }; then
+        array_values=1
+      fi
     fi
     # A `$(...)` substitution is a nested command: its own words are held
     # to the rule, and the command around it resumes where it left off, so

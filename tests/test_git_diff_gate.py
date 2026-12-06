@@ -450,6 +450,11 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             'HOME=("$(printf planted)"); git diff HEAD',
             'PATH+=("$(printf planted)"); git log -1',
             'GIT_CONFIG_COUNT=("$(printf 0)"); git log -p -1',
+            # With a command after the `)`, bash hands the array to it as an
+            # environment variable.
+            'x=("$(git log -1)") git diff',
+            """GIT_EXTERNAL_DIFF=("$(echo 'true);echo ran >marker;#')") git diff""",
+            'x=("$(git log -1)")>f git diff',
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.run_gate(command).returncode, 2, command)

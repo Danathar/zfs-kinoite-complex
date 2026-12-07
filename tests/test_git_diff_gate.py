@@ -3058,6 +3058,48 @@ CORPUS: tuple[Row, ...] = (
         "a command inside the body counts too, the over-refusing direction",
         "may move the shell out of this checkout",
     ),
+    # The arguments of the command that runs a string are read up to the
+    # end of that command, through any unquoted substitution among them.
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' $(git checkout x -- t)",
+        "refused",
+        "a git write among the arguments may add a link before sh runs",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' $(git log -1; ln -s / t)",
+        "refused",
+        "a link made by a later command of an argument's substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' `ln -s / t`",
+        "refused",
+        "the same with an unquoted backtick",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "x=$(sh -c 'cd t && git diff -- x .env' `ln -s / t`)",
+        "refused",
+        "the same inside a substitution, where a backtick still opens",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd tests && git log -1' <<E\nhello\nE",
+        "allowed",
+        "a here-document with no substitution in it makes no directory entry",
+    ),
+    Row(
+        "directory change",
+        "cd tests `sh -c 'cd tests && git log -1'`; ln -s /tmp t; true",
+        "allowed",
+        "the backtick that ends the one sh runs in opens nothing, so a later link does not count",
+    ),
     Row(
         "directory change",
         "git checkout x -- t && cd t && git log -1",

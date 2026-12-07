@@ -8,6 +8,18 @@
       "reason": "prev_opt is read only in the branch for a wrapper other than env and exec, and the wrapper's name sets it to 0 before that branch runs, so its starting value is never read."
     },
     {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "seg_end=0",
+      "reason": "The starting value is read only when the string opens with a separator, and 1 > body_changed_at differs from 0 > body_changed_at only when a quoted substitution that may make a directory entry starts at offset 0. Then every word's end is past 0, so own_substitution_makes_entry arms every command read alone in the first command either way, and the first command with a word sets dir_changed itself; the earlier dir_changed_at changes no outcome."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "local k depth=0 tick=0 w end=0",
+      "reason": "read_alone, the only caller, passes idx at a word (the main loop continues past every separator and redirection target first), so the first pass of the loop sets end to that word's end before anything reads it, and the heredoc case returns before the loop. The starting value is never read."
+    },
+    {
       "module": "ci_tools/held_base_copy.py",
       "operator": "core/ReplaceBinaryOperator_Mul_Div",
       "line": "def held_base_copy_exists(copy_ref: str, *, creds: str) -> bool:",

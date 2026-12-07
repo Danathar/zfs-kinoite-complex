@@ -2476,7 +2476,6 @@ left=''
 dir_changed_at=-1
 # The separators that end a command which may itself make a directory entry.
 entry_seps=()
-seg_entry=0
 seg_end=0
 seg_words=()
 seg_raws=()

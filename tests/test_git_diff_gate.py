@@ -3147,6 +3147,37 @@ CORPUS: tuple[Row, ...] = (
         "allowed",
         "nothing covered follows the move",
     ),
+    # eval's words are read with their quotes removed the way bash removes
+    # them: a backslash inside double quotes stays before any character but
+    # $, `, " and \, and one outside quotes is dropped.
+    Row(
+        "directory change",
+        'eval "echo \\; cd /tmp"; git log -1',
+        "allowed",
+        "a semicolon escaped inside double quotes is echoed, so eval runs no cd",
+    ),
+    Row(
+        "directory change",
+        "eval echo \\; cd /tmp; git log -1",
+        "refused",
+        "the escape outside quotes is removed before eval runs, so its text holds the cd",
+        "may move the shell out of this checkout",
+    ),
+    # Once an eval has run, every later command inside a substitution counts
+    # as one that may make a directory entry; a cd that leaves does not.
+    Row(
+        "directory change",
+        "sh -c 'cd tests && git log -1' $(cd /tmp; true)",
+        "allowed",
+        "a cd inside an argument's substitution runs in a subshell and makes no directory entry",
+    ),
+    Row(
+        "directory change",
+        'eval "sh -c \'cd t && git diff -- x .env\'" $(ln -s / t)',
+        "refused",
+        "a link made by eval's own substitution is there before eval runs",
+        "may move the shell out of this checkout",
+    ),
     Row(
         "directory change",
         "x=; eval cd /tmp$x '&&' git diff -- x .env",

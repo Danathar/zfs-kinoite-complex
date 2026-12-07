@@ -2801,6 +2801,55 @@ CORPUS: tuple[Row, ...] = (
         "builtin runs the same cd",
         "may move the shell out of this checkout",
     ),
+    # A double-quoted substitution's body is read on its own, so the state of
+    # the string around it is carried in: bash runs the body after the link
+    # the string made and with the CDPATH it set.
+    Row(
+        "directory change",
+        'ln -s / t; x="$(cd t && git diff -- x .env)"',
+        "refused",
+        "the new link followed inside a double-quoted substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'ln -s /tmp t; echo "$(cd t; git show HEAD)"',
+        "refused",
+        "the same inside the operand of the command around it",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'ln -s /tmp t; y="$(echo "$(cd t && git log -1)")"',
+        "refused",
+        "the same one substitution deeper",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'CDPATH=/tmp; x="$(cd x && git log -1)"',
+        "refused",
+        "a cd inside a double-quoted substitution searches the CDPATH the string set",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'CDPATH=/tmp; x="$(cd ./tests && git log -1)"',
+        "allowed",
+        "bash does not search CDPATH for ./name inside a substitution either",
+    ),
+    Row(
+        "directory change",
+        'ln -s /tmp t; echo "$(git log -1)"',
+        "allowed",
+        "a body with no directory change after the link stays where it was",
+    ),
+    Row(
+        "directory change",
+        'git status && x="$(cd tests && git log -1)"',
+        "allowed",
+        "a git read makes no directory entry, so the cd in the body is still read from the disk",
+    ),
     Row(
         "directory change",
         "git checkout x -- t && cd t && git log -1",

@@ -2521,6 +2521,25 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
 done
 check_directory_segment
 
+# A quoted substitution's body was read alone above, without the directory
+# state of the string around it, and the scan here reads that body as one
+# word: `ln -s / t; x="$(cd t && git diff -- x .env)"` follows the link the
+# string has just made, and `CDPATH=/tmp; x="$(cd x && git log -1)"` searches
+# CDPATH, while the body alone named a folder inside the checkout. When this
+# string may make a directory entry (`dir_changed`) or names CDPATH anywhere,
+# each body is read again behind a statement that sets the same state, as the
+# export rule above does. A command written after the substitution counts
+# too, the over-refusing direction.
+if ((dir_changed)) || [[ "${command_string}" == *CDPATH* ]]; then
+  dir_armed='CDPATH='
+  ((dir_changed)) && dir_armed=':'
+  for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
+    [[ "${body}" == *[![:space:]]* ]] || continue
+    gate_alone "${dir_armed}; ${body}" >/dev/null ||
+      refuse "${SUBSTITUTION_MSG_HEAD} \`${body}\`, after a command of this string that may change where a relative cd lands: ${DIRECTORY_CHANGE_MSG#blocked: }"
+  done
+fi
+
 # The whole string with quoting removed, for the one test that is a substring
 # match rather than a word: the shell removes quotes and backslashes on the
 # way to git, so `--no-'index'` and `--no-\index` both reach it as

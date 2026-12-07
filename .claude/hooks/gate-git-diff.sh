@@ -311,11 +311,13 @@ gate_self="${BASH_SOURCE[0]}"
 
 # Run this hook on the command text $1 alone, from this session's working
 # directory and inside the budget this run is already under. Its exit status
-# is the run's, and its refusal reason is printed on stdout.
+# is the run's, and its refusal reason is printed on stdout. A run that passes
+# prints `gate-dir-changed` there instead when the text may make a directory
+# entry (see `dir_changed`).
 gate_alone() {
   # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
   jq -cn --arg c "$1" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
-    "${BASH:-bash}" "${gate_self}" --within-budget 2>&1 >/dev/null
+    "${BASH:-bash}" "${gate_self}" --within-budget --report-dir-change 2>&1 >/dev/null
 }
 
 # Quoted command substitutions, read as commands of their own. A `$(...)` or
@@ -336,6 +338,9 @@ gate_alone() {
 st_text=''
 st_level=0
 subst_bodies=()
+# Where in the string the first quoted substitution that may make a directory
+# entry starts; past the end of the string while there is none.
+body_changed_at=$((${#command_string} + 1))
 
 st_add_body() {
   ((st_level == 0)) && subst_bodies+=("$1")
@@ -621,6 +626,14 @@ if [[ "${command_string}" == *['`$']* ]]; then
         reason="${reason#blocked: }"
         refuse "${SUBSTITUTION_MSG_HEAD} \`${body}\`: ${reason:-this hook could not finish reading it.}"
       }
+    [[ "${reason}" == *gate-dir-changed* ]] || continue
+    # A backtick body had its backslashes removed, so it may not be found as
+    # written; it then counts from the start, the over-refusing direction.
+    needle="\$(${body}"
+    [[ "${command_string}" == *"${needle}"* ]] || needle="\`${body}"
+    before=''
+    [[ "${command_string}" == *"${needle}"* ]] && before="${command_string%%"${needle}"*}"
+    ((${#before} < body_changed_at)) && body_changed_at=${#before}
   done
 fi
 
@@ -707,6 +720,7 @@ words=()
 kinds=()
 redirects=() # the operator, for a `target`; empty for anything else
 globs=()     # 1 when the word carries a `*`, `?` or `[` bash would expand
+word_ends=() # where in the string the word or separator ended
 raw_word=''
 raw_glob=0
 raw_quote=''
@@ -792,6 +806,7 @@ push_word() {
   kinds+=("$1")
   redirects+=("${2-}")
   globs+=("${raw_glob}")
+  word_ends+=("${i}")
   raw_word=''
   raw_glob=0
 }
@@ -838,6 +853,7 @@ push_sep() {
   kinds+=(sep)
   redirects+=('')
   globs+=(0)
+  word_ends+=("${i}")
   redirect_pending=0
   redirect_op=''
   heredoc_await=0
@@ -2449,10 +2465,18 @@ directory_change_leaves() {
 # .env \;` ran git outside any repository, where it printed /tmp/.env or
 # /.env. (`env -C DIR` is read above.)
 left=''
+# The separator that ended the first command after which `dir_changed` is set,
+# as an index into `words`; -1 while there is none.
+dir_changed_at=-1
+seg_end=0
 seg_words=()
 seg_raws=()
 check_directory_segment() {
   local n=${#seg_words[@]} i=0 w opt moved=0 unshare=0 find=0
+  # A quoted substitution before this point of the string may have made a
+  # directory entry. It is one word here, often of an assignment, which the
+  # walk below steps over.
+  ((seg_end > body_changed_at)) && dir_changed=1
   ((n)) || return 0
   if [[ -n "${left}" ]]; then
     words_name_gated "${seg_words[@]}" && refuse "${DIRECTORY_CHANGE_MSG}"
@@ -2509,32 +2533,47 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   case "${kinds[idx]}" in
   sep)
     check_directory_segment
+    ((dir_changed && dir_changed_at < 0)) && dir_changed_at=${idx}
     seg_words=()
     seg_raws=()
     ;;
   word)
     seg_words+=("${words[idx]}")
     seg_raws+=("${raw_words[idx]}")
+    seg_end=${word_ends[idx]}
     ;;
-  *) ;;
+  *) seg_end=${word_ends[idx]} ;;
   esac
 done
 check_directory_segment
+((body_changed_at <= ${#command_string})) && dir_changed=1
+
+# Whether a text may hold a cd, pushd or popd, the only commands the directory
+# state reaches. A text with none is not read a second time: each such reading
+# repeats at every level of nesting below it.
+may_change_directory() {
+  local bare="${1//[\'\"\\]/}"
+  [[ "${bare}" == *cd* || "${bare}" == *pushd* || "${bare}" == *popd* ]]
+}
 
 # A quoted substitution's body was read alone above, without the directory
 # state of the string around it, and the scan here reads that body as one
 # word: `ln -s / t; x="$(cd t && git diff -- x .env)"` follows the link the
 # string has just made, and `CDPATH=/tmp; x="$(cd x && git log -1)"` searches
 # CDPATH, while the body alone named a folder inside the checkout. When this
-# string may make a directory entry (`dir_changed`) or names CDPATH anywhere,
-# each body is read again behind a statement that sets the same state, as the
-# export rule above does. A command written after the substitution counts
-# too, the over-refusing direction.
+# string may make a directory entry (`dir_changed`, which counts the commands
+# inside its quoted substitutions) or names CDPATH anywhere, each body that
+# may change directory is read again behind a statement that sets the same
+# state, as the export rule above does. A command written after the
+# substitution counts too, and so does the command the substitution is an
+# operand of: `echo "$(cd tests && git log -1)"` and `x="$(cd tests && git
+# log -1)"; echo "$x"` are refused with no link and no CDPATH, as the unquoted
+# `echo $(cd tests && git log -1)` is. That is the over-refusing direction.
 if ((dir_changed)) || [[ "${command_string}" == *CDPATH* ]]; then
   dir_armed='CDPATH='
   ((dir_changed)) && dir_armed=':'
   for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
-    [[ "${body}" == *[![:space:]]* ]] || continue
+    may_change_directory "${body}" || continue
     gate_alone "${dir_armed}; ${body}" >/dev/null ||
       refuse "${SUBSTITUTION_MSG_HEAD} \`${body}\`, after a command of this string that may change where a relative cd lands: ${DIRECTORY_CHANGE_MSG#blocked: }"
   done
@@ -3202,10 +3241,21 @@ command_text_from() {
 
 # Run this hook on one command alone, inside the budget this run is already
 # under, and refuse when that run does. Any exit but 0 is a refusal: the
-# hook fails closed on a reading it could not finish.
+# hook fails closed on a reading it could not finish. A command that may change
+# directory is read behind the directory state it starts under, as a quoted
+# substitution's body is: `ln -s / t; sh -c 'cd t && git diff -- x .env'`
+# follows the link. Only earlier commands count here, so `sh -c 'cd tests &&
+# git log -1'` on its own is allowed.
 read_alone() {
-  local inner="$1" reason status
-  reason="$(gate_alone "${inner}")"
+  local inner="$1" armed='' reason status
+  if may_change_directory "${inner}"; then
+    if ((dir_changed_at >= 0 && idx > dir_changed_at)); then
+      armed=':; '
+    elif [[ "${command_string}" == *CDPATH* ]]; then
+      armed='CDPATH=; '
+    fi
+  fi
+  reason="$(gate_alone "${armed}${inner}")"
   status=$?
   ((status == 0)) && return 0
   reason="${reason#blocked: }"
@@ -3384,5 +3434,8 @@ for text in "${heredoc_rereads[@]+"${heredoc_rereads[@]}"}"; do
   reason="$(gate_alone "${text}")" ||
     refuse "${reason:-blocked: reading the text after a here-document as a command of its own failed}"
 done
+
+# Asked for by `gate_alone`, whose caller reads the substitution as one word.
+[[ "${2-}" == --report-dir-change ]] && ((dir_changed)) && printf 'gate-dir-changed\n' >&2
 
 exit 0

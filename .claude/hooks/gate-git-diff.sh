@@ -2585,11 +2585,27 @@ check_directory_segment() {
   ((seg_end > body_changed_at)) && dir_changed=1
   seg_entry=0
   ((n)) || return 0
+  while ((i < n)); do
+    case "${seg_words[i]}" in
+    '{' | '!' | if | then | else | elif | do | while | until | time | coproc | builtin | command) ((i++)) ;;
+    *)
+      if [[ "${seg_words[i]}" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]]; then
+        ((i++))
+      else
+        break
+      fi
+      ;;
+    esac
+  done
   if [[ -n "${left}" ]]; then
-    # An `eval` is marked before its own substitutions and the strings it runs
-    # are read, so what may make a directory entry is still counted after it.
-    [[ "${left}" == eval ]] && seg_entry=1
     words_name_gated "${seg_words[@]}" && refuse "${DIRECTORY_CHANGE_MSG}"
+    # Any command but another cd may still make a directory entry, and a
+    # string around this one has to hear of it: `x="$(cd -- . && ln -s / t)";
+    # cd t` follows the new link.
+    case "${seg_words[i]:-}" in
+    '' | cd | pushd | popd) ;;
+    *) dir_changed=1 seg_entry=1 ;;
+    esac
     return 0
   fi
   for w in "${seg_words[@]}"; do
@@ -2609,18 +2625,6 @@ check_directory_segment() {
     ((find)) && [[ "${w}" == -execdir || "${w}" == -okdir ]] && moved=1
   done
   ((moved)) && words_name_gated "${seg_words[@]}" && refuse "${WRAPPER_CHDIR_MSG}"
-  while ((i < n)); do
-    case "${seg_words[i]}" in
-    '{' | '!' | if | then | else | elif | do | while | until | time | coproc | builtin | command) ((i++)) ;;
-    *)
-      if [[ "${seg_words[i]}" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]]; then
-        ((i++))
-      else
-        break
-      fi
-      ;;
-    esac
-  done
   ((i < n)) || return 0
   case "${seg_words[i]}" in
   cd | pushd | popd)

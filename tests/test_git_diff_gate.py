@@ -3163,13 +3163,47 @@ CORPUS: tuple[Row, ...] = (
         "the escape outside quotes is removed before eval runs, so its text holds the cd",
         "may move the shell out of this checkout",
     ),
-    # Once an eval has run, every later command inside a substitution counts
-    # as one that may make a directory entry; a cd that leaves does not.
+    # After a cd or eval that may leave, every other command still counts as
+    # one that may make a directory entry; a cd does not.
     Row(
         "directory change",
-        "sh -c 'cd tests && git log -1' $(cd /tmp; true)",
+        "sh -c 'cd tests && git log -1' $(cd /tmp)",
         "allowed",
         "a cd inside an argument's substitution runs in a subshell and makes no directory entry",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd tests && git log -1' $(cd /tmp; cd /; pushd /; popd; x=1)",
+        "allowed",
+        "further directory changes and an assignment make no directory entry either",
+    ),
+    Row(
+        "directory change",
+        'x="$(cd -- . && ln -s / t)"; cd t && git diff -- x .env',
+        "refused",
+        "a link made after a cd inside a quoted substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="$(cd "$PWD"; x=1 ln -s / t)"; cd t && git log -1',
+        "refused",
+        "the same behind an assignment",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="$(pushd .. ; ln -s /tmp t)"; cd t && git log -1',
+        "refused",
+        "the same after a pushd",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git log -1' $(cd /tmp; ln -s / t)",
+        "refused",
+        "the same in an unquoted substitution of the command",
+        "may move the shell out of this checkout",
     ),
     Row(
         "directory change",

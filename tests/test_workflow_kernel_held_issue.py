@@ -171,6 +171,16 @@ class KernelHeldIssueTests(unittest.TestCase):
         self.assertEqual(self.writes(calls), [("update", 7)])
         self.assertNotIn("state", calls[1][1])
 
+    def test_the_body_carries_the_tracking_marker_on_open_and_on_refresh(self) -> None:
+        # The hive reads this marker as "not work, stays open on purpose". A refresh replaces the
+        # whole body, so `update` has to send it as well as `create`.
+        self.write_manifest(HELD_INPUTS)
+        for open_issues, write in (([], "create"), ([issue(7)], "update")):
+            with self.subTest(write):
+                name, params = self.run_step(open_issues)[1]
+                self.assertEqual(name, write)
+                self.assertEqual(params["body"].count("<!-- hive:tracking -->"), 1)
+
     def test_a_same_titled_issue_from_someone_else_is_never_written_to(self) -> None:
         self.write_manifest(HELD_INPUTS)
         calls = self.run_step([issue(7, login="someone"), issue(8, pull_request=True)])

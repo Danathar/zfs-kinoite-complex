@@ -388,6 +388,24 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_nested_substitutions_with_no_cd_are_not_read_twice_a_level(self) -> None:
+        # A second reading at every level doubles the work per level, and at
+        # this depth outlasted the hook's own budget.
+        command = "git log -1"
+        for _ in range(9):
+            command = f'echo "$({command})"'
+        self.assertAllowed(command)
+
+    def test_a_leading_separator_does_not_arm_the_first_command(self) -> None:
+        # sh runs before the later substitution can make any directory entry,
+        # with or without the `(`.
+        for command in (
+            r'sh -c "cd tests && git log -1"; x="`touch a\\b`"',
+            r'(sh -c "cd tests && git log -1"); x="`touch a\\b`"',
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_systemd_run_is_refused_in_front_of_any_spelling_of_git(self) -> None:
         for command in (
             "systemd-run --user -P git --no-pager diff -- .bashrc .ssh/id_ed25519",
@@ -2800,6 +2818,496 @@ CORPUS: tuple[Row, ...] = (
         "refused",
         "builtin runs the same cd",
         "may move the shell out of this checkout",
+    ),
+    # A double-quoted substitution's body is read on its own, so the state of
+    # the string around it is carried in: bash runs the body after the link
+    # the string made and with the CDPATH it set.
+    Row(
+        "directory change",
+        'ln -s / t; x="$(cd t && git diff -- x .env)"',
+        "refused",
+        "the new link followed inside a double-quoted substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'ln -s /tmp t; echo "$(cd t; git show HEAD)"',
+        "refused",
+        "the same inside the operand of the command around it",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'ln -s /tmp t; y="$(echo "$(cd t && git log -1)")"',
+        "refused",
+        "the same one substitution deeper",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'CDPATH=/tmp; x="$(cd x && git log -1)"',
+        "refused",
+        "a cd inside a double-quoted substitution searches the CDPATH the string set",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'CDPATH=/tmp; x="$(cd ./tests && git log -1)"',
+        "allowed",
+        "bash does not search CDPATH for ./name inside a substitution either",
+    ),
+    Row(
+        "directory change",
+        'ln -s /tmp t; echo "$(git log -1)"',
+        "allowed",
+        "a body with no directory change after the link stays where it was",
+    ),
+    Row(
+        "directory change",
+        'git status && x="$(cd tests && git log -1)"',
+        "allowed",
+        "a git read makes no directory entry, so the cd in the body is still read from the disk",
+    ),
+    Row(
+        "directory change",
+        'echo "$(cd tests && git log -1)"',
+        "refused",
+        "the command around the substitution counts, link or no link, as unquoted",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="$(cd tests && git log -1)"; echo "$x"',
+        "refused",
+        "a command after the substitution counts too, the over-refusing direction",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="$(cd tests && git log -1)"',
+        "allowed",
+        "an assignment alone makes no directory entry",
+    ),
+    Row(
+        "directory change",
+        'out="$(ln -s /tmp t 2>&1)"; log="$(cd t && git log -1)"',
+        "refused",
+        "a link made in one quoted substitution is followed in the next",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'out="$(ln -s /tmp t 2>&1)"; cd t && git log -1',
+        "refused",
+        "a link made in a quoted substitution is followed by a later cd",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'out="$(git checkout x -- t 2>&1)"; cd t && git log -1',
+        "refused",
+        "a git write in a quoted substitution may add a link",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="$(y="$(ln -s /tmp t)")"; cd t && git log -1',
+        "refused",
+        "the link is made one substitution deeper",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="`ln -s /tmp t`"; cd t && git log -1',
+        "refused",
+        "the same in a quoted backtick",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x=1 <<<"$(ln -s /tmp t)"; cd t && git log -1',
+        "refused",
+        "the same in a here-string, which is no word of the command",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'cd tests && x="$(date)" && git log -1',
+        "allowed",
+        "a substitution after the cd cannot change where it landed",
+    ),
+    Row(
+        "directory change",
+        'x="$(git log -1)"; cd tests && git log -1',
+        "allowed",
+        "a git read in a quoted substitution makes no directory entry",
+    ),
+    Row(
+        "directory change",
+        "ln -s / t; sh -c 'cd t && git diff -- x .env'",
+        "refused",
+        "a command string handed to a shell follows the new link",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'ln -s / t; bash -c "cd t && git log -1"',
+        "refused",
+        "the same for bash -c in double quotes",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'ln -s / t; eval "cd t && git diff -- x .env"',
+        "refused",
+        "the same for eval",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="$(ln -s /tmp t)"; timeout 5 sh -c "cd t && git log -1"',
+        "refused",
+        "a link from a quoted substitution reaches a wrapped shell",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'CDPATH=/tmp; eval "cd x && git log -1"',
+        "refused",
+        "eval searches the CDPATH the string set",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd tests && git log -1'",
+        "allowed",
+        "the shell that runs the string makes no entry before the cd in it",
+    ),
+    Row(
+        "directory change",
+        "ln -s /tmp t; sh -c 'git log -1'",
+        "allowed",
+        "a command string with no directory change stays where it was",
+    ),
+    Row(
+        "directory change",
+        'sh -c \'cd t && git diff -- x .env\' "$(ln -s / t)"',
+        "refused",
+        "a link made by an argument of the same command is there when sh runs",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "bash -c 'cd t && git diff -- x .env' $(ln -s / t)",
+        "refused",
+        "the same with an unquoted substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'eval \'cd t && git diff -- x .env\' "`ln -s / t`"',
+        "refused",
+        "the same for eval and a backtick",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' <(ln -s / t)",
+        "refused",
+        "the same with a process substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' <<E\nx $(ln -s / t)\nE",
+        "refused",
+        "a here-document of the command is expanded before it runs",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' $( (x=1); ln -s / t )",
+        "refused",
+        "a subshell inside the substitution does not end it",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "eval 'cd t && git diff -- x .env' $( (x=1); ln -s / t )",
+        "refused",
+        "a subshell inside the substitution does not end it",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' <( (x=1); ln -s / t )",
+        "refused",
+        "a subshell inside the substitution does not end it",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "eval 'cd t && git diff -- x .env' <( (x=1); ln -s / t )",
+        "refused",
+        "a subshell inside the substitution does not end it",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "eval 'cd /tmp'; git diff -- x .env",
+        "refused",
+        "eval moves the current shell",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'eval cd /tmp; git diff -- x .env',
+        "refused",
+        "the same with unquoted words",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "builtin eval -- 'cd /tmp'; git log -1",
+        "refused",
+        "the same behind builtin and --",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'eval \'eval "cd /tmp"\'; git log -1',
+        "refused",
+        "the same through a nested eval",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "eval cd /tmp '&&' git diff -- x .env",
+        "refused",
+        "the git command is among the words of eval",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "eval 'cd /tmp'; sh -c 'git log -1'",
+        "refused",
+        "a later command string starts where eval left",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'eval "$x"; git log -1',
+        "refused",
+        "text built at runtime cannot be read",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'eval $(echo cd /tmp); git log -1',
+        "refused",
+        "an unquoted substitution builds the text",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'eval `echo cd /tmp`; git log -1',
+        "refused",
+        "the same with a backtick",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "ln -s /tmp t; eval 'cd t'; git log -1",
+        "refused",
+        "eval follows a link made earlier",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "CDPATH=/tmp; eval 'cd x'; git log -1",
+        "refused",
+        "eval searches CDPATH",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "eval 'cd tests'; git log -1",
+        "allowed",
+        "eval stays inside the checkout",
+    ),
+    Row(
+        "directory change",
+        "eval 'git status'; git log -1",
+        "allowed",
+        "eval with no directory change",
+    ),
+    Row(
+        "directory change",
+        "eval 'cd /tmp'; ls",
+        "allowed",
+        "nothing covered follows the move",
+    ),
+    # eval's words are read with their quotes removed the way bash removes
+    # them: a backslash inside double quotes stays before any character but
+    # $, `, " and \, and one outside quotes is dropped.
+    Row(
+        "directory change",
+        'eval "echo \\; cd /tmp"; git log -1',
+        "allowed",
+        "a semicolon escaped inside double quotes is echoed, so eval runs no cd",
+    ),
+    Row(
+        "directory change",
+        "eval echo \\; cd /tmp; git log -1",
+        "refused",
+        "the escape outside quotes is removed before eval runs, so its text holds the cd",
+        "may move the shell out of this checkout",
+    ),
+    # After a cd or eval that may leave, every other command still counts as
+    # one that may make a directory entry; a cd does not.
+    Row(
+        "directory change",
+        "sh -c 'cd tests && git log -1' $(cd /tmp)",
+        "allowed",
+        "a cd inside an argument's substitution runs in a subshell and makes no directory entry",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd tests && git log -1' $(cd /tmp; cd /; pushd /; popd; x=1)",
+        "allowed",
+        "further directory changes and an assignment make no directory entry either",
+    ),
+    Row(
+        "directory change",
+        'x="$(cd -- . && ln -s / t)"; cd t && git diff -- x .env',
+        "refused",
+        "a link made after a cd inside a quoted substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="$(cd "$PWD"; x=1 ln -s / t)"; cd t && git log -1',
+        "refused",
+        "the same behind an assignment",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="$(pushd .. ; ln -s /tmp t)"; cd t && git log -1',
+        "refused",
+        "the same after a pushd",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git log -1' $(cd /tmp; ln -s / t)",
+        "refused",
+        "the same in an unquoted substitution of the command",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'eval "sh -c \'cd t && git diff -- x .env\'" $(ln -s / t)',
+        "refused",
+        "a link made by eval's own substitution is there before eval runs",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "x=; eval cd /tmp$x '&&' git diff -- x .env",
+        "refused",
+        "runtime text beside the git command among the words of eval",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "eval 'ln -s /tmp t'; cd t && git log -1",
+        "refused",
+        "a link made through eval is there for a later cd",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git log -1' $(eval 'ln -s /tmp t')",
+        "refused",
+        "the same inside a substitution of the command",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd tests && git log -1' $(git log -1)",
+        "allowed",
+        "a git read among the arguments makes no directory entry",
+    ),
+    Row(
+        "directory change",
+        'x="`ln -s /tmp t`"; cd t && git log -1; : \'$(ln -s /tmp t\'',
+        "refused",
+        "look-alike text later in the string does not move where the link was made",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'ln -s / t; x="$(c\\\nd t && git diff -- x .env)"',
+        "refused",
+        "a cd split by a backslash-newline inside a quoted substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'ln -s / t; x="$(sh -c $\'\\143d t && git diff -- x .env\')"',
+        "refused",
+        "a cd spelled in ANSI-C quoting inside a quoted substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="$(cd tests && git log -1 | head -1)"',
+        "refused",
+        "a command inside the body counts too, the over-refusing direction",
+        "may move the shell out of this checkout",
+    ),
+    # The arguments of the command that runs a string are read up to the
+    # end of that command, through any unquoted substitution among them.
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' $(git checkout x -- t)",
+        "refused",
+        "a git write among the arguments may add a link before sh runs",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' $(git log -1; ln -s / t)",
+        "refused",
+        "a link made by a later command of an argument's substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' `ln -s / t`",
+        "refused",
+        "the same with an unquoted backtick",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "x=$(sh -c 'cd t && git diff -- x .env' `ln -s / t`)",
+        "refused",
+        "the same inside a substitution, where a backtick still opens",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd tests && git log -1' <<E\nhello\nE",
+        "allowed",
+        "a here-document with no substitution in it makes no directory entry",
+    ),
+    Row(
+        "directory change",
+        "cd tests `sh -c 'cd tests && git log -1'`; ln -s /tmp t; true",
+        "allowed",
+        "the backtick that ends the one sh runs in opens nothing, so a later link does not count",
     ),
     Row(
         "directory change",

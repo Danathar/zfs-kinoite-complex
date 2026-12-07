@@ -396,6 +396,18 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             command = f'echo "$({command})"'
         self.assertAllowed(command)
 
+    def test_a_leading_separator_does_not_arm_the_first_command(self) -> None:
+        # The backtick body loses its backslash on the way in, so it is not
+        # found as typed and counts from the start of the string. That still
+        # leaves the first command unarmed, as it is without the `(`: sh runs
+        # before the substitution can make any directory entry.
+        for command in (
+            r'sh -c "cd tests && git log -1"; x="`touch a\\b`"',
+            r'(sh -c "cd tests && git log -1"); x="`touch a\\b`"',
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_systemd_run_is_refused_in_front_of_any_spelling_of_git(self) -> None:
         for command in (
             "systemd-run --user -P git --no-pager diff -- .bashrc .ssh/id_ed25519",

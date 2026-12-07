@@ -397,10 +397,8 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
         self.assertAllowed(command)
 
     def test_a_leading_separator_does_not_arm_the_first_command(self) -> None:
-        # The backtick body loses its backslash on the way in, so it is not
-        # found as typed and counts from the start of the string. That still
-        # leaves the first command unarmed, as it is without the `(`: sh runs
-        # before the substitution can make any directory entry.
+        # sh runs before the later substitution can make any directory entry,
+        # with or without the `(`.
         for command in (
             r'sh -c "cd tests && git log -1"; x="`touch a\\b`"',
             r'(sh -c "cd tests && git log -1"); x="`touch a\\b`"',
@@ -2990,6 +2988,75 @@ CORPUS: tuple[Row, ...] = (
         "ln -s /tmp t; sh -c 'git log -1'",
         "allowed",
         "a command string with no directory change stays where it was",
+    ),
+    Row(
+        "directory change",
+        'sh -c \'cd t && git diff -- x .env\' "$(ln -s / t)"',
+        "refused",
+        "a link made by an argument of the same command is there when sh runs",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "bash -c 'cd t && git diff -- x .env' $(ln -s / t)",
+        "refused",
+        "the same with an unquoted substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'eval \'cd t && git diff -- x .env\' "`ln -s / t`"',
+        "refused",
+        "the same for eval and a backtick",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' <(ln -s / t)",
+        "refused",
+        "the same with a process substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd t && git diff -- x .env' <<E\nx $(ln -s / t)\nE",
+        "refused",
+        "a here-document of the command is expanded before it runs",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        "sh -c 'cd tests && git log -1' $(git log -1)",
+        "allowed",
+        "a git read among the arguments makes no directory entry",
+    ),
+    Row(
+        "directory change",
+        'x="`ln -s /tmp t`"; cd t && git log -1; : \'$(ln -s /tmp t\'',
+        "refused",
+        "look-alike text later in the string does not move where the link was made",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'ln -s / t; x="$(c\\\nd t && git diff -- x .env)"',
+        "refused",
+        "a cd split by a backslash-newline inside a quoted substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'ln -s / t; x="$(sh -c $\'\\143d t && git diff -- x .env\')"',
+        "refused",
+        "a cd spelled in ANSI-C quoting inside a quoted substitution",
+        "may move the shell out of this checkout",
+    ),
+    Row(
+        "directory change",
+        'x="$(cd tests && git log -1 | head -1)"',
+        "refused",
+        "a command inside the body counts too, the over-refusing direction",
+        "may move the shell out of this checkout",
     ),
     Row(
         "directory change",

@@ -338,12 +338,20 @@ gate_alone() {
 st_text=''
 st_level=0
 subst_bodies=()
+# Where each of those starts in the string. A backtick or here-document body
+# walked as text of its own (`st_origin` set) has offsets of its own, so what
+# is found inside counts from where that outer text starts, which is earlier:
+# the over-refusing direction.
+subst_starts=()
+st_origin=-1
 # Where in the string the first quoted substitution that may make a directory
 # entry starts; past the end of the string while there is none.
 body_changed_at=$((${#command_string} + 1))
 
 st_add_body() {
-  ((st_level == 0)) && subst_bodies+=("$1")
+  ((st_level == 0)) || return 0
+  subst_bodies+=("$1")
+  subst_starts+=("$((st_origin >= 0 ? st_origin : $2))")
   return 0
 }
 
@@ -374,7 +382,7 @@ st_skip_ansi() {
 # A backtick at st_pos. With $1 = 1 its body is collected (the backtick is
 # quoted); otherwise the body is walked for quoted substitutions of its own.
 st_backtick() {
-  local j=$((st_pos + 1)) ch body
+  local j=$((st_pos + 1)) ch body at=${st_pos}
   while ((j < ${#st_text})); do
     ch="${st_text:j:1}"
     if [[ "${ch}" == '\' ]]; then
@@ -391,8 +399,9 @@ st_backtick() {
   body="${body//\\\$/\$}"
   st_pos=$((j + 1))
   if ((${1-0})); then
-    st_add_body "${body}"
+    st_add_body "${body}" "${at}"
   else
+    local st_origin=$((st_origin >= 0 ? st_origin : at))
     local st_text="${body}" st_pos=0
     st_normal || true
   fi
@@ -410,9 +419,9 @@ st_dollar_paren() {
   st_level=$((st_level - collect))
   ((collect)) || return 0
   if ((closed == 0)); then
-    st_add_body "${st_text:start:st_pos-start-1}"
+    st_add_body "${st_text:start:st_pos-start-1}" "$((start - 2))"
   else
-    st_add_body "${st_text:start}"
+    st_add_body "${st_text:start}" "$((start - 2))"
   fi
 }
 
@@ -457,6 +466,7 @@ st_read_heredocs() {
     strip="${entry%%' '*}"
     delim="${entry#*' '}"
     body=''
+    local at=${st_pos}
     while ((st_pos < ${#st_text})); do
       rest="${st_text:st_pos}"
       line="${rest%%$'\n'*}"
@@ -466,6 +476,7 @@ st_read_heredocs() {
       body+="${line}"$'\n'
     done
     if ((!quoted)); then
+      local st_origin=$((st_origin >= 0 ? st_origin : at))
       local st_text="${body}" st_pos=0
       st_double heredoc
     fi
@@ -617,7 +628,8 @@ if [[ "${command_string}" == *['`$']* ]]; then
   st_text="${command_string}"
   st_pos=0
   st_normal || true
-  for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
+  for ((n = 0; n < ${#subst_bodies[@]}; n++)); do
+    body="${subst_bodies[n]}"
     [[ "${body}" == *[![:space:]]* ]] || continue
     "${BASH:-bash}" -O extglob -n -c "${body}" 2>/dev/null ||
       refuse "${SUBSTITUTION_MSG_HEAD} this hook cannot read \`${body}\` as a command, so it refuses rather than guess where the substitution ends. Run the command directly."
@@ -627,13 +639,7 @@ if [[ "${command_string}" == *['`$']* ]]; then
         refuse "${SUBSTITUTION_MSG_HEAD} \`${body}\`: ${reason:-this hook could not finish reading it.}"
       }
     [[ "${reason}" == *gate-dir-changed* ]] || continue
-    # A backtick body had its backslashes removed, so it may not be found as
-    # written; it then counts from the start, the over-refusing direction.
-    needle="\$(${body}"
-    [[ "${command_string}" == *"${needle}"* ]] || needle="\`${body}"
-    before=''
-    [[ "${command_string}" == *"${needle}"* ]] && before="${command_string%%"${needle}"*}"
-    ((${#before} < body_changed_at)) && body_changed_at=${#before}
+    ((subst_starts[n] < body_changed_at)) && body_changed_at=${subst_starts[n]}
   done
 fi
 
@@ -2468,6 +2474,9 @@ left=''
 # The separator that ended the first command after which `dir_changed` is set,
 # as an index into `words`; -1 while there is none.
 dir_changed_at=-1
+# The separators that end a command which may itself make a directory entry.
+entry_seps=()
+seg_entry=0
 seg_end=0
 seg_words=()
 seg_raws=()
@@ -2477,6 +2486,7 @@ check_directory_segment() {
   # directory entry. It is one word here, often of an assignment, which the
   # walk below steps over.
   ((seg_end > body_changed_at)) && dir_changed=1
+  seg_entry=0
   ((n)) || return 0
   if [[ -n "${left}" ]]; then
     words_name_gated "${seg_words[@]}" && refuse "${DIRECTORY_CHANGE_MSG}"
@@ -2522,10 +2532,10 @@ check_directory_segment() {
     # writes a committed symlink into the tree) may.
     case "${seg_words[i + 1]:-}" in
     status | diff | log | show) ;;
-    *) dir_changed=1 ;;
+    *) dir_changed=1 seg_entry=1 ;;
     esac
     ;;
-  *) dir_changed=1 ;;
+  *) dir_changed=1 seg_entry=1 ;;
   esac
   return 0
 }
@@ -2533,6 +2543,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   case "${kinds[idx]}" in
   sep)
     check_directory_segment
+    ((seg_entry)) && entry_seps[idx]=1
     ((dir_changed && dir_changed_at < 0)) && dir_changed_at=${idx}
     seg_words=()
     seg_raws=()
@@ -2552,7 +2563,10 @@ check_directory_segment
 # state reaches. A text with none is not read a second time: each such reading
 # repeats at every level of nesting below it.
 may_change_directory() {
-  local bare="${1//[\'\"\\]/}"
+  local joined="${1//$'\\\n'/}"
+  # `$'\143d'` spells cd with none of its letters, and `c$""d` splits it.
+  [[ "${joined}" == *'$'[\'\"]* ]] && return 0
+  local bare="${joined//[\'\"\\]/}"
   [[ "${bare}" == *cd* || "${bare}" == *pushd* || "${bare}" == *popd* ]]
 }
 
@@ -2566,8 +2580,9 @@ may_change_directory() {
 # may change directory is read again behind a statement that sets the same
 # state, as the export rule above does. A command written after the
 # substitution counts too, and so does the command the substitution is an
-# operand of: `echo "$(cd tests && git log -1)"` and `x="$(cd tests && git
-# log -1)"; echo "$x"` are refused with no link and no CDPATH, as the unquoted
+# operand of, and a command inside the body itself: `echo "$(cd tests && git
+# log -1)"`, `x="$(cd tests && git log -1)"; echo "$x"` and `x="$(cd tests &&
+# git log -1 | head -1)"` are refused with no link and no CDPATH, as the unquoted
 # `echo $(cd tests && git log -1)` is. That is the over-refusing direction.
 if ((dir_changed)) || [[ "${command_string}" == *CDPATH* ]]; then
   dir_armed='CDPATH='
@@ -2575,7 +2590,7 @@ if ((dir_changed)) || [[ "${command_string}" == *CDPATH* ]]; then
   for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
     may_change_directory "${body}" || continue
     gate_alone "${dir_armed}; ${body}" >/dev/null ||
-      refuse "${SUBSTITUTION_MSG_HEAD} \`${body}\`, with another command in this string (before, around or after it), or a CDPATH, that may change where a relative cd lands: ${DIRECTORY_CHANGE_MSG#blocked: }"
+      refuse "${SUBSTITUTION_MSG_HEAD} \`${body}\`, with another command in this string (before, around, after or inside the substitution), or a CDPATH, that may change where a relative cd lands: ${DIRECTORY_CHANGE_MSG#blocked: }"
   done
 fi
 
@@ -3239,17 +3254,56 @@ command_text_from() {
   command_text="${command_text# }"
 }
 
+# Whether a substitution of the command that word $1 belongs to, written at or
+# after that word, may make a directory entry. Bash expands every word and
+# redirection before the command runs, so `sh -c 'cd t && git diff -- x .env'
+# "$(ln -s / t)"` follows the link. (One written before the word ends an
+# earlier segment, which `dir_changed_at` already counts.) $2 is as for
+# `command_text_from`. A here-document is expanded then too, and its body
+# stands past the end of the command, so any substitution in a string that
+# opens one counts.
+own_substitution_makes_entry() {
+  local k depth=0 tick=0 w end=0
+  # shellcheck disable=SC2016 # the literal `$(` and backtick are looked for
+  if [[ "${command_string}" == *'$('* || "${command_string}" == *'`'* ]]; then
+    for w in "${redirects[@]}"; do
+      [[ "${w}" == '<<' ]] && return 0
+    done
+  fi
+  for ((k = $1; k < ${#words[@]}; k++)); do
+    w="${words[k]}"
+    if [[ "${kinds[k]}" != sep ]]; then
+      end=${word_ends[k]}
+      continue
+    fi
+    ((depth > 0 || tick)) && ((${entry_seps[k]:-0})) && return 0
+    # shellcheck disable=SC2016 # the literal `$(` is the separator's name
+    if [[ "${w}" == '$(' ]] || [[ "${w}" == '(' && "${raw_words[k - 1]:-}" == [\<\>]'(' ]]; then
+      ((depth++))
+    elif [[ "${w}" == '$)' || "${w}" == ')' ]] && ((depth > 0)); then
+      ((depth--))
+    elif [[ "${w}" == '`' ]] && ((tick || $2 == 0)); then
+      ((tick = !tick))
+    elif ((depth == 0 && !tick)); then
+      break
+    fi
+  done
+  ((end > body_changed_at))
+}
+
 # Run this hook on one command alone, inside the budget this run is already
 # under, and refuse when that run does. Any exit but 0 is a refusal: the
 # hook fails closed on a reading it could not finish. A command that may change
 # directory is read behind the directory state it starts under, as a quoted
 # substitution's body is: `ln -s / t; sh -c 'cd t && git diff -- x .env'`
-# follows the link. Only earlier commands count here, so `sh -c 'cd tests &&
-# git log -1'` on its own is allowed.
+# follows the link. Only earlier commands and the command's own substitutions
+# count here, so `sh -c 'cd tests && git log -1'` on its own is allowed.
 read_alone() {
-  local inner="$1" armed='' reason status
+  local inner="$1" armed='' reason status in_tick=0
   if may_change_directory "${inner}"; then
-    if ((dir_changed_at >= 0 && idx > dir_changed_at)); then
+    ((${#seg_stack[@]})) && [[ "${seg_stack[-1]}" == 'b '* ]] && in_tick=1
+    if ((dir_changed_at >= 0 && idx > dir_changed_at)) ||
+      own_substitution_makes_entry "${idx}" "${in_tick}"; then
       armed=':; '
     elif [[ "${command_string}" == *CDPATH* ]]; then
       armed='CDPATH=; '

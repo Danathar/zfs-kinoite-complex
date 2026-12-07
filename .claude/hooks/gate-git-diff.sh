@@ -2575,7 +2575,7 @@ if ((dir_changed)) || [[ "${command_string}" == *CDPATH* ]]; then
   for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
     may_change_directory "${body}" || continue
     gate_alone "${dir_armed}; ${body}" >/dev/null ||
-      refuse "${SUBSTITUTION_MSG_HEAD} \`${body}\`, after a command of this string that may change where a relative cd lands: ${DIRECTORY_CHANGE_MSG#blocked: }"
+      refuse "${SUBSTITUTION_MSG_HEAD} \`${body}\`, with another command in this string (before, around or after it), or a CDPATH, that may change where a relative cd lands: ${DIRECTORY_CHANGE_MSG#blocked: }"
   done
 fi
 

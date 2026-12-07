@@ -372,12 +372,14 @@ for each copy, and only a dispatch with `delete: true` deletes.
 A held run records the kernel it skipped as `kernel_held_from` in the
 build-input manifest and as the `org.zfs-kinoite-complex.kernel-held-from`
 image label. `akmods-failure-triage.yml` keeps a "Kernel held" issue open
-while builds are held, and the OpenZFS/kernel badge says so. The hold lifts by
-itself as soon as an OpenZFS release supports the newer kernel: that release
-triggers a scheduled build (`zfs-version-advanced`) when it is a new patch on
-the current line, or an `x.y.1` or later on a newer line that the current line
-cannot match (see "Choosing The OpenZFS Release"). The newest base then
-qualifies again and the issue closes.
+while builds are held, and the OpenZFS/kernel badge says so. The issue carries
+the hive tracking marker (`<!-- hive:tracking -->`), so agents and the hive
+leave it alone and only the workflow closes it. The hold lifts by itself as soon
+as an OpenZFS release supports the newer kernel: that release triggers a
+scheduled build (`zfs-version-advanced`) when it is a new patch on the current
+line, or an `x.y.1` or later on a newer line that the current line cannot match
+(see "Choosing The OpenZFS Release"). The newest base then qualifies again and
+the issue closes.
 
 What a hold costs: the held base is all of Fedora as it was on that day, not
 only its kernel, so Fedora updates (security fixes included) wait until the

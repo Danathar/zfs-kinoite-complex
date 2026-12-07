@@ -6,7 +6,7 @@
   "AKMODS_REPO": "zfs-kinoite-complex-akmods",
   "DEFAULT_BASE_IMAGE": "quay.io/fedora-ostree-desktops/kinoite:44",
   "STABLE_SIGNAL_IMAGE": "quay.io/fedora-ostree-desktops/kinoite:44",
-  "DEFAULT_BUILD_CONTAINER_IMAGE": "ghcr.io/ublue-os/devcontainer@sha256:f0b85d005e01c0e5cf232fd91852a86423d3a4efa1f265e0fd5907aff54f574d",
-  "DEFAULT_BREW_IMAGE": "ghcr.io/ublue-os/brew@sha256:5f432f48d8638406765feffbbb2f2f1e20c22a3e9e6d718605f40e67af18545c",
+  "DEFAULT_BUILD_CONTAINER_IMAGE": "ghcr.io/ublue-os/devcontainer@sha256:5355079721d07e3f7149184c630682183693cf1f65941ce6f92d961cd3468a77",
+  "DEFAULT_BREW_IMAGE": "ghcr.io/ublue-os/brew@sha256:24e334c634da33caac0b4e740780477195a1ef23651810edd89e3da3a519cd75",
   "DEFAULT_ZFS_MINOR_VERSION": "2.4"
 }

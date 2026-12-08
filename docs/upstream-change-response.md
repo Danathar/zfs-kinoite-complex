@@ -25,7 +25,8 @@ Identify the failed job and exact step before changing repository code:
 4. inspect the relevant upstream repository or runner change
 
 If that artifact is missing, the run failed at or before input resolution:
-either the `preflight` gate failed and `build-zfs-akmods` never started, or
+either the `preflight` gate failed and `build-zfs-akmods` never started, the
+akmods job's `podman build` smoke test failed before input resolution, or
 `resolve-build-inputs` raised before the manifest was written. No job log
 carries the six values in that case, because both resolvers print their
 results only after they succeed and none of the values were resolved at all.

@@ -344,6 +344,123 @@ class AkmodsBuildAndPublishTests(unittest.TestCase):
 
         run_cmd.assert_not_called()
 
+    def test_smoke_build_uses_the_real_builds_volume_form_and_tmpdir(self) -> None:
+        calls: list[tuple[list[str], str | None]] = []
+        contexts: list[Path] = []
+
+        with (
+            tempfile.TemporaryDirectory() as tempdir,
+            patch.object(script, "BUILDAH_TMPDIR", Path(tempdir) / "akmods-tmp"),
+            patch.dict(script.os.environ, {}, clear=True),
+        ):
+
+            def record(args: list[str], **_kwargs: object) -> str:
+                calls.append((list(args), script.os.environ.get("TMPDIR")))
+                if args[1] == "build":
+                    context = Path(args[-1])
+                    contexts.append(context)
+                    self.assertEqual(context.parent, Path("/tmp"))
+                    self.assertEqual(
+                        (context / "Containerfile").read_text(encoding="utf-8"),
+                        "FROM scratch\nCOPY x /x\n",
+                    )
+                    self.assertTrue((context / "x").is_file())
+                    self.assertTrue((context / "volume").is_dir())
+                return ""
+
+            with (
+                patch.object(script, "run_cmd", side_effect=record),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                script.smoke_main()
+
+            tmp = str(Path(tempdir) / "akmods-tmp")
+            context = contexts[0]
+            self.assertEqual(
+                calls,
+                [
+                    (
+                        [
+                            "podman",
+                            "build",
+                            "-f",
+                            str(context / "Containerfile"),
+                            "--volume",
+                            f"{context / 'volume'}:/kernel_cache:ro,z",
+                            "--tag",
+                            script.SMOKE_IMAGE_TAG,
+                            str(context),
+                        ],
+                        tmp,
+                    ),
+                    (["podman", "rmi", script.SMOKE_IMAGE_TAG], tmp),
+                ],
+            )
+            self.assertFalse(context.exists())
+
+    def test_a_failed_smoke_build_fails_and_cleans_up(self) -> None:
+        contexts: list[Path] = []
+
+        def fail(args: list[str], **_kwargs: object) -> str:
+            contexts.append(Path(args[-1]))
+            raise CiToolError("mounting an overlay over build context directory")
+
+        with (
+            tempfile.TemporaryDirectory() as tempdir,
+            patch.object(script, "BUILDAH_TMPDIR", Path(tempdir) / "akmods-tmp"),
+            patch.dict(script.os.environ, {}, clear=True),
+            patch.object(script, "run_cmd", side_effect=fail),
+            self.assertRaisesRegex(CiToolError, "overlay over build context"),
+        ):
+            script.smoke_main()
+
+        self.assertFalse(contexts[0].exists())
+
+    def test_smoke_build_streams_its_output_and_tolerates_a_removed_context(self) -> None:
+        kwargs_by_command: dict[str, dict[str, object]] = {}
+
+        with (
+            tempfile.TemporaryDirectory() as tempdir,
+            patch.object(script, "BUILDAH_TMPDIR", Path(tempdir) / "akmods-tmp"),
+            patch.dict(script.os.environ, {}, clear=True),
+        ):
+            context: list[Path] = []
+
+            def record(args: list[str], **kwargs: object) -> str:
+                kwargs_by_command[args[1]] = kwargs
+                if args[1] == "build":
+                    context.append(Path(args[-1]))
+                else:
+                    # `podman rmi` is the last command; remove the context so the
+                    # cleanup afterwards has nothing left to delete.
+                    script.shutil.rmtree(context[0])
+                return ""
+
+            with (
+                patch.object(script, "run_cmd", side_effect=record),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                script.smoke_main()
+
+        # The build's output is the diagnostic when it fails, so it is not captured.
+        self.assertIs(kwargs_by_command["build"]["capture_output"], False)
+        self.assertNotIn("capture_output", kwargs_by_command["rmi"])
+
+    def test_the_akmods_job_runs_the_smoke_test_on_every_run_before_the_cache_check(self) -> None:
+        text = (
+            Path(__file__).resolve().parent.parent / ".github" / "workflows" / "build.yml"
+        ).read_text(encoding="utf-8")
+        job = text.split("\n  build-zfs-akmods:\n", 1)[1].split("\n  sign-akmods-cache:\n", 1)[0]
+        step = job.split("- name: Smoke-test podman build in the akmods build container\n", 1)[1]
+        step = step.split("\n\n", 1)[0]
+        self.assertIn("python3 -m ci_tools.cli akmods-podman-smoke", step)
+        # No condition: it must run on a cache hit too.
+        self.assertNotIn("if:", step)
+        self.assertLess(
+            job.index("akmods-podman-smoke"),
+            job.index("uses: ./.github/actions/prepare-main-akmods"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

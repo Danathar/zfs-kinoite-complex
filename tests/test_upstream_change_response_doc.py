@@ -806,13 +806,14 @@ class FirstTriageRecordTests(unittest.TestCase):
 
 class FirstTriageEarlyFailureTests(unittest.TestCase):
     """
-    The paragraph under the list, against the two runs where step 2's artifact never exists.
+    The paragraph under the list, against the runs where step 2's artifact never exists.
 
     Step 2 sends a responder to `build-inputs-<run_id>`, which the prepare action uploads after
-    it has resolved the inputs and written the manifest. Two failures land before that upload
+    it has resolved the inputs and written the manifest. Three failures land before that upload
     and leave no artifact to open: `preflight` failing, which stops `build-zfs-akmods` from
-    starting at all, and `resolve-build-inputs` raising inside the composite action. Neither
-    leaves the values in a log either, because both resolvers print only after they return, so
+    starting at all, the akmods job's `podman build` smoke test failing ahead of the composite
+    action, and `resolve-build-inputs` raising inside it. None leaves the values in a log
+    either, because the resolvers print only after they return, so
     the paragraph has to say what is actually recoverable -- the configured starting points in
     `ci/defaults.json` -- and that the derived values do not exist for that run. Each half is
     joined below, and the two "print only on success" claims are executed. Its remaining
@@ -824,8 +825,9 @@ class FirstTriageEarlyFailureTests(unittest.TestCase):
         self.prose = _trailing_prose(_section(DOC_TEXT, "## First triage"))
         self.action = PREPARE_ACTION.read_text(encoding="utf-8")
 
-    def test_the_paragraph_names_the_two_runs_that_have_no_manifest(self) -> None:
+    def test_the_paragraph_names_the_runs_that_have_no_manifest(self) -> None:
         self.assertIn("preflight", self.prose)
+        self.assertIn("smoke test", self.prose)
         self.assertIn("build-zfs-akmods", self.prose)
         self.assertIn("resolve-build-inputs", self.prose)
 

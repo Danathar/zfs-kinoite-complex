@@ -52,6 +52,13 @@ rules: outside `build.yml` no `environment` key, no `inherit` value, no remote r
 and none of `production-signing`, `cosign_private_key` and `signing_secret` in any case, and in
 every file, `build.yml` included, no `secrets` other than `secrets.NAME`. The text checks stay;
 this one is added on top. It fails rather than skips without PyYAML, which test.yml installs.
+
+The `production-signing` environment check reads build.yml the same way. Its jobs are the ones
+PyYAML decodes, not a split of the text on job headers, so a header spelled `"leak":`, `leak :` or
+`leak: &a` is still its own job. Every whole job that reads `secrets.SIGNING_SECRET` anywhere inside
+it (a step, a job-level `env`, `container.credentials`) must declare `environment:
+production-signing`, and no top-level key other than `jobs` (a workflow-level `env`, `run-name`) may
+read the key at all.
 """
 
 from __future__ import annotations
@@ -239,9 +246,6 @@ class SigningKeySectionTests(unittest.TestCase):
 ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
 BUILD_KEY = "workflows/build.yml"
 SIGNING_SECRET_NAME = "SIGNING_SECRET"
-ENVIRONMENT_LINE_RE = re.compile(r"(?m)^    environment:\s*production-signing\s*$")
-JOBS_SECTION_RE = re.compile(r"(?m)^jobs:[ \t]*(?:#.*)?$\n?")
-JOB_HEADER_RE = re.compile(r"(?m)^  ([\w-]+):[ \t]*(?:#.*)?\n")
 ENVIRONMENT_KEY_RE = re.compile(r"""["']?\benvironment\b["']?\s*:""")
 INHERIT_RE = re.compile(r"\binherit\b")
 REMOTE_WORKFLOW_RE = re.compile(r"[\w.-]+/[\w.-]+/\.github/workflows/")
@@ -285,24 +289,74 @@ def signing_environment_users(texts: dict[str, str]) -> set[str]:
     return {key for key, text in texts.items() if SIGNING_ENV in text}
 
 
-def jobs_by_name(text: str) -> dict[str, str]:
-    """Each job of a workflow's text -> its block, split on the two-space job headers under `jobs:`.
+def decoded_scalars(root: object) -> list[str]:
+    """Each mapping key and scalar of a tree PyYAML's BaseLoader decoded, so an escape cannot hide a word.
 
-    The `jobs:` line may carry trailing spaces or a trailing comment.
+    A container an alias reaches twice is walked once.
     """
 
-    parts = JOB_HEADER_RE.split(JOBS_SECTION_RE.split(text, maxsplit=1)[1])
-    return dict(zip(parts[1::2], parts[2::2]))
+    found: list[str] = []
+    pending = [root]
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if isinstance(node, str):
+            found.append(node)
+        elif id(node) not in seen:
+            seen.add(id(node))
+            if isinstance(node, dict):
+                pending.extend(node.keys())
+                pending.extend(node.values())
+            elif isinstance(node, list):
+                pending.extend(node)
+    return found
+
+
+def reads_signing_key(node: object) -> bool:
+    """Whether a decoded workflow value names `secrets.SIGNING_SECRET` anywhere inside it, keys included."""
+
+    return any(f"secrets.{SIGNING_SECRET_NAME}" in scalar for scalar in decoded_scalars(node))
+
+
+def build_tree(build_text: str) -> dict[str, object]:
+    """build.yml as PyYAML's BaseLoader decodes it; fails rather than skips without PyYAML."""
+
+    if yaml is None:
+        raise AssertionError("PyYAML is not installed, so build.yml cannot be checked")
+    tree = yaml.load(build_text, Loader=yaml.BaseLoader)
+    assert isinstance(tree, dict) and isinstance(tree.get("jobs"), dict), "build.yml has no jobs mapping"
+    return tree
+
+
+def jobs_reading_key(build_text: str) -> list[str]:
+    """The build.yml jobs, whole, as YAML parses them, that read the signing secret anywhere inside.
+
+    The jobs are the ones YAML parses, not a split of the text: a header spelled `"leak":`, `leak :`
+    or `leak: &a` would be missed by a split, and its job would pass as part of the one above. A
+    read in `container.credentials` or a job-level `env` counts the same as one in a step.
+    """
+
+    return [name for name, job in build_tree(build_text)["jobs"].items() if reads_signing_key(job)]
 
 
 def jobs_reading_key_without_environment(build_text: str) -> list[str]:
     """The build.yml jobs that read the signing secret without declaring `environment: production-signing`."""
 
+    jobs = build_tree(build_text)["jobs"]
     return [
         name
-        for name, block in jobs_by_name(build_text).items()
-        if f"secrets.{SIGNING_SECRET_NAME}" in block and not ENVIRONMENT_LINE_RE.search(block)
+        for name in jobs_reading_key(build_text)
+        if not isinstance(jobs[name], dict) or jobs[name].get("environment") != SIGNING_ENV
     ]
+
+
+def build_keys_reading_key_outside_jobs(build_text: str) -> list[str]:
+    """The build.yml top-level keys other than `jobs` under which the signing secret is read.
+
+    A workflow-level `env` reaches every step of every job, with no job naming the secret.
+    """
+
+    return [key for key, value in build_tree(build_text).items() if key != "jobs" and reads_signing_key({key: value})]
 
 
 def secrets_beyond(texts: dict[str, str], allowed: set[str]) -> dict[str, list[str]]:
@@ -438,12 +492,15 @@ class SigningSecretBoundaryTests(unittest.TestCase):
         self.assertEqual(signing_secret_readers(self.texts), {BUILD_KEY})
 
     def test_every_build_job_that_reads_it_declares_the_production_signing_environment(self) -> None:
-        build = self.texts[BUILD_KEY]
+        build = ci_files()[BUILD_KEY]
         self.assertTrue(
-            [name for name, block in jobs_by_name(build).items() if f"secrets.{SIGNING_SECRET_NAME}" in block],
+            jobs_reading_key(build),
             "no build.yml job reads the signing secret any more; update or drop this test",
         )
         self.assertEqual(jobs_reading_key_without_environment(build), [])
+
+    def test_build_yml_does_not_read_the_signing_secret_outside_its_jobs(self) -> None:
+        self.assertEqual(build_keys_reading_key_outside_jobs(ci_files()[BUILD_KEY]), [])
 
     def test_the_production_signing_environment_appears_only_in_build_yml(self) -> None:
         self.assertEqual(signing_environment_users(self.texts), {BUILD_KEY})
@@ -504,6 +561,36 @@ class SigningSecretBoundaryNegativeTests(unittest.TestCase):
     def test_a_build_job_reading_the_key_without_the_environment_is_caught(self) -> None:
         self.assertEqual(jobs_reading_key_without_environment(self.BUILD), [])
         self.assertEqual(jobs_reading_key_without_environment(self.OTHER), ["leak"])
+
+    def test_a_job_without_the_environment_is_caught_however_its_header_is_spelled(self) -> None:
+        body = "\n    runs-on: x\n    steps:\n      - run: echo ${{ secrets.SIGNING_SECRET }}\n"
+        for header in ("  leak:", "  leak:  # c", "  leak: ", '  "leak":', "  'leak':", "  leak :", "  leak: &a"):
+            with self.subTest(header=header):
+                self.assertEqual(jobs_reading_key_without_environment(self.BUILD + header + body), ["leak"])
+
+    def test_a_whole_job_read_in_container_credentials_without_the_environment_is_caught(self) -> None:
+        leak = (
+            '  "leak":\n    runs-on: x\n    container:\n      image: x\n      credentials:\n'
+            "        username: u\n        password: ${{ secrets.SIGNING_SECRET }}\n"
+            "    steps:\n      - run: echo hi\n"
+        )
+        self.assertEqual(jobs_reading_key_without_environment(self.BUILD + leak), ["leak"])
+        gated = leak.replace("    runs-on: x\n", "    runs-on: x\n    environment: production-signing\n")
+        self.assertEqual(jobs_reading_key_without_environment(self.BUILD + gated), [])
+
+    def test_a_read_spelled_with_an_escape_in_a_job_is_caught(self) -> None:
+        leak = '  leak:\n    runs-on: x\n    env:\n      K: "${{ secrets.SIGNING\\x5fSECRET }}"\n'
+        self.assertEqual(jobs_reading_key_without_environment(self.BUILD + leak), ["leak"])
+
+    def test_the_key_read_outside_the_jobs_of_build_yml_is_caught(self) -> None:
+        self.assertEqual(build_keys_reading_key_outside_jobs(self.BUILD), [])
+        for key, block in (
+            ("env", "env:\n  K: ${{ secrets.SIGNING_SECRET }}\n"),
+            ("env", 'env: {K: "${{ secrets.SIGNING\\x5fSECRET }}"}\n'),
+            ("run-name", "run-name: ${{ secrets.SIGNING_SECRET }}\n"),
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(build_keys_reading_key_outside_jobs(block + self.BUILD), [key])
 
     def test_the_environment_named_outside_build_yml_is_caught(self) -> None:
         texts = {BUILD_KEY: self.BUILD, "workflows/other.yml": "jobs:\n  j:\n    environment: production-signing\n"}

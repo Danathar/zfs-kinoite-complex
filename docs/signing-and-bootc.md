@@ -16,6 +16,9 @@ This repository uses a self-managed cosign keypair:
 5. The image writes `/etc/containers/policy.json` and a
    `/etc/containers/registries.d/` file so future `bootc upgrade` operations
    require a matching signature for `ghcr.io/danathar/zfs-kinoite-complex`.
+   The policy starts from the base image's own (`/etc/containers/policy.json`,
+   else `/usr/share/containers/policy.json`). The build fails if neither exists
+   or if the default accepts any image.
 6. Those three in-image files govern upgrades, not the first switch. A stock
    Fedora Kinoite host has none of them, and its default policy is
    `insecureAcceptAnything`, so the operator installs the same key, policy

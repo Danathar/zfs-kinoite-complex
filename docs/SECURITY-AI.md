@@ -87,14 +87,16 @@ hold or reach the image-signing key: `cosign.pub`, `ci_tools/sign_image.py`,
 `files/scripts/configure_signing_policy.py`, the two signing actions
 (`.github/actions/install-signing-tools/` and
 `.github/actions/publish-native-image/`) and `.github/workflows/build.yml`.
-It also lists `.github/workflows/ai-fix.yml`, which holds the AI-service keys,
-and `tests/test_security_ai_doc.py`. The App labels a pull request that touches
-one `needs-owner-merge` and leaves the merge to the owner. Any other pull
+It also lists `.github/workflows/ai-fix.yml`, which holds the AI-service keys.
+The owner took `tests/test_security_ai_doc.py` off the owner-merge list on
+2026-12-11: it merges on the hive's review like other reviewed changes. The App
+labels a pull request that touches one `needs-owner-merge` and leaves the merge
+to the owner. Any other pull
 request, other workflows, the rulesets and `ci_tools/promote_stable.py`
 included, merges once the hive reviewer approves it, `Python Unit Tests` and the
 mutation check are green, and the owner has no open "changes requested".
-[`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths so
-that GitHub asks for the owner's review
+[`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths, and still
+`tests/test_security_ai_doc.py`, so that GitHub asks for the owner's review
 ([`branch-protection.md`](./branch-protection.md#the-ruleset)). The
 `production-signing` environment still has only a branch policy and no required
 reviewer, so a workflow that is not on the list could request it and be handed

@@ -27,7 +27,7 @@ much review a change needs is [`risk-tiers.md`](./risk-tiers.md).
 | Gate | What it stops | Holds for | Explained in |
 | --- | --- | --- | --- |
 | [`.github/rulesets/main.json`](../.github/rulesets/main.json) | Any change reaching `main` except as a pull request merge. Deleting or rewriting `main`. Its one bypass actor, the Renovate app, may only merge a pull request; nothing may bypass the required check in [`main-checks.json`](../.github/rulesets/main-checks.json). | every agent and every person | [branch-protection.md](./branch-protection.md#the-ruleset) |
-| The hive's `auto_merge.human_merge_paths`, the paths [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists | The Hive app merging a pull request that touches an owner-merge path: a file that holds or reaches the image-signing key (`cosign.pub`, the signing code and policy, the two signing actions, `build.yml`), `ai-fix.yml`, which holds the AI-service keys, or `tests/test_security_ai_doc.py`. The other workflows, the rulesets and `CODEOWNERS` are not on the list; they merge on the hive reviewer's approval and green checks. The hive labels it `needs-owner-merge` and leaves the merge to the owner. GitHub does not enforce this: the ruleset's `require_code_owner_review` is `false`, and `CODEOWNERS` only asks for the owner's review. | the Hive app | [branch-protection.md](./branch-protection.md#the-ruleset) |
+| The hive's `auto_merge.human_merge_paths`, the paths [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists | The Hive app merging a pull request that touches an owner-merge path: a file that holds or reaches the image-signing key (`cosign.pub`, the signing code and policy, the two signing actions, `build.yml`), or `ai-fix.yml`, which holds the AI-service keys. The other workflows, the rulesets, `CODEOWNERS` and (since 2026-12-11) `tests/test_security_ai_doc.py` are not on the list; they merge on the hive reviewer's approval and green checks. The hive labels it `needs-owner-merge` and leaves the merge to the owner. GitHub does not enforce this: the ruleset's `require_code_owner_review` is `false`, and `CODEOWNERS` only asks for the owner's review. | the Hive app | [branch-protection.md](./branch-protection.md#the-ruleset) |
 | The required `Python Unit Tests` check in [`test.yml`](../.github/workflows/test.yml) | Merging a pull request whose unit suite, `ruff check` or per-module coverage floors fail. Many tests read the documents, so a page that drifts from the files it describes fails here too. | every agent and every person | [quality.md](./quality.md#the-gates) |
 | [`.github/policies/workflow-permissions.json`](../.github/policies/workflow-permissions.json) | A workflow's `GITHUB_TOKEN` gaining a scope the policy file does not grant. `tests/test_workflow_permissions_policy.py` fails until the same pull request changes both files. | every agent | [SECURITY-AI.md](./SECURITY-AI.md#what-an-agent-may-do-unattended) |
 | The `preflight` job in [`ai-fix.yml`](../.github/workflows/ai-fix.yml) | An agent started by a bot, from a fork, or with no credentials. The agent job it starts has no `packages: write` and no `SIGNING_SECRET`. | the agent `ai-fix.yml` starts | [multi-agent.md](./multi-agent.md#how-work-reaches-an-agent) |
@@ -79,9 +79,12 @@ Here it is not a gate any more. The ruleset sets `require_code_owner_review` to
 `false` and needs no other approval, by the owner's decision of 2026-11-23, so
 ordinary changes merge on the required check and the hive's AI reviewer.
 [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the paths the hive's
-`auto_merge.human_merge_paths` still holds for the owner, and nothing else, so
-GitHub asks for the owner's review on exactly the pull requests that wait for
-him. A catch-all `*` line would ask for his review on every pull request.
+`auto_merge.human_merge_paths` still holds for the owner, plus
+`tests/test_security_ai_doc.py`, so GitHub asks for the owner's review on the
+pull requests that wait for him. The owner took `tests/test_security_ai_doc.py`
+off the owner-merge list on 2026-12-11: it merges on the hive's review like
+other reviewed changes. A catch-all `*` line would ask for his review on every
+pull request.
 
 Renovate merges its own patch, minor, digest and pin updates once the required
 check passes. AGENTS.md section 10, "Owner's standing decisions", already

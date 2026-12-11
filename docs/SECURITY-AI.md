@@ -95,8 +95,8 @@ to the owner. Any other pull
 request, other workflows, the rulesets and `ci_tools/promote_stable.py`
 included, merges once the hive reviewer approves it, `Python Unit Tests` and the
 mutation check are green, and the owner has no open "changes requested".
-[`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths, and still
-`tests/test_security_ai_doc.py`, so that GitHub asks for the owner's review
+[`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths, so that GitHub
+asks for the owner's review
 ([`branch-protection.md`](./branch-protection.md#the-ruleset)). The
 `production-signing` environment still has only a branch policy and no required
 reviewer, so a workflow that is not on the list could request it and be handed

@@ -265,8 +265,7 @@ and the owner has no open "changes requested". The
 hive's own `auto_merge.human_merge_paths` setting holds the owner-merge paths,
 not GitHub: the App labels such a pull request `needs-owner-merge` and leaves
 the merge to the maintainer. [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths
-(and still `tests/test_security_ai_doc.py`) so that GitHub asks for the
-maintainer's review
+so that GitHub asks for the maintainer's review
 ([`risk-tiers.md`](./risk-tiers.md) has the list).
 
 Agent sessions working in this repository do not merge on their own initiative.

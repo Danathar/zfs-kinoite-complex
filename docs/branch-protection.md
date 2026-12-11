@@ -92,12 +92,10 @@ on every change to `main`. What each rule does:
   `ci_tools/promote_stable.py` and `.github/CODEOWNERS` included, merges once
   the hive reviewer approves it, `Python Unit Tests` and the mutation check are
   green, and the owner has no open "changes requested".
-  [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths, and still
-  `tests/test_security_ai_doc.py`, so GitHub asks for the owner's review on
-  those pull requests; it no longer gates anything by itself.
-  `tests/test_codeowners.py` keeps CODEOWNERS equal to its own copy of the
-  list, which also still holds that test, and fails if a catch-all `*` line
-  comes back.
+  [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths, so GitHub
+  asks for the owner's review on those pull requests; it no longer gates
+  anything by itself. `tests/test_codeowners.py` keeps CODEOWNERS equal to its
+  own copy of the list, and fails if a catch-all `*` line comes back.
 
   The cost: the hive's gate holds only the Hive app. A person or another token
   that can merge here can merge a green pull request that touches an

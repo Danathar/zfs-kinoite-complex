@@ -34,6 +34,3 @@
 # AI-service keys.
 /.github/workflows/build.yml                                  @Danathar
 /.github/workflows/ai-fix.yml                                 @Danathar
-
-# The test that pins what docs/SECURITY-AI.md says about the signing key.
-/tests/test_security_ai_doc.py                                @Danathar

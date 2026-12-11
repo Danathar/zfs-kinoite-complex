@@ -2,7 +2,7 @@
 Script: tests/test_codeowners.py
 What: Joins `.github/CODEOWNERS` to the owner-merge paths, the list the hive's `auto_merge.human_merge_paths` gate holds for this repository, to the `area/safety-critical` globs in `.github/labeler.yml`, and to the ruleset.
 Doing: Parses each CODEOWNERS line, resolves it against the tracked tree, and checks that it owns exactly the files the owner-merge paths match, and only files the safety-critical label also matches.
-Why: Since the owner's decision of 2026-11-23 GitHub no longer requires code-owner review. The hive's human_merge_paths gate is what keeps the owner on the merge button for the files that hold or reach the image-signing key, the AI-service workflow and the security document test, and CODEOWNERS is how GitHub asks for his review on those pull requests. A path missing here gets no review request, an extra path asks for a review nothing waits on, and a catch-all line asks on every pull request.
+Why: Since the owner's decision of 2026-11-23 GitHub no longer requires code-owner review. The hive's human_merge_paths gate is what keeps the owner on the merge button for the files that hold or reach the image-signing key, and the AI-service workflow, and CODEOWNERS is how GitHub asks for his review on those pull requests. A path missing here gets no review request, an extra path asks for a review nothing waits on, and a catch-all line asks on every pull request.
 Goal: Make a dropped line, a stray `*`, or a list that no longer matches the owner-merge paths fail here, in the pull request that does it.
 
 The hive's setting lives on the hive, not in this repository, so OWNER_MERGE_PATHS below is
@@ -27,7 +27,7 @@ OWNER = "@Danathar"
 # The hive's auto_merge.human_merge_paths for this repository, as narrowed on 2026-11-29, in
 # the hive's glob form. A pull request touching any of them is labelled `needs-owner-merge`
 # and waits for the owner. They are the files that hold or reach the signing key, plus
-# ai-fix.yml, which holds the AI-service keys, and the test that pins the security document.
+# ai-fix.yml, which holds the AI-service keys.
 OWNER_MERGE_PATHS = (
     "cosign.pub",
     "ci_tools/sign_image.py",
@@ -36,12 +36,7 @@ OWNER_MERGE_PATHS = (
     ".github/actions/publish-native-image/**",
     ".github/workflows/build.yml",
     ".github/workflows/ai-fix.yml",
-    "tests/test_security_ai_doc.py",
 )
-
-# Owner-merge files that are not Tier 3 (`area/safety-critical`). The test pins what the
-# security document says about the signing key, and the owner holds it for that reason.
-NOT_TIER_3 = frozenset({"tests/test_security_ai_doc.py"})
 
 
 def entries() -> list[tuple[str, list[str]]]:
@@ -124,7 +119,7 @@ class CodeownersTests(unittest.TestCase):
 
 @unittest.skipIf(yaml is None, "PyYAML not installed")
 class CodeownersAreInsideTheSafetyLabel(unittest.TestCase):
-    """Every owner-merge path is Tier 3, bar NOT_TIER_3. Most Tier 3 paths are not owner-merge paths."""
+    """Every owner-merge path is Tier 3. Most Tier 3 paths are not owner-merge paths."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -137,7 +132,7 @@ class CodeownersAreInsideTheSafetyLabel(unittest.TestCase):
     def test_every_owned_file_is_safety_critical(self) -> None:
         self.assertGreater(len(self.labelled), len(self.owned))
         self.assertEqual(
-            sorted(self.owned - self.labelled - NOT_TIER_3),
+            sorted(self.owned - self.labelled),
             [],
             "CODEOWNERS owns files that are not Tier 3",
         )

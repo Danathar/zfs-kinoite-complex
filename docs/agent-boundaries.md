@@ -79,12 +79,12 @@ Here it is not a gate any more. The ruleset sets `require_code_owner_review` to
 `false` and needs no other approval, by the owner's decision of 2026-11-23, so
 ordinary changes merge on the required check and the hive's AI reviewer.
 [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the paths the hive's
-`auto_merge.human_merge_paths` still holds for the owner, plus
-`tests/test_security_ai_doc.py`, so GitHub asks for the owner's review on the
-pull requests that wait for him. The owner took `tests/test_security_ai_doc.py`
-off the owner-merge list on 2026-12-11: it merges on the hive's review like
-other reviewed changes. A catch-all `*` line would ask for his review on every
-pull request.
+`auto_merge.human_merge_paths` still holds for the owner, and nothing else, so
+GitHub asks for the owner's review on exactly the pull requests that wait for
+him. The owner took `tests/test_security_ai_doc.py` off the owner-merge list on
+2026-12-11: it merges on the hive's review like other reviewed changes, and
+`CODEOWNERS` no longer lists it. A catch-all `*` line would ask for his review
+on every pull request.
 
 Renovate merges its own patch, minor, digest and pin updates once the required
 check passes. AGENTS.md section 10, "Owner's standing decisions", already

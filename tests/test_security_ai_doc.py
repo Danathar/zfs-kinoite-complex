@@ -16,9 +16,13 @@ says the same.
 
 The "Signing keys and secrets" section is joined to build.yml the same way: the jobs it names
 are the jobs the `production-signing` environment gates, and the key it says "exists only in
-the signing steps" of those jobs is read as a value nowhere else -- not in a job-level `env:`,
-not in another step, not in a `with:` input -- and only by a step that ends in the isolated
-signer. tests/test_workflow_build_container.py holds sign-candidate-image's step env exactly;
+the signing steps" of those jobs is read as a value nowhere else (not in a job-level `env:`,
+a `container` block or anything else outside the steps, not in another step, not in a `with:`
+input), whatever the letter case of the name, and only by a step whose script names neither the
+secret nor `COSIGN_PRIVATE_KEY` and whose last line runs the isolated signer (not a comment, an
+`echo` or a continued line that only mentions it). This is not a reading of the shell: a script that reaches
+the value without naming it (`env >> "$GITHUB_ENV"`) still passes.
+tests/test_workflow_build_container.py holds sign-candidate-image's step env exactly;
 nothing held sign-akmods-cache's, so moving the key up to that job's `env:`, where the
 third-party login action and every other step would see it, passed the suite.
 
@@ -88,6 +92,10 @@ MINTED = {"GITHUB_TOKEN"}
 BUILD = REPO_ROOT / ".github" / "workflows" / "build.yml"
 SIGNING_ENV = "production-signing"
 SIGNER = "python3 -I ci_tools/sign_image.py"
+# The signing script's last line: the signer, after nothing but `NAME="${NAME}"` assignments.
+SIGNER_LINE_RE = re.compile(r'(?:[A-Z_]+="\$\{[A-Z_]+\}" )*' + re.escape(SIGNER))
+# GitHub reads a secret's name in any letter case.
+KEY_READ_RE = re.compile(r"secrets\.SIGNING_SECRET", re.IGNORECASE)
 KEY_VALUE = "${{ secrets.SIGNING_SECRET }}"
 # A job may test that the secret is set; that yields a boolean, not the key.
 PRESENCE_CHECK = "${{ secrets.SIGNING_SECRET != '' }}"
@@ -185,10 +193,53 @@ def signing_section(text: str) -> str:
     return text.split("## Signing keys and secrets\n", 1)[1].split("### Secret inventory", 1)[0]
 
 
-def key_readers(where: object) -> bool:
-    """Whether a parsed workflow value mentions the signing secret anywhere inside it."""
+def without_allowed_env(node: dict, name: str, value: str) -> dict:
+    """The job or step without `env.<name>`, if that entry is exactly `value`."""
 
-    return "secrets.SIGNING_SECRET" in repr(where)
+    env = node.get("env")
+    if not isinstance(env, dict) or env.get(name) != value:
+        return node
+    return {**node, "env": {key: other for key, other in env.items() if key != name}}
+
+
+def signing_key_placement_violations(build_text: str) -> list[str]:
+    """Where build.yml holds the signing key other than in the one signing step of a signing job.
+
+    A signing job is one that declares the production-signing environment. Outside `steps` it may
+    read the secret only as the presence check: a job-level `env` or a `container` block reaches
+    every step, the third-party actions included. Exactly one step reads it, a plain script, as
+    `env.COSIGN_PRIVATE_KEY` and nowhere else in that step. Its script names neither the secret nor
+    `COSIGN_PRIVATE_KEY`, and its last line runs the isolated signer.
+    """
+
+    found = []
+    for name, job in build_tree(build_text)["jobs"].items():
+        readers = [step for step in job.get("steps") or [] if reads_signing_key(step)]
+        if job.get("environment") != SIGNING_ENV:
+            if readers:
+                found.append(f"{name}: a step reads the key without the {SIGNING_ENV} environment")
+            continue
+        outside = without_allowed_env(job, "HAS_SIGNING_SECRET", PRESENCE_CHECK)
+        if reads_signing_key({key: value for key, value in outside.items() if key != "steps"}):
+            found.append(f"{name}: reads the key outside its steps")
+        if len(readers) != 1:
+            found.append(f"{name}: {len(readers)} steps read the key, not one")
+            continue
+        step = readers[0]
+        if "uses" in step or "with" in step:
+            found.append(f"{name}: the step holding the key is not a plain script")
+        if reads_signing_key(without_allowed_env(step, "COSIGN_PRIVATE_KEY", KEY_VALUE)):
+            found.append(f"{name}: the signing step reads the key other than as env.COSIGN_PRIVATE_KEY")
+        run = step.get("run", "")
+        # In any case: `${{ env.cosign_private_key }}` is the same value to GitHub.
+        for word in ("SIGNING_SECRET", "COSIGN_PRIVATE_KEY"):
+            if word in run.upper():
+                found.append(f"{name}: the signing script names {word}")
+        lines = [line.strip() for line in run.rstrip().split("\n")]
+        continued = len(lines) > 1 and lines[-2].endswith("\\")
+        if continued or not SIGNER_LINE_RE.fullmatch(lines[-1]):
+            found.append(f"{name}: the step holding the key does not end in the isolated signer")
+    return found
 
 
 @unittest.skipIf(yaml is None, "PyYAML not installed")
@@ -214,33 +265,117 @@ class SigningKeySectionTests(unittest.TestCase):
     def test_no_job_level_env_holds_the_key(self) -> None:
         for name, job in self.jobs.items():
             with self.subTest(job=name):
-                env = {key: value for key, value in (job.get("env") or {}).items() if key_readers(value)}
+                env = {key: value for key, value in (job.get("env") or {}).items() if reads_signing_key(value)}
                 if name in self.gated:
                     self.assertEqual(env, {"HAS_SIGNING_SECRET": PRESENCE_CHECK})
                 else:
                     self.assertEqual(env, {})
 
     def test_the_key_reaches_one_step_per_signing_job_and_that_step_runs_the_signer(self) -> None:
-        for name, job in self.jobs.items():
-            steps = job.get("steps") or []
-            readers = [step for step in steps if key_readers(step)]
-            with self.subTest(job=name):
-                if name not in self.gated:
-                    self.assertEqual(readers, [])
-                    continue
-                self.assertEqual(len(readers), 1, f"{name}: {[step.get('name') for step in readers]}")
-                step = readers[0]
-                self.assertNotIn("uses", step)
-                self.assertNotIn("with", step)
+        self.assertEqual(signing_key_placement_violations(BUILD.read_text(encoding="utf-8")), [])
+
+
+class SigningKeyPlacementNegativeTests(unittest.TestCase):
+    """The placement check fails on each way a job can hand the key to more than its signer."""
+
+    PRESENCE = "      HAS_SIGNING_SECRET: ${{ secrets.SIGNING_SECRET != '' }}\n"
+    LOGIN = "          password: ${{ github.token }}\n"
+    KEY = "          COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}\n"
+    SIGN = "          python3 -I ci_tools/sign_image.py\n"
+    BUILD = (
+        "jobs:\n  sign:\n    environment: production-signing\n    env:\n"
+        + PRESENCE
+        + "    steps:\n      - uses: docker/login-action@abc\n        with:\n"
+        + LOGIN
+        + "      - env:\n"
+        + KEY
+        + "        run: |\n"
+        + SIGN
+    )
+    OUTSIDE = "sign: reads the key outside its steps"
+    NOT_PLAIN = "sign: the step holding the key is not a plain script"
+    NOT_AS_ENV = "sign: the signing step reads the key other than as env.COSIGN_PRIVATE_KEY"
+    NOT_SIGNER = "sign: the step holding the key does not end in the isolated signer"
+
+    def changed(self, old: str, new: str) -> list[str]:
+        self.assertEqual(self.BUILD.count(old), 1, old)
+        return signing_key_placement_violations(self.BUILD.replace(old, new))
+
+    def test_the_synthetic_signing_job_passes(self) -> None:
+        self.assertEqual(signing_key_placement_violations(self.BUILD), [])
+        assigned = '          IMAGE_REPO="${IMAGE_REPO}" python3 -I ci_tools/sign_image.py\n'
+        self.assertEqual(self.changed(self.SIGN, "          set -euo pipefail\n" + assigned), [])
+
+    def test_a_job_without_the_environment_may_not_read_the_key_in_a_step(self) -> None:
+        self.assertEqual(
+            self.changed("    environment: production-signing\n", ""),
+            ["sign: a step reads the key without the production-signing environment"],
+        )
+        other = "  other:\n    steps:\n      - run: echo hi\n  empty:\n    uses: ./x.yml\n"
+        self.assertEqual(signing_key_placement_violations(self.BUILD + other), [])
+
+    def test_the_key_in_the_job_level_env_is_refused(self) -> None:
+        for line in (
+            "      K: ${{ secrets.SIGNING_SECRET }}\n",
+            "      K: ${{ secrets.signing_secret }}\n",
+            '      K: "${{ secrets.SIGNING\\x5fSECRET }}"\n',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(self.changed(self.PRESENCE, self.PRESENCE + line), [self.OUTSIDE])
+        value = "      HAS_SIGNING_SECRET: ${{ secrets.SIGNING_SECRET }}\n"
+        self.assertEqual(self.changed(self.PRESENCE, value), [self.OUTSIDE])
+
+    def test_the_key_in_a_job_container_is_refused(self) -> None:
+        block = "    container:\n      image: x\n      env:\n        K: ${{ secrets.SIGNING_SECRET }}\n"
+        self.assertEqual(self.changed("    steps:\n", block + "    steps:\n"), [self.OUTSIDE])
+
+    def test_a_second_step_reading_the_key_is_refused_in_any_letter_case(self) -> None:
+        for name in ("SIGNING_SECRET", "signing_secret"):
+            with self.subTest(name=name):
+                leak = "          password: ${{ secrets." + name + " }}\n"
+                self.assertEqual(self.changed(self.LOGIN, leak), ["sign: 2 steps read the key, not one"])
+
+    def test_a_signing_job_with_no_step_reading_the_key_is_refused(self) -> None:
+        self.assertEqual(self.changed(self.KEY, "          X: y\n"), ["sign: 0 steps read the key, not one"])
+
+    def test_a_key_step_that_takes_uses_or_with_is_refused(self) -> None:
+        for line in ("        uses: a/b@c\n", "        with:\n          x: y\n"):
+            with self.subTest(line=line):
+                self.assertEqual(self.changed("        run: |\n", line + "        run: |\n"), [self.NOT_PLAIN])
+
+    def test_the_signing_step_reading_the_key_anywhere_else_is_refused(self) -> None:
+        self.assertEqual(self.changed(self.KEY, self.KEY.replace("COSIGN_PRIVATE_KEY:", "OTHER:")), [self.NOT_AS_ENV])
+        second = "          OTHER: ${{ secrets.signing_secret }}\n"
+        self.assertEqual(self.changed(self.KEY, self.KEY + second), [self.NOT_AS_ENV])
+
+    def test_a_signing_script_that_names_the_key_is_refused(self) -> None:
+        for line, word in (
+            ('echo "K=${COSIGN_PRIVATE_KEY}" >> "${GITHUB_ENV}"', "COSIGN_PRIVATE_KEY"),
+            ('echo "K=${{ env.cosign_private_key }}" >> "${GITHUB_ENV}"', "COSIGN_PRIVATE_KEY"),
+            ("echo SIGNING_SECRET", "SIGNING_SECRET"),
+        ):
+            with self.subTest(line=line):
                 self.assertEqual(
-                    {key for key, value in step["env"].items() if key_readers(value)}, {"COSIGN_PRIVATE_KEY"}
+                    self.changed(self.SIGN, f"          {line}\n" + self.SIGN),
+                    [f"sign: the signing script names {word}"],
                 )
-                self.assertEqual(step["env"]["COSIGN_PRIVATE_KEY"], KEY_VALUE)
-                self.assertNotIn("SIGNING_SECRET", step["run"])
-                self.assertTrue(
-                    step["run"].rstrip().endswith(SIGNER),
-                    f"{name}: the step holding the key does not end in the isolated signer",
-                )
+
+    def test_a_last_line_that_does_not_run_the_signer_is_refused(self) -> None:
+        for script in (
+            self.SIGN + "          echo done\n",
+            "          true  # python3 -I ci_tools/sign_image.py\n",
+            "          # python3 -I ci_tools/sign_image.py\n",
+            "          echo python3 -I ci_tools/sign_image.py\n",
+            "          echo \\\n" + self.SIGN,
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.changed(self.SIGN, script), [self.NOT_SIGNER])
+
+    def test_another_letter_case_is_a_read_for_the_job_and_top_level_checks(self) -> None:
+        read = "${{ secrets.signing_secret }}"
+        build = f"env:\n  K: {read}\njobs:\n  leak:\n    env:\n      K: {read}\n"
+        self.assertEqual(jobs_reading_key_without_environment(build), ["leak"])
+        self.assertEqual(build_keys_reading_key_outside_jobs(build), ["env"])
 
 
 ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
@@ -313,9 +448,9 @@ def decoded_scalars(root: object) -> list[str]:
 
 
 def reads_signing_key(node: object) -> bool:
-    """Whether a decoded workflow value names `secrets.SIGNING_SECRET` anywhere inside it, keys included."""
+    """Whether a decoded workflow value names `secrets.SIGNING_SECRET`, in any case, anywhere inside it, keys included."""
 
-    return any(f"secrets.{SIGNING_SECRET_NAME}" in scalar for scalar in decoded_scalars(node))
+    return any(KEY_READ_RE.search(scalar) for scalar in decoded_scalars(node))
 
 
 def build_tree(build_text: str) -> dict[str, object]:

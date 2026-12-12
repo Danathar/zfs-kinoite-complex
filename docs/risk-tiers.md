@@ -85,8 +85,10 @@ the image-signing key: `cosign.pub`, `ci_tools/sign_image.py`,
 `.github/actions/install-signing-tools/`,
 `.github/actions/publish-native-image/` and `.github/workflows/build.yml`. The
 list also holds `.github/workflows/ai-fix.yml`, which holds the AI-service
-keys, and `tests/test_security_ai_doc.py`. The owner narrowed it to these on
-2026-11-29. The other workflows, `.github/rulesets/`,
+keys. The owner narrowed it to these on 2026-11-29. The owner took
+`tests/test_security_ai_doc.py` off the owner-merge list on 2026-12-11: it
+merges on the hive's review like any other `tests/` change (Tier 1). The other
+workflows, `.github/rulesets/`,
 `ci_tools/promote_stable.py` and `.github/CODEOWNERS` are still Tier 3 but are
 not on it: they merge once the hive reviewer approves, `Python Unit Tests` and
 the mutation check are green, and the owner has no open "changes requested".

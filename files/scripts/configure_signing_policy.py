@@ -89,17 +89,68 @@ def load_policy(*, policy_path: Path, vendor_policy_path: Path) -> dict[str, obj
     raise SystemExit(f"No base signing policy at {policy_path} or {vendor_policy_path}")
 
 
-def require_strict_default(policy_data: dict[str, object]) -> None:
-    """
-    Refuse a policy whose default accepts any image.
+PERMISSIVE_RULE = {"type": "insecureAcceptAnything"}
 
-    `rpm-ostree` will not run a signed update under such a policy, so a machine
-    that boots it can no longer update itself.
+
+def is_permissive(rules: object) -> bool:
+    """Return whether a list of policy rules accepts any image."""
+
+    return isinstance(rules, list) and any(
+        isinstance(rule, dict) and rule.get("type") == PERMISSIVE_RULE["type"] for rule in rules
+    )
+
+
+def harden_permissive_default(policy_data: dict[str, object]) -> dict[str, object]:
+    """
+    Turn a permissive default into the Universal Blue layout.
+
+    `rpm-ostree` will not run a signed update under a default that accepts any
+    image, and the Fedora Kinoite base ships exactly that. The default becomes
+    `reject`, and every transport the policy uses (plus `docker`, which this
+    repository's rule needs) gets a `""` scope that accepts any image, unless
+    it already sets one. Unsigned `podman` pulls keep working, and every
+    specific scope from the base policy is kept. This matches
+    ublue-os/packages `packages/ublue-os-signing/src/usr/etc/containers/policy.json`.
+
+    A missing or empty default is an error: it is not clear what the base
+    image meant, so it is not rewritten.
     """
 
     default = policy_data.get("default")
-    if not default or any(rule.get("type") == "insecureAcceptAnything" for rule in default):
+    if not default:
+        raise SystemExit(f"Refusing to write a signing policy with no default: {default}")
+    if not is_permissive(default):
+        return policy_data
+
+    policy_data["default"] = [{"type": "reject"}]
+    transports = policy_data.setdefault("transports", {})
+    transports.setdefault("docker", {})
+    for scopes in transports.values():
+        if isinstance(scopes, dict) and "" not in scopes:
+            scopes[""] = [dict(PERMISSIVE_RULE)]
+    return policy_data
+
+
+def require_strict_policy(*, policy_data: dict[str, object], image_repo: str) -> None:
+    """
+    Refuse a policy that still accepts any image by default, or lacks this
+    repository's signature rule.
+
+    `rpm-ostree` will not run a signed update under a permissive default, and
+    without the rule this repository's images would not be verified.
+    """
+
+    default = policy_data.get("default")
+    if not default or is_permissive(default):
         raise SystemExit(f"Refusing to write a signing policy with a permissive default: {default}")
+
+    transports = policy_data.get("transports")
+    docker_transport = transports.get("docker") if isinstance(transports, dict) else None
+    rules = docker_transport.get(image_repo) if isinstance(docker_transport, dict) else None
+    if not isinstance(rules, list) or not any(
+        isinstance(rule, dict) and rule.get("type") == "sigstoreSigned" for rule in rules
+    ):
+        raise SystemExit(f"Refusing to write a signing policy without a sigstoreSigned rule for {image_repo}")
 
 
 def update_policy(*, policy_data: dict[str, object], image_repo: str, key_path: Path) -> dict[str, object]:
@@ -146,12 +197,12 @@ def main() -> None:
         policy_path=policy_path,
         vendor_policy_path=vendor_policy_file_from_env(),
     )
-    require_strict_default(policy_data)
     updated_policy = update_policy(
-        policy_data=policy_data,
+        policy_data=harden_permissive_default(policy_data),
         image_repo=image_repo,
         key_path=key_path,
     )
+    require_strict_policy(policy_data=updated_policy, image_repo=image_repo)
     policy_path.write_text(json.dumps(updated_policy, indent=2) + "\n", encoding="utf-8")
     write_registry_discovery_file(image_repo=image_repo, registry_file=registry_file)
 

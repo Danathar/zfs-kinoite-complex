@@ -49,9 +49,38 @@ def write_vendor_policy(root: Path, default: str = "reject") -> Path:
     return vendor_file
 
 
+FEDORA_KINOITE_POLICY = {
+    "default": [{"type": "insecureAcceptAnything"}],
+    "transports": {
+        "docker": {
+            "registry.access.redhat.com": [
+                {
+                    "type": "signedBy",
+                    "keyType": "GPGKeys",
+                    "keyPaths": ["/etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release"],
+                }
+            ],
+        },
+        "docker-daemon": {"": [{"type": "insecureAcceptAnything"}]},
+        "oci-archive": {"/srv/example": [{"type": "reject"}]},
+    },
+}
+
+ACCEPT_ANYTHING = [{"type": "insecureAcceptAnything"}]
+
+
+def write_fedora_kinoite_policy(root: Path) -> Path:
+    """Write a stand-in for Fedora Kinoite's policy: a default that accepts any image."""
+
+    vendor_file = root / "vendor-policy.json"
+    vendor_file.write_text(json.dumps(FEDORA_KINOITE_POLICY), encoding="utf-8")
+    return vendor_file
+
+
 class ConfigureSigningPolicyTests(unittest.TestCase):
-    def run_main(self, root: Path, vendor_file: Path) -> Path:
+    def run_main(self, root: Path, vendor_file: Path, module=None) -> Path:
         policy_file = root / "etc" / "policy.json"
+        module = module if module is not None else load_module()
         with patch.dict(
             os.environ,
             {
@@ -64,7 +93,7 @@ class ConfigureSigningPolicyTests(unittest.TestCase):
             },
             clear=False,
         ):
-            load_module().main()
+            module.main()
         return policy_file
 
     def test_main_starts_from_the_vendor_policy_when_etc_has_none(self) -> None:
@@ -84,12 +113,109 @@ class ConfigureSigningPolicyTests(unittest.TestCase):
                 self.run_main(root, root / "absent.json")
             self.assertFalse((root / "etc" / "policy.json").exists())
 
-    def test_main_refuses_a_permissive_default(self) -> None:
+    def test_main_converts_a_fedora_kinoite_permissive_default(self) -> None:
+        """
+        Fedora Kinoite ships a default that accepts any image, and `rpm-ostree`
+        refuses signed updates under it. The build converts it to the Universal
+        Blue layout: a `reject` default, a `""` scope that accepts any image on
+        every transport the policy uses, and the base policy's specific scopes.
+        """
+
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            vendor_file = write_vendor_policy(root, default="insecureAcceptAnything")
-            with self.assertRaisesRegex(SystemExit, "permissive default"):
+            policy_file = self.run_main(root, write_fedora_kinoite_policy(root))
+
+            policy_data = json.loads(policy_file.read_text(encoding="utf-8"))
+            transports = policy_data["transports"]
+            self.assertEqual(policy_data["default"], [{"type": "reject"}])
+            self.assertEqual(set(transports), {"docker", "docker-daemon", "oci-archive"})
+            for name in ("docker", "oci-archive"):
+                self.assertEqual(transports[name][""], ACCEPT_ANYTHING, name)
+            self.assertEqual(transports["docker-daemon"], {"": ACCEPT_ANYTHING})
+            self.assertEqual(
+                transports["docker"]["registry.access.redhat.com"],
+                FEDORA_KINOITE_POLICY["transports"]["docker"]["registry.access.redhat.com"],
+            )
+            self.assertEqual(transports["oci-archive"]["/srv/example"], [{"type": "reject"}])
+            self.assertEqual(
+                transports["docker"]["ghcr.io/example/zfs-kinoite-complex"],
+                [
+                    {
+                        "type": "sigstoreSigned",
+                        "keyPath": str(root / "keys" / "zfs-kinoite-complex.pub"),
+                        "signedIdentity": {"type": "matchRepository"},
+                    }
+                ],
+            )
+
+    def test_main_keeps_an_existing_empty_scope_when_converting(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            custom = [{"type": "reject"}]
+            vendor_file = root / "vendor-policy.json"
+            vendor_file.write_text(
+                json.dumps(
+                    {
+                        "default": [{"type": "insecureAcceptAnything"}],
+                        "transports": {"containers-storage": {"": custom}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            policy_file = self.run_main(root, vendor_file)
+
+            transports = json.loads(policy_file.read_text(encoding="utf-8"))["transports"]
+            self.assertEqual(transports["containers-storage"], {"": custom})
+            self.assertEqual(transports["docker"][""], ACCEPT_ANYTHING)
+            self.assertEqual(set(transports), {"docker", "containers-storage"})
+
+    def test_main_is_idempotent_on_a_converted_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            vendor_file = write_fedora_kinoite_policy(root)
+            policy_file = self.run_main(root, vendor_file)
+            first = policy_file.read_text(encoding="utf-8")
+
+            self.run_main(root, vendor_file)
+            self.assertEqual(policy_file.read_text(encoding="utf-8"), first)
+
+    def test_main_leaves_a_strict_default_without_empty_scopes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            policy_file = self.run_main(root, write_vendor_policy(root))
+
+            docker = json.loads(policy_file.read_text(encoding="utf-8"))["transports"]["docker"]
+            self.assertNotIn("", docker)
+
+    def test_main_refuses_an_empty_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            vendor_file = root / "vendor-policy.json"
+            vendor_file.write_text(json.dumps({"default": [], "transports": {}}), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "no default"):
                 self.run_main(root, vendor_file)
+            self.assertFalse((root / "etc" / "policy.json").exists())
+
+    def test_main_writes_nothing_when_the_default_stays_permissive(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            module = load_module()
+            with (
+                patch.object(module, "harden_permissive_default", lambda policy_data: policy_data),
+                self.assertRaisesRegex(SystemExit, "permissive default"),
+            ):
+                self.run_main(root, write_fedora_kinoite_policy(root), module=module)
+            self.assertFalse((root / "etc" / "policy.json").exists())
+
+    def test_main_writes_nothing_when_this_repository_rule_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            module = load_module()
+            with (
+                patch.object(module, "update_policy", lambda **kwargs: kwargs["policy_data"]),
+                self.assertRaisesRegex(SystemExit, "without a sigstoreSigned rule"),
+            ):
+                self.run_main(root, write_fedora_kinoite_policy(root), module=module)
             self.assertFalse((root / "etc" / "policy.json").exists())
 
     def test_main_writes_policy_and_registry_discovery_files(self) -> None:

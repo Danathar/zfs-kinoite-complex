@@ -16,6 +16,18 @@ This repository uses a self-managed cosign keypair:
 5. The image writes `/etc/containers/policy.json` and a
    `/etc/containers/registries.d/` file so future `bootc upgrade` operations
    require a matching signature for `ghcr.io/danathar/zfs-kinoite-complex`.
+   The policy starts from the base image's own (`/etc/containers/policy.json`,
+   else `/usr/share/containers/policy.json`). The build fails if neither exists
+   or if the default is missing. When the default accepts any image, as
+   Fedora Kinoite's does, it is converted to the Universal Blue layout: the
+   default becomes `reject`, each of `docker`, `docker-daemon`,
+   `containers-storage`, `oci`, `oci-archive`, `docker-archive`, `dir`,
+   `tarball` and `atomic` (and any other transport the policy uses) gets a
+   `""` scope of `insecureAcceptAnything` unless it already has one, and the
+   base policy's specific scopes are kept. `rpm-ostree` refuses signed
+   updates under a permissive default, and the `""` scopes keep unsigned
+   `podman` pulls working. The build still fails if the result accepts any
+   image by default or lacks this repository's rule.
 6. Those three in-image files govern upgrades, not the first switch. A stock
    Fedora Kinoite host has none of them, and its default policy is
    `insecureAcceptAnything`, so the operator installs the same key, policy

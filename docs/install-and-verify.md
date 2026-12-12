@@ -99,7 +99,35 @@ Why this image flow stays easier to reason about:
 
 1. the stable and candidate image tags live in the same repository
 2. after you boot into this image family once, the in-image policy only needs to trust one repository path
-3. there is no dual-repository policy normalization or host repair path to keep in sync
+3. there is no dual-repository policy normalization to keep in sync; the only host repair is the one-time fix below for a machine that booted an image built before the signing-policy fix
+
+## One-Time Repair For A Machine On An Older `:latest`
+
+An image built before the signing-policy fix carries a policy whose default is
+`insecureAcceptAnything`. `rpm-ostree` refuses to update under it
+(`containers-policy.json specifies a default of insecureAcceptAnything;
+refusing usage`), so such a machine cannot fetch the fixed image by itself.
+Write a corrected `/etc/containers/policy.json` once, then update normally.
+
+Copying the vendor policy and adding only this repository's rule is not enough:
+Kinoite's own policy has the same permissive default. The filter below sets the
+default to `reject`, gives every transport a `""` accept scope so unsigned
+`podman` pulls and local loads keep working, keeps all specific scopes, and adds
+this repository's `sigstoreSigned` rule. It is the same layout the build now
+writes.
+
+```bash
+jq '
+  .default = [{"type":"reject"}]
+  | .transports |= with_entries(.value |= (if has("") then . else . + {"": [{"type":"insecureAcceptAnything"}]} end))
+  | reduce ("docker","docker-daemon","containers-storage","oci","oci-archive","docker-archive","dir","tarball","atomic") as $t
+      (.; .transports[$t] = ((.transports[$t] // {}) | if has("") then . else . + {"": [{"type":"insecureAcceptAnything"}]} end))
+  | .transports.docker["ghcr.io/danathar/zfs-kinoite-complex"] = [{"type":"sigstoreSigned","keyPath":"/etc/pki/containers/zfs-kinoite-complex.pub","signedIdentity":{"type":"matchRepository"}}]
+' /usr/share/containers/policy.json | sudo tee /etc/containers/policy.json >/dev/null
+sudo bootc upgrade
+```
+
+Reboot afterwards. The file in `/etc` is kept across updates as a local change.
 
 ## Quick Validation After Boot
 

@@ -20,9 +20,11 @@ This repository uses a self-managed cosign keypair:
    else `/usr/share/containers/policy.json`). The build fails if neither exists
    or if the default is missing. When the default accepts any image, as
    Fedora Kinoite's does, it is converted to the Universal Blue layout: the
-   default becomes `reject`, each transport the policy uses (and `docker`)
-   gets a `""` scope of `insecureAcceptAnything` unless it already has one,
-   and the base policy's specific scopes are kept. `rpm-ostree` refuses signed
+   default becomes `reject`, each of `docker`, `docker-daemon`,
+   `containers-storage`, `oci`, `oci-archive`, `docker-archive`, `dir`,
+   `tarball` and `atomic` (and any other transport the policy uses) gets a
+   `""` scope of `insecureAcceptAnything` unless it already has one, and the
+   base policy's specific scopes are kept. `rpm-ostree` refuses signed
    updates under a permissive default, and the `""` scopes keep unsigned
    `podman` pulls working. The build still fails if the result accepts any
    image by default or lacks this repository's rule.

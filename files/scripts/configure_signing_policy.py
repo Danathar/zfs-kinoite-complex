@@ -90,6 +90,21 @@ def load_policy(*, policy_path: Path, vendor_policy_path: Path) -> dict[str, obj
 
 
 PERMISSIVE_RULE = {"type": "insecureAcceptAnything"}
+# The transports the Universal Blue policy gives a `""` accept scope. A
+# `reject` default turns away any transport without one, including local
+# `containers-storage` and archive loads, so each is listed even when the base
+# policy does not mention it.
+UNSIGNED_TRANSPORTS = (
+    "docker",
+    "docker-daemon",
+    "containers-storage",
+    "oci",
+    "oci-archive",
+    "docker-archive",
+    "dir",
+    "tarball",
+    "atomic",
+)
 
 
 def is_permissive(rules: object) -> bool:
@@ -106,10 +121,10 @@ def harden_permissive_default(policy_data: dict[str, object]) -> dict[str, objec
 
     `rpm-ostree` will not run a signed update under a default that accepts any
     image, and the Fedora Kinoite base ships exactly that. The default becomes
-    `reject`, and every transport the policy uses (plus `docker`, which this
-    repository's rule needs) gets a `""` scope that accepts any image, unless
-    it already sets one. Unsigned `podman` pulls keep working, and every
-    specific scope from the base policy is kept. This matches
+    `reject`, and each transport in `UNSIGNED_TRANSPORTS`, plus any other
+    transport the base policy uses, gets a `""` scope that accepts any image,
+    unless it already sets one. Unsigned `podman` pulls and local loads keep
+    working, and every specific scope from the base policy is kept. This matches
     ublue-os/packages `packages/ublue-os-signing/src/usr/etc/containers/policy.json`.
 
     A missing or empty default is an error: it is not clear what the base
@@ -124,7 +139,8 @@ def harden_permissive_default(policy_data: dict[str, object]) -> dict[str, objec
 
     policy_data["default"] = [{"type": "reject"}]
     transports = policy_data.setdefault("transports", {})
-    transports.setdefault("docker", {})
+    for name in UNSIGNED_TRANSPORTS:
+        transports.setdefault(name, {})
     for scopes in transports.values():
         if isinstance(scopes, dict) and "" not in scopes:
             scopes[""] = [dict(PERMISSIVE_RULE)]

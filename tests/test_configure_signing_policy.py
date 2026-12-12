@@ -67,6 +67,17 @@ FEDORA_KINOITE_POLICY = {
 }
 
 ACCEPT_ANYTHING = [{"type": "insecureAcceptAnything"}]
+UNIVERSAL_BLUE_TRANSPORTS = {
+    "docker",
+    "docker-daemon",
+    "containers-storage",
+    "oci",
+    "oci-archive",
+    "docker-archive",
+    "dir",
+    "tarball",
+    "atomic",
+}
 
 
 def write_fedora_kinoite_policy(root: Path) -> Path:
@@ -118,7 +129,8 @@ class ConfigureSigningPolicyTests(unittest.TestCase):
         Fedora Kinoite ships a default that accepts any image, and `rpm-ostree`
         refuses signed updates under it. The build converts it to the Universal
         Blue layout: a `reject` default, a `""` scope that accepts any image on
-        every transport the policy uses, and the base policy's specific scopes.
+        each of the nine Universal Blue transports, and the base policy's
+        specific scopes.
         """
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -128,8 +140,8 @@ class ConfigureSigningPolicyTests(unittest.TestCase):
             policy_data = json.loads(policy_file.read_text(encoding="utf-8"))
             transports = policy_data["transports"]
             self.assertEqual(policy_data["default"], [{"type": "reject"}])
-            self.assertEqual(set(transports), {"docker", "docker-daemon", "oci-archive"})
-            for name in ("docker", "oci-archive"):
+            self.assertEqual(set(transports), UNIVERSAL_BLUE_TRANSPORTS)
+            for name in UNIVERSAL_BLUE_TRANSPORTS - {"docker-daemon"}:
                 self.assertEqual(transports[name][""], ACCEPT_ANYTHING, name)
             self.assertEqual(transports["docker-daemon"], {"": ACCEPT_ANYTHING})
             self.assertEqual(
@@ -167,7 +179,8 @@ class ConfigureSigningPolicyTests(unittest.TestCase):
             transports = json.loads(policy_file.read_text(encoding="utf-8"))["transports"]
             self.assertEqual(transports["containers-storage"], {"": custom})
             self.assertEqual(transports["docker"][""], ACCEPT_ANYTHING)
-            self.assertEqual(set(transports), {"docker", "containers-storage"})
+            self.assertEqual(set(transports), UNIVERSAL_BLUE_TRANSPORTS)
+            self.assertEqual(transports["oci"], {"": ACCEPT_ANYTHING})
 
     def test_main_is_idempotent_on_a_converted_policy(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

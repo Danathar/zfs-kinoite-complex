@@ -49,9 +49,27 @@ them, and without that entry the policy engine does not look for the signature
 at all. The April 2026 incident note in
 [`docs/signing-and-bootc.md`](./signing-and-bootc.md) is the long version.
 
-Then add this to the `transports.docker` map in `/etc/containers/policy.json`.
-Stock Fedora Kinoite ships that file, so edit the existing map rather than
-replacing it:
+Then write `/etc/containers/policy.json`. Stock Fedora Kinoite's own policy
+defaults to `insecureAcceptAnything`, which accepts any image unchecked, and
+adding only this repository's rule to it leaves that default in place. The
+filter below starts from the vendor policy, sets the default to `reject`, gives
+every transport a `""` accept scope so unsigned `podman` pulls and local loads
+keep working, keeps all specific scopes, and adds this repository's rule to the
+`transports.docker` map in `/etc/containers/policy.json`. It is the same layout
+the image writes at build time, and the same filter as the
+[one-time repair](#one-time-repair-for-a-machine-on-an-older-latest) below:
+
+```bash
+jq '
+  .default = [{"type":"reject"}]
+  | .transports |= with_entries(.value |= (if has("") then . else . + {"": [{"type":"insecureAcceptAnything"}]} end))
+  | reduce ("docker","docker-daemon","containers-storage","oci","oci-archive","docker-archive","dir","tarball","atomic") as $t
+      (.; .transports[$t] = ((.transports[$t] // {}) | if has("") then . else . + {"": [{"type":"insecureAcceptAnything"}]} end))
+  | .transports.docker["ghcr.io/danathar/zfs-kinoite-complex"] = [{"type":"sigstoreSigned","keyPath":"/etc/pki/containers/zfs-kinoite-complex.pub","signedIdentity":{"type":"matchRepository"}}]
+' /usr/share/containers/policy.json | sudo tee /etc/containers/policy.json >/dev/null
+```
+
+The rule it adds is:
 
 ```json
 "ghcr.io/danathar/zfs-kinoite-complex": [
@@ -66,7 +84,7 @@ replacing it:
 These are the same three artifacts the image itself writes at build time, so
 this step bootstraps the steady state rather than introducing a second
 mechanism. For a fork, use your own repository path, your own `cosign.pub`, and
-a key filename matching that fork's `SIGNING_KEY_FILENAME`.
+a key filename matching that fork's `SIGNING_KEY_FILENAME` (in the filter above as well).
 
 ### Step 2: Switch
 

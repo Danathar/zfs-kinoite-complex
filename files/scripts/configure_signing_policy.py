@@ -22,6 +22,22 @@ DEFAULT_VENDOR_POLICY_FILE = Path("/usr/share/containers/policy.json")
 DEFAULT_REGISTRIES_DIR = Path("/etc/containers/registries.d")
 DEFAULT_KEYS_DIR = Path("/etc/pki/containers")
 REGISTRY_FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+PERMISSIVE_RULE = {"type": "insecureAcceptAnything"}
+# The transports the Universal Blue policy gives a `""` accept scope. A
+# `reject` default turns away any transport without one, including local
+# `containers-storage` and archive loads, so each is listed even when the base
+# policy does not mention it.
+UNSIGNED_TRANSPORTS = (
+    "docker",
+    "docker-daemon",
+    "containers-storage",
+    "oci",
+    "oci-archive",
+    "docker-archive",
+    "dir",
+    "tarball",
+    "atomic",
+)
 
 
 def required_env(name: str) -> str:
@@ -87,24 +103,6 @@ def load_policy(*, policy_path: Path, vendor_policy_path: Path) -> dict[str, obj
         if candidate.exists():
             return json.loads(candidate.read_text(encoding="utf-8"))
     raise SystemExit(f"No base signing policy at {policy_path} or {vendor_policy_path}")
-
-
-PERMISSIVE_RULE = {"type": "insecureAcceptAnything"}
-# The transports the Universal Blue policy gives a `""` accept scope. A
-# `reject` default turns away any transport without one, including local
-# `containers-storage` and archive loads, so each is listed even when the base
-# policy does not mention it.
-UNSIGNED_TRANSPORTS = (
-    "docker",
-    "docker-daemon",
-    "containers-storage",
-    "oci",
-    "oci-archive",
-    "docker-archive",
-    "dir",
-    "tarball",
-    "atomic",
-)
 
 
 def is_permissive(rules: object) -> bool:

@@ -24,8 +24,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import shlex
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,6 +39,7 @@ except ImportError:  # pragma: no cover - CI installs PyYAML; see test.yml
     yaml = None
 
 from ci_tools import tagging_context
+from tests.test_configure_signing_policy import FEDORA_KINOITE_POLICY
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOC = REPO_ROOT / "docs" / "install-and-verify.md"
@@ -274,6 +278,67 @@ class HostBootstrapTests(unittest.TestCase):
         self.assertIn("a key filename matching that fork's `SIGNING_KEY_FILENAME`", text)
         _containerfile_arg("SIGNING_KEY_FILENAME")
         self.assertIn(': "${SIGNING_KEY_FILENAME:?', BUILD_SCRIPT.read_text(encoding="utf-8"))
+
+
+# Every `jq` filter the docs pipe into `tee /etc/containers/policy.json`.
+POLICY_FILTER_RE = re.compile(
+    r"^jq '\n(?P<filter>.*?)\n' (?P<src>\S+) \| sudo tee /etc/containers/policy\.json",
+    re.MULTILINE | re.DOTALL,
+)
+# The two first-switch blocks (README, Step 1) and the one-time repair section.
+POLICY_FILTER_COUNT = 3
+
+
+def _policy_filters() -> list[tuple[str, str, str]]:
+    found = []
+    for doc in BOOTSTRAP_DOCS:
+        for match in POLICY_FILTER_RE.finditer(doc.read_text(encoding="utf-8")):
+            found.append((doc.name, match.group("src"), match.group("filter")))
+    return found
+
+
+class HostPolicyFilterTests(unittest.TestCase):
+    """The `jq` filter an operator pastes writes the policy the image writes.
+
+    The docs say the filter gives "the same layout the image writes at build time". It is a
+    second copy of `harden_permissive_default` plus `update_policy`, and nothing ran it. The
+    comparison uses stock Fedora Kinoite's vendor policy, because that is what each copy reads:
+    its default is `insecureAcceptAnything`. On a vendor policy that already rejects by default,
+    the filter still adds accept scopes and the helper leaves it alone, so no claim is made there.
+    """
+
+    def test_every_copy_reads_the_vendor_policy_and_is_the_same_filter(self) -> None:
+        filters = _policy_filters()
+        self.assertEqual(len(filters), POLICY_FILTER_COUNT, [f[0] for f in filters])
+        self.assertEqual({src for _, src, _ in filters}, {str(POLICY.DEFAULT_VENDOR_POLICY_FILE)})
+        self.assertEqual(len({text for _, _, text in filters}), 1, "the copies differ")
+
+    def test_the_filter_writes_what_the_helper_writes_on_stock_kinoite(self) -> None:
+        jq = shutil.which("jq")
+        if jq is None:
+            if os.environ.get("CI"):
+                self.fail("jq is not installed, so the host policy filter cannot be checked")
+            self.skipTest("jq is not installed")
+        self.assertTrue(POLICY.is_permissive(FEDORA_KINOITE_POLICY["default"]))
+        repo = _image_repo()
+        expected = POLICY.update_policy(
+            policy_data=POLICY.harden_permissive_default(json.loads(json.dumps(FEDORA_KINOITE_POLICY))),
+            image_repo=repo,
+            key_path=POLICY.DEFAULT_KEYS_DIR / _signing_key_filename(),
+        )
+        for doc, _, text in _policy_filters():
+            with self.subTest(doc=doc):
+                result = subprocess.run(
+                    [jq, text],
+                    input=json.dumps(FEDORA_KINOITE_POLICY),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                )
+                written = json.loads(result.stdout)
+                self.assertEqual(written, expected)
+                POLICY.require_strict_policy(policy_data=written, image_repo=repo)
 
 
 class SwitchAndVerifyTargetTests(unittest.TestCase):

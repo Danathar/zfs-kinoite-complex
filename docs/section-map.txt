@@ -382,7 +382,7 @@
 ### Step 2: Switch
   joined: tests/test_runtime_validation_proposal_doc.py
 ## One-Time Repair For A Machine On An Older `:latest`
-  prose: unchecked: the jq filter and the claim that it matches the layout configure_signing_policy.py writes
+  joined: tests/test_install_and_verify_doc.py
 ## Quick Validation After Boot
   joined: tests/test_install_and_verify_doc.py
 ## Signature Verification

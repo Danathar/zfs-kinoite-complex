@@ -84,7 +84,9 @@ on every change to `main`. What each rule does:
   `.github/actions/install-signing-tools/`,
   `.github/actions/publish-native-image/` and `.github/workflows/build.yml`.
   It also lists `.github/workflows/ai-fix.yml`, which holds the AI-service
-  keys, and `tests/test_security_ai_doc.py`. The hive labels a pull request
+  keys. The owner took `tests/test_security_ai_doc.py` off the owner-merge list
+  on 2026-12-11: it merges on the hive's review like other reviewed changes.
+  The hive labels a pull request
   that touches one of them `needs-owner-merge` and leaves the merge to the
   owner. Any other pull request, the other workflows, `.github/rulesets/`,
   `ci_tools/promote_stable.py` and `.github/CODEOWNERS` included, merges once
@@ -92,8 +94,8 @@ on every change to `main`. What each rule does:
   green, and the owner has no open "changes requested".
   [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists the same paths, so GitHub
   asks for the owner's review on those pull requests; it no longer gates
-  anything by itself. `tests/test_codeowners.py` keeps the two lists the same,
-  and fails if a catch-all `*` line comes back.
+  anything by itself. `tests/test_codeowners.py` keeps CODEOWNERS equal to its
+  own copy of the list, and fails if a catch-all `*` line comes back.
 
   The cost: the hive's gate holds only the Hive app. A person or another token
   that can merge here can merge a green pull request that touches an

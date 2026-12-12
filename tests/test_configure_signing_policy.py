@@ -231,6 +231,16 @@ class ConfigureSigningPolicyTests(unittest.TestCase):
                 self.run_main(root, write_fedora_kinoite_policy(root), module=module)
             self.assertFalse((root / "etc" / "policy.json").exists())
 
+    def test_strict_policy_refuses_a_rule_list_holding_only_non_dict_entries(self) -> None:
+        module = load_module()
+        policy_data = {
+            "default": [{"type": "reject"}],
+            "transports": {"docker": {"ghcr.io/example/image": ["insecureAcceptAnything"]}},
+        }
+
+        with self.assertRaisesRegex(SystemExit, "without a sigstoreSigned rule"):
+            module.require_strict_policy(policy_data=policy_data, image_repo="ghcr.io/example/image")
+
     def test_main_writes_policy_and_registry_discovery_files(self) -> None:
         module = load_module()
 

@@ -30,8 +30,10 @@ This repository uses a self-managed cosign keypair:
    image by default or lacks this repository's rule.
 6. Those three in-image files govern upgrades, not the first switch. A stock
    Fedora Kinoite host has none of them, and its default policy is
-   `insecureAcceptAnything`, so the operator installs the same key, policy
-   entry, and `registries.d` file on the host before switching. See
+   `insecureAcceptAnything`, so the operator installs the same key and
+   `registries.d` file on the host and writes a policy with a `reject` default
+   plus this repository's rule (the same layout the build writes) before
+   switching. See
    [`docs/install-and-verify.md`](./install-and-verify.md), step 1.
 
 Set up host-side trust first (`docs/install-and-verify.md`, step 1), then use

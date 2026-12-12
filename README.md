@@ -79,9 +79,24 @@ docker:
 YAML
 ```
 
-Then add this entry to the `transports.docker` map in
-`/etc/containers/policy.json`. Stock Fedora Kinoite ships that file, so edit the
-existing map rather than replacing it:
+Then write `/etc/containers/policy.json`. Stock Fedora Kinoite's own policy
+defaults to `insecureAcceptAnything`, and adding only this repository's rule to
+it leaves that permissive default in place. This filter starts from the vendor
+policy, sets the default to `reject`, keeps an accept scope for every other
+transport so unsigned `podman` pulls and local loads keep working, and adds this
+repository's rule to the `transports.docker` map in `/etc/containers/policy.json`:
+
+```bash
+jq '
+  .default = [{"type":"reject"}]
+  | .transports |= with_entries(.value |= (if has("") then . else . + {"": [{"type":"insecureAcceptAnything"}]} end))
+  | reduce ("docker","docker-daemon","containers-storage","oci","oci-archive","docker-archive","dir","tarball","atomic") as $t
+      (.; .transports[$t] = ((.transports[$t] // {}) | if has("") then . else . + {"": [{"type":"insecureAcceptAnything"}]} end))
+  | .transports.docker["ghcr.io/danathar/zfs-kinoite-complex"] = [{"type":"sigstoreSigned","keyPath":"/etc/pki/containers/zfs-kinoite-complex.pub","signedIdentity":{"type":"matchRepository"}}]
+' /usr/share/containers/policy.json | sudo tee /etc/containers/policy.json >/dev/null
+```
+
+The rule it adds is:
 
 ```json
 "ghcr.io/danathar/zfs-kinoite-complex": [

@@ -53,7 +53,7 @@ OPTIONAL_FIELDS = {"wraps", "cwd"}
 
 # SHA-256 of the canonical tests/fixtures/gate-refusal-corpus.json in
 # Danathar/atomic-image-builder. Copy the file from there; never edit it here.
-CANONICAL_SHA256 = "65b258e8c9977ad2e12843da8e78165474b54164ab002c2817137f22c6ab96a1"
+CANONICAL_SHA256 = "3a3a6b6966b494bc9fd7d23e77e7a4c5d7808170aec2abf376df2be7e06ff6bc"
 
 # Allow rows this gate refuses on purpose, with the reason. Each one is
 # asserted to still be refused, so loosening the gate fails here until the id
@@ -66,6 +66,11 @@ OVER_REFUSED: dict[str, str] = {
     # the split string is a command the scan never sees as words; reading the
     # split value as env's own options is done only by the settings-env pass.
     "config-removal-allow-env-split-other-u": "env -S is refused whatever it splits",
+    # `declare` is read as the export family: any `declare NAME=value` in front
+    # of git or an allow-listed command is refused whatever attribute it
+    # carries, because a half-modelled option list is a gate that disagrees
+    # with bash (see EXPORT_ENV_MSG in the hook).
+    "config-reach-allow-declare-integer": "declare with an assignment is refused in front of git",
 }
 
 

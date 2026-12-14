@@ -1584,6 +1584,98 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_a_spelling_that_assigns_an_inherited_name_with_no_assignment_word_is_refused(
+        self,
+    ) -> None:
+        # The variables git reads its configuration from are assigned by more
+        # than a `NAME=value` word: a wait -p, a descriptor variable, a legacy
+        # arithmetic or substring expansion, an integer, a nameref, a local, a
+        # `[[ ]]` comparison, and a builtin behind `command -p`.
+        for command in (
+            "wait -p HOME; git log -1",
+            "wait -pPATH; git log -1",
+            "command -p read HOME <<< 1; git log -p",
+            "builtin read PATH <<< x; git log -1",
+            "local HOME; git log -1",
+            "f() { local -n r=PATH; r=/tmp; }; f; git log -1",
+            "f() { local -i n=PATH+=1; }; f; git log -1",
+            "declare -i n; n=PATH+=1; git log -1",
+            "[[ 1 -eq PATH=1 ]]; git log -1",
+            "[[ 1 -eq HOME++ ]]; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "a shell builtin that writes a variable")
+        for command in (
+            "command -- unset GIT_CONFIG_COUNT; git log -1",
+            "builtin -- unset GIT_CONFIG_COUNT; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "git's settings environment")
+        for command in (
+            "echo $[PATH=1]; git log -1",
+            "x=abc; echo ${x:0:XDG_CONFIG_HOME=1}; git log -1",
+            "echo ${HOME:=planted}; git log -1",
+            "echo $[--PATH]; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "legacy arithmetic expansion")
+        for command in (
+            "exec {PATH}<<<x; git log -1",
+            "exec {XDG_CONFIG_HOME}</dev/null; git log -1",
+            ": {GIT_CONFIG_COUNT}</dev/null; git log -1",
+            "exec {fd[HOME=1]}</dev/null; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        for command in (
+            "exec {fd}>/dev/null; git log -1",
+            "echo $[1+2]; git log -1",
+            "echo ${HOME:-x}; git log -1",
+            "[[ 1 -eq 1 ]]; git log -1",
+            "[[ HOME==1 ]]; git log -1",
+            "[[ HOME -le 1 ]]; git log -1",
+            "declare -i n; n=1; git log -1",
+            "f() { local x=HOME; }; f; git log -1",
+            "f() { local x=PATH+=1; }; f; git log -1",
+            "wait; git log -1",
+            "wait %1; git log -1",
+            "command -p echo HOME; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_eval_text_that_arms_an_inherited_name_for_a_later_git_is_refused(self) -> None:
+        # `eval` runs its text in this shell, so an assignment, an export or a
+        # reference in it reaches the git after it as it would typed there.
+        for command in (
+            "eval 'HOME=/tmp'; git log -p",
+            "eval HOME=/tmp; git log -p",
+            "eval 'export HOME=/tmp'; git log -p",
+            "eval 'PATH=planted'; echo x; git log -1",
+            "eval 'HOME=planted #'; git log -1",
+            "eval 'HOME=planted' && git log -1",
+            "builtin eval 'HOME=planted'; git log -1",
+            "eval 'HOME=planted'; eval 'git log -1'",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "the text eval runs in this shell arms")
+        # Text this gate refuses on its own, and one that arms nothing.
+        for command in (
+            "eval 'unset GIT_CONFIG_COUNT'; git log -p",
+            "eval 'declare -n r=HOME; r=/tmp'; git log -p",
+            "eval 'typeset -n r=PATH; r=/tmp/x'; git log -1",
+            "eval 'f() { local -n r=HOME; r=/tmp; }; f'; git log -p",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        for command in (
+            "eval 'echo hi'; git log -1",
+            "eval 'HOME=planted'; echo x",
+            "eval 'x=1'; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_rename_only_git_global_options_are_still_stepped_over(self) -> None:
         # `--namespace`, `--super-prefix` and `--attr-source` only rename what
         # git reports; they load no program and the operand scan still runs

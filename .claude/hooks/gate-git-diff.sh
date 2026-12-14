@@ -732,6 +732,7 @@ raw_word=''
 raw_glob=0
 raw_quote=''
 raw_escaped=0
+descriptor_vars=() # the inside of each `{name}` in front of a redirection operator
 redirect_pending=0 # the next word is the target of a redirection
 redirect_op=''     # the operator of that redirection, as typed
 after_redirect=0   # the previous unquoted character was `<` or `>`
@@ -1058,6 +1059,11 @@ for ((i = 0; i < ${#command_string}; i++)); do
   '<' | '>')
     # `2>` and `10<`: the digits are the descriptor, not a word, and so is
     # bash's `{name}>` form, which allocates a descriptor into the variable.
+    # That variable is assigned the descriptor's number, so what is inside the
+    # braces is kept for the refusal further down (see `descriptor_vars`).
+    if ((!redirect_pending)) && [[ "${raw_word}" =~ ^\{([A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?)\}$ ]]; then
+      descriptor_vars+=("${BASH_REMATCH[1]}")
+    fi
     if ((!redirect_pending)) && [[ "${raw_word}" =~ ^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})$ ]]; then
       raw_word=''
       raw_glob=0
@@ -2079,6 +2085,19 @@ names_reached_env() {
   [[ "${1%%=*}" =~ ^(HOME|XDG_CONFIG_HOME|PATH)(\[.*)?$ ]]
 }
 
+# Whether a text, read as arithmetic or as the value of an integer variable,
+# assigns one of those variables: `HOME=1`, `PATH+=x`, `HOME<<=2`, `HOME++`,
+# `--PATH`, and `${HOME:=x}` (a `:` ahead of the `=`). A comparison (`HOME==1`,
+# `HOME<=1`, `HOME!=1`) and a plain read assign nothing and are not matched.
+assigns_reached_env() {
+  local named='(GIT_CONFIG[A-Za-z0-9_]*|HOME|XDG_CONFIG_HOME|PATH)(\[[^]]*\])?'
+  local before='(^|[^A-Za-z0-9_])'
+  local assign_re="${before}${named}"'[[:space:]]*(:|[-+*/%&^|]|<<|>>)?=([^=]|$)'
+  local after_re="${before}${named}"'[[:space:]]*(\+\+|--)'
+  local before_re='(\+\+|--)[[:space:]]*'"${named}"'([^A-Za-z0-9_]|$)'
+  [[ "$1" =~ ${assign_re} ]] || [[ "$1" =~ ${after_re} ]] || [[ "$1" =~ ${before_re} ]]
+}
+
 # One simple command, as the quote-removed words between two separators:
 # refuse it when it takes the settings environment away from what runs after
 # it. Read on its own pass, after every other refusal, so the messages the
@@ -2104,8 +2123,12 @@ check_settings_env_segment() {
   # Leading assignments. A statement made only of them (`GIT_CONFIG_COUNT=0;
   # git log -p`) changes the value the shell already exports to every later
   # command; one in front of a command changes it for that command.
-  while ((i < n)) && [[ "${seg[i]}" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]]; do
+  # The value of an integer variable is arithmetic, and so is a subscript, so
+  # `n=HOME=5` after `declare -i n` assigns HOME; the value is read whether or
+  # not the variable is an integer, the over-refusing direction.
+  while ((i < n)) && [[ "${seg[i]}" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=(.*)$ ]]; do
     names_settings_env "${seg[i]}" && refuse "${SETTINGS_ENV_MSG}"
+    assigns_reached_env "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}" && refuse "${BUILTIN_ASSIGN_MSG}"
     ((i++))
   done
   # The wrapper chain (`timeout 5 env -i git`, `nice -n 5 exec -c git`).
@@ -2201,6 +2224,17 @@ check_settings_env_segment() {
       fi
       ((i++))
       ;;
+    command | builtin)
+      # Their options (`command -p`, `command -v`) take no value, so the word
+      # after one is the command they run: `command -p read HOME`.
+      if [[ "${word}" == -- ]]; then
+        cur=''
+      elif [[ "${word}" != -* ]]; then
+        cur=''
+        continue
+      fi
+      ((i++))
+      ;;
     '') break ;; # the command's name
     *)
       # Any other wrapper: step over its options, an option's value and a bare
@@ -2236,6 +2270,25 @@ check_settings_env_segment() {
       [[ "${name}" == export && "${word}" =~ ^-[^-]*n ]] && unexports=1
       [[ "${name}" != export && "${word}" =~ ^\+.*x ]] && unexports=1
     done
+    # `-n` makes the name a reference to the variable its value names, so
+    # assigning it assigns that variable; `-i` makes the value arithmetic, so
+    # `-i n=HOME=1` assigns HOME. And `local` replaces a variable for the
+    # function, which git runs in: `local HOME=/tmp`, or `local HOME` alone,
+    # which leaves HOME unset.
+    local nameref=0 integer=0
+    for word in "${rest[@]}"; do
+      [[ "${name}" == export ]] && continue
+      [[ "${word}" =~ ^-[^-]*n ]] && nameref=1
+      [[ "${word}" =~ ^-[^-]*i ]] && integer=1
+    done
+    for word in "${rest[@]}"; do
+      [[ "${word}" == [-+]* ]] && continue
+      if [[ "${word}" == *=* ]]; then
+        ((nameref)) && names_reached_env "${word#*=}" && refuse "${BUILTIN_ASSIGN_MSG}"
+        ((integer)) && assigns_reached_env "${word#*=}" && refuse "${BUILTIN_ASSIGN_MSG}"
+      fi
+      [[ "${name}" == local ]] && names_reached_env "${word}" && refuse "${BUILTIN_ASSIGN_MSG}"
+    done
     for word in "${rest[@]}"; do
       [[ "${word}" == [-+]* ]] && continue
       names_settings_env "${word}" || continue
@@ -2243,9 +2296,10 @@ check_settings_env_segment() {
       [[ "${word}" == *=* ]] && refuse "${SETTINGS_ENV_MSG}"
     done
     ;;
-  read | mapfile | readarray)
-    # Every word that is not an option may be a name they fill, and so may
-    # the tail of an option cluster (`-aHOME`, `-raPATH`), the attached
+  read | mapfile | readarray | wait)
+    # `wait -p NAME` unsets NAME and stores a job's id in it, so it is filled
+    # or dropped either way. Every word that is not an option may be a name
+    # they fill, and so may the tail of an option cluster (`-aHOME`, `-raPATH`), the attached
     # spelling of `-a NAME`. An option's value read as a name can only
     # over-refuse.
     for word in "${rest[@]}"; do
@@ -2295,6 +2349,12 @@ check_settings_env_segment() {
     local name_at=1
     [[ "${rest[0]-}" == -- ]] && name_at=2
     names_reached_env "${rest[name_at]-}" && refuse "${BUILTIN_ASSIGN_MSG}"
+    ;;
+  '[[')
+    # Both sides of a number comparison in `[[ ]]` are arithmetic.
+    for word in "${rest[@]}"; do
+      assigns_reached_env "${word}" && refuse "${BUILTIN_ASSIGN_MSG}"
+    done
     ;;
   git | echo | grep | egrep | fgrep) ;; # git reads its own operands; the others only print or match
   *)
@@ -2367,6 +2427,15 @@ done
 ARITHMETIC_ENV_MSG='blocked: an arithmetic command ((...)) or arithmetic expansion $((...)) names a variable that git or the shell already exports: git'"'"'s settings environment (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_*, GIT_CONFIG_VALUE_*), HOME, XDG_CONFIG_HOME or PATH. `(( PATH = 1 ))` and `: $(( HOME = 1 ))` assign the name with no NAME=value word, so no assignment rule above sees them, and the new value reaches every later command of the string: bash then looks git up in a folder named 1 that a branch can commit, or git reads planted/.gitconfig and runs the diff.external it names. Arithmetic naming one of these variables is refused wherever it stands in the string, a read such as `(( PATH ))` included, which only over-refuses. A single parenthesis is a subshell and is not read here. Use another variable name.'
 
 # shellcheck disable=SC2016 # the message quotes shell spellings as literal text
+DESCRIPTOR_ENV_MSG='blocked: a redirection written with a variable in braces in front of its operator (`exec {HOME}>/dev/null`, `: {PATH}<<<x`, `exec {a[HOME=7]}>/dev/null`) stores the new descriptor'"'"'s number in that variable, so it assigns a name with no NAME=value word: HOME becomes 10 and git reads 10/.gitconfig, whose diff.external or textconv a branch can commit, and PATH makes bash look git up in a folder named after the number. A subscript is arithmetic, so it can assign too. A brace variable naming git'"'"'s settings environment (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_*, GIT_CONFIG_VALUE_*), HOME, XDG_CONFIG_HOME or PATH, or a subscript that names one, is refused wherever it stands in the string. A descriptor variable with any other name (`exec {fd}>/dev/null`) is not affected.'
+
+# shellcheck disable=SC2016 # the message quotes shell spellings as literal text
+EXPANSION_ENV_MSG='blocked: a legacy arithmetic expansion `$[...]` or a parameter expansion with an arithmetic part or an assigning form (`${x:HOME=1}`, `${x:0:HOME=1}`, `${HOME:=planted}`) assigns a variable that git or the shell already exports: git'"'"'s settings environment (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_*, GIT_CONFIG_VALUE_*), HOME, XDG_CONFIG_HOME or PATH. The expansion carries no NAME=value word, so no assignment rule sees it, yet the new value reaches every later command of the string: git reads planted/.gitconfig and runs the diff.external or textconv program it names, or bash looks git up in a folder a branch can commit. It is refused wherever it stands in the string. Use another variable name.'
+
+# shellcheck disable=SC2016 # the message quotes shell spellings as literal text
+EVAL_ARMED_MSG='blocked: the text eval runs in this shell arms something that git or an allow-listed command after it would run under: an assignment to HOME, XDG_CONFIG_HOME or PATH, an export, a variable that refers to one of them, or another change this gate refuses in front of git. `eval '"'"'HOME=/tmp'"'"'; git log -p` makes git read /tmp/.gitconfig, whose pager or textconv program a branch can commit, exactly as the bare `HOME=/tmp; git log -p` does, and eval'"'"'s text is read here as a command of its own, followed by a git command, to find that out. Run the command without eval, or without git after it.'
+
+# shellcheck disable=SC2016 # the message quotes shell spellings as literal text
 DIRECTORY_CHANGE_MSG='blocked: a cd, pushd or popd that may move the shell out of this checkout stands before git or an allow-listed command of the same string. Every operand check in this hook resolves paths against the checkout, so `cd /tmp && git diff -- x .env` passed as two in-tree operands while git ran outside any repository, fell back to --no-index on its own and printed both files. It is the shell'"'"'s spelling of `git -C DIR`, which is refused for the same reason. A cd to the project root (`cd "$CLAUDE_PROJECT_DIR"`) or into a literal relative path inside the checkout (`cd tests`) is not refused. A cd with no operand (HOME), `cd -`, an option, a `~`, a `$`, a backtick, a glob, a brace, a `..` component, an absolute path other than the project root, and every popd are refused, and so is any relative name that is not spelled `./name` while CDPATH is set. Run the command from the checkout and name the paths.'
 
 # shellcheck disable=SC2016 # the message quotes shell spellings as literal text
@@ -2390,9 +2459,24 @@ arithmetic_names_reached_env() {
 # expression runs from them to the parentheses that close them; a double
 # quote keeps an expansion inside one word, which is read from the word.
 arithmetic_word_re='\$\(\((.*)\)\)'
+# The legacy spelling, `$[ ... ]`, is the same arithmetic expansion.
+arithmetic_legacy_re='\$\[(.*)\]'
+# shellcheck disable=SC2016 # the literal `${` is what is looked for
+expansion_open='${'
 for ((idx = 0; idx < ${#words[@]}; idx++)); do
   if [[ "${kinds[idx]}" == word && "${words[idx]}" == *'$(('* && "${words[idx]}" =~ ${arithmetic_word_re} ]]; then
     arithmetic_names_reached_env "${BASH_REMATCH[1]}" && refuse "${ARITHMETIC_ENV_MSG}"
+  fi
+  if [[ "${kinds[idx]}" == word && "${words[idx]}" == *'$['* && "${words[idx]}" =~ ${arithmetic_legacy_re} ]]; then
+    arithmetic_names_reached_env "${BASH_REMATCH[1]}" && refuse "${EXPANSION_ENV_MSG}"
+  fi
+  # A substring offset and length (`${x:HOME=1}`, `${x:0:HOME=1}`) are
+  # arithmetic, and `${HOME:=x}` assigns; neither has a NAME=value word. What
+  # is read starts after the first `${`, so `PATH=${PATH}:x` is the assignment
+  # the rules above already decide and not this one.
+  if [[ "${kinds[idx]}" == word && "${words[idx]}" == *"${expansion_open}"* ]] &&
+    assigns_reached_env "${words[idx]#*"${expansion_open}"}"; then
+    refuse "${EXPANSION_ENV_MSG}"
   fi
   [[ "${kinds[idx]}" == sep ]] || continue
   [[ "${words[idx]}" == '(' || "${words[idx]}" == '$(' ]] || continue
@@ -2409,6 +2493,13 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       arithmetic_names_reached_env "${words[arithmetic_at]}" && refuse "${ARITHMETIC_ENV_MSG}"
     fi
   done
+done
+
+# The variable of a `{name}>` redirection is assigned the descriptor's number
+# (see `descriptor_vars`), so one that is, or whose subscript names, a variable
+# git or the shell already exports assigns it with no NAME=value word.
+for descriptor_var in "${descriptor_vars[@]+"${descriptor_vars[@]}"}"; do
+  arithmetic_names_reached_env "${descriptor_var}" && refuse "${DESCRIPTOR_ENV_MSG}"
 done
 
 # Whether the cd, pushd or popd whose name is word $1 of the current segment
@@ -2545,6 +2636,12 @@ check_eval_segment() {
   fi
   if reason="$(gate_alone "${armed}${text}")"; then
     [[ "${reason}" == *gate-dir-left* ]] && left=eval
+    # Text that passes alone can still arm something for the command after it:
+    # `eval 'HOME=/tmp'` is no refusal on its own, and `HOME=/tmp; git log -p`
+    # is one. So it is read once more with a git read after it, on the same
+    # line and on the next, which a comment or a here-document on the last
+    # line of the text would hide from one of the two.
+    gate_alone "${armed}${text}; git log -1"$'\n'"git log -1" >/dev/null || eval_armed=eval
   else
     # `eval cd /tmp '&&' git diff` holds the git command itself.
     if words_name_gated "${seg_words[@]}"; then
@@ -2569,6 +2666,9 @@ check_eval_segment() {
 # .env \;` ran git outside any repository, where it printed /tmp/.env or
 # /.env. (`env -C DIR` is read above.)
 left=''
+# Set when the text of an `eval` arms something a later git or allow-listed
+# command runs under (see `check_eval_segment`).
+eval_armed=''
 # The separator that ended the first command after which `dir_changed` is set,
 # as an index into `words`; -1 while there is none.
 dir_changed_at=-1
@@ -2607,6 +2707,12 @@ check_directory_segment() {
     *) dir_changed=1 seg_entry=1 ;;
     esac
     return 0
+  fi
+  # After the `left` test: text that leaves the checkout also arms `eval_armed`
+  # (it is re-read with a git read after it), and the folder-change message is
+  # the one that says what is wrong.
+  if [[ -n "${eval_armed}" ]]; then
+    words_name_gated "${seg_words[@]}" && refuse "${EVAL_ARMED_MSG}"
   fi
   for w in "${seg_words[@]}"; do
     case "${w##*/}" in

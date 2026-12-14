@@ -2697,9 +2697,6 @@ check_directory_segment() {
       ;;
     esac
   done
-  if [[ -n "${eval_armed}" ]]; then
-    words_name_gated "${seg_words[@]}" && refuse "${EVAL_ARMED_MSG}"
-  fi
   if [[ -n "${left}" ]]; then
     words_name_gated "${seg_words[@]}" && refuse "${DIRECTORY_CHANGE_MSG}"
     # Any command but another cd may still make a directory entry, and a
@@ -2710,6 +2707,12 @@ check_directory_segment() {
     *) dir_changed=1 seg_entry=1 ;;
     esac
     return 0
+  fi
+  # After the `left` test: text that leaves the checkout also arms `eval_armed`
+  # (it is re-read with a git read after it), and the folder-change message is
+  # the one that says what is wrong.
+  if [[ -n "${eval_armed}" ]]; then
+    words_name_gated "${seg_words[@]}" && refuse "${EVAL_ARMED_MSG}"
   fi
   for w in "${seg_words[@]}"; do
     case "${w##*/}" in

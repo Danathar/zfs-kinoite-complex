@@ -1605,9 +1605,12 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertRefused(command, "a shell builtin that writes a variable")
-        self.assertRefused(
-            "command -- unset GIT_CONFIG_COUNT; git log -1", "git's settings environment"
-        )
+        for command in (
+            "command -- unset GIT_CONFIG_COUNT; git log -1",
+            "builtin -- unset GIT_CONFIG_COUNT; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "git's settings environment")
         for command in (
             "echo $[PATH=1]; git log -1",
             "x=abc; echo ${x:0:XDG_CONFIG_HOME=1}; git log -1",
@@ -1632,6 +1635,8 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             "[[ HOME==1 ]]; git log -1",
             "[[ HOME -le 1 ]]; git log -1",
             "declare -i n; n=1; git log -1",
+            "f() { local x=HOME; }; f; git log -1",
+            "f() { local x=PATH+=1; }; f; git log -1",
             "wait; git log -1",
             "wait %1; git log -1",
             "command -p echo HOME; git log -1",

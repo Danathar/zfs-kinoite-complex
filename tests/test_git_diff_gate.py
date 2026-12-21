@@ -1644,6 +1644,46 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_a_redirection_that_reaches_git_through_a_group_a_function_or_an_eval_is_refused(
+        self,
+    ) -> None:
+        # Bash applies a redirection written after a group, on a call of a
+        # function, on an `eval` or by an `exec` to the git command inside, so
+        # each opens the file exactly as `git diff HEAD >.env` does.
+        for command, message in (
+            ("{ git diff HEAD; } >.env", "is written after the `}`, `)`, `fi`"),
+            ("( git diff HEAD ) >.env", "is written after the `}`, `)`, `fi`"),
+            ("coproc { git diff HEAD; } >.env", "is written after the `}`, `)`, `fi`"),
+            ("{ git log --stdin; } <.env", "an input redirection from a file (<FILE) is written after"),
+            ("f() { git diff HEAD; }; f >.env", "defines a function whose body runs git or an allow-listed"),
+            ("f() { git log --stdin; }; f <.env", "hands a file to a command on standard input"),
+            ("exec <.env; git log --stdin", "an exec in this string opens a file for reading"),
+            ("exec >.env; git diff HEAD", "an exec in this string opens a file for writing"),
+            ("eval 'git diff HEAD' >.env", "eval runs its words as shell text in this shell"),
+            ("eval 'git log --stdin' <.env", "eval runs its words as shell text in this shell"),
+            ("eval 'f() { git diff HEAD; }'; f >.env", "eval runs its words as shell text in this shell"),
+            (
+                "function f { cd /tmp; }; f; git diff -- x .env",
+                "a cd, pushd or popd that may move the shell out of this checkout",
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, message)
+        # The same shapes with no write or file read, or with no git inside.
+        for command in (
+            "{ git log -1; } 2>&1",
+            "{ echo hi; } >out.txt; git log -1",
+            "f() { git diff HEAD; }; f 2>&1",
+            "f() { echo hi; }; f >out; git diff HEAD",
+            "exec </dev/null; git log --stdin",
+            "coproc git log -1",
+            "eval git diff HEAD 2>&1",
+            "eval echo hi >out; git diff HEAD",
+            "eval 'f() { git diff HEAD; }'; f 2>&1",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_eval_text_that_arms_an_inherited_name_for_a_later_git_is_refused(self) -> None:
         # `eval` runs its text in this shell, so an assignment, an export or a
         # reference in it reaches the git after it as it would typed there.
@@ -5807,9 +5847,8 @@ class CorpusTests(GateRunner, unittest.TestCase):
         # `(git diff HEAD) >cosign.pub` and `{ git log --stdin; } <cosign.key`
         # write and read the same files as the refused `git diff HEAD
         # >cosign.pub` and `git log --stdin <cosign.key`, but the redirection
-        # stands outside the git command, and the gate does not charge it to
-        # git (issue #246). It does not need to while nothing here reaches
-        # those strings: Claude Code asks before it runs any command that
+        # stands outside the git command. The gate now charges it to git, so
+        # this guard is a second layer rather than the only one: Claude Code asks before it runs any command that
         # contains a subshell or a brace group, whatever the allow rows say
         # about the command inside ("Contains subshell", "Contains
         # compound_statement"). Checked on 2.1.273 and 2.1.280 with

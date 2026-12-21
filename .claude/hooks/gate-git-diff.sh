@@ -730,6 +730,9 @@ in_body=0          # the character being read is inside a body, its closing newl
 redirects=() # the operator, for a `target`; empty for anything else
 globs=()     # 1 when the word carries a `*`, `?` or `[` bash would expand
 word_ends=() # where in the string the word or separator ended
+offsets=()   # where in the string the word or separator started; a word that
+#              had a line continuation removed starts earlier than this says,
+#              and a reader that needs the exact spot checks the text there
 raw_word=''
 raw_glob=0
 raw_quote=''
@@ -818,6 +821,7 @@ push_word() {
   redirects+=("${2-}")
   globs+=("${raw_glob}")
   word_ends+=("${i}")
+  offsets+=($((i - ${#raw_word})))
   raw_word=''
   raw_glob=0
 }
@@ -866,6 +870,7 @@ push_sep() {
   redirects+=('')
   globs+=(0)
   word_ends+=("${i}")
+  offsets+=("${i}")
   redirect_pending=0
   redirect_op=''
   heredoc_await=0
@@ -1521,6 +1526,14 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     # below. `coproc git diff HEAD` runs git, as before.
     coproc_name_at=-1
     coproc_name_is_next "${idx}" && coproc_name_at=$((idx + 1))
+    continue
+    ;;
+  function)
+    # `function NAME { git diff HEAD; }`: the NAME is the function's, not a
+    # command, so it is stepped over like a coprocess's, and the group's
+    # first word is still where a name stands, as after `NAME() {`.
+    coproc_name_at=-1
+    ((idx + 1 < ${#words[@]})) && [[ "${kinds[idx + 1]}" == word ]] && coproc_name_at=$((idx + 1))
     continue
     ;;
   *) ;;

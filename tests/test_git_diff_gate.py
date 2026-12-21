@@ -1659,8 +1659,10 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             ("f() { git log --stdin; }; f <.env", "hands a file to a command on standard input"),
             ("exec <.env; git log --stdin", "an exec in this string opens a file for reading"),
             ("exec >.env; git diff HEAD", "an exec in this string opens a file for writing"),
-            ("eval 'git diff HEAD' >.env", "eval runs its words as shell text in this shell"),
-            ("eval 'git log --stdin' <.env", "eval runs its words as shell text in this shell"),
+            # A redirection on an `eval` that names git is already held to the
+            # rules of the command it runs, before the text is read again.
+            ("eval 'git diff HEAD' >.env", "eval runs a command this hook covers as a command of its own"),
+            ("eval 'git log --stdin' <.env", "eval runs a command this hook covers as a command of its own"),
             ("eval 'f() { git diff HEAD; }'; f >.env", "eval runs its words as shell text in this shell"),
             (
                 "function f { cd /tmp; }; f; git diff -- x .env",

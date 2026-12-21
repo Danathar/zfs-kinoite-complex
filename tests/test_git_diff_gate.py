@@ -1894,6 +1894,18 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertRefused(command, f"is refused: {text}")
 
+    def test_an_eval_whose_offsets_a_line_continuation_moved_is_refused(self) -> None:
+        # A backslash-newline removed from a word moves the offsets this hook
+        # recorded, so the eval cannot be replaced in place. It is refused
+        # rather than skipped: its text still runs and `f >.env` truncates.
+        for command in (
+            "e\\\nval 'f() { git diff HEAD; }'; f >.env",
+            'eval "f() { git di\\\nff HEAD; }"; f >.env',
+            "e\\\nval 'f() { git log --stdin; }'; f <.env",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "could not locate the eval and its text")
+
     def test_an_exec_is_read_only_in_its_own_command(self) -> None:
         # The words of another command are no exec text, and the state of one
         # command does not carry into the next.

@@ -4175,8 +4175,13 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       eval_text+="${unquoted} "
     fi
   done
-  [[ "${command_string:offsets[idx]:4}" == eval ]] || continue
-  [[ "${command_string:offsets[eval_last]:${#raw_words[eval_last]}}" == "${raw_words[eval_last]}" ]] || continue
+  # A word that had a backslash-newline removed sits at an offset that no
+  # longer matches the string (`e\<newline>val '"'"'f() { git diff HEAD; }'"'"'`), so the
+  # eval cannot be replaced in place. Its text still runs, so refuse.
+  if [[ "${command_string:offsets[idx]:4}" != eval ||
+    "${command_string:offsets[eval_last]:${#raw_words[eval_last]}}" != "${raw_words[eval_last]}" ]]; then
+    refuse 'blocked: eval runs its words as shell text, and that text holds git or an allow-listed command, but this hook could not locate the eval and its text in the string (a backslash-newline inside a word moves them), so a redirection on the eval or on a function it defines cannot be ruled out. Write the eval and its text on one line, or run the command without eval.'
+  fi
   if ((eval_has_target)); then
     eval_text="{ ${eval_text}"$'\n'"}${eval_trail}"
   fi

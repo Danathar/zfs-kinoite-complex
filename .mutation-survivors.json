@@ -96,6 +96,96 @@
       "operator": "bash/FlipFlag_0_1",
       "line": "local untrusted=0",
       "reason": "The mutant marks every here-document delimiter untrusted, so each body is also read as plain text and everything after its operator line is read again with its quotes. That only adds readings, so it can only refuse more."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "in_body=0          # the character being read is inside a body, its closing newline too",
+      "reason": "The reader sets in_body at the top of every character, before push_word can read it, so its starting value is never read."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "closed_writes=0",
+      "reason": "closed_writes is read only when closed_kind is not empty, and pop_group sets closed_kind only after it has set closed_writes, so its starting value is never read."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "closed_reads=0",
+      "reason": "closed_reads is read only when closed_kind is not empty, and pop_group sets closed_kind only after it has set closed_reads, so its starting value is never read."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "group_command=0 # never read: the entry after function sets it before any test of it",
+      "reason": "Never read: the entry after `function` is read by the group_function branch, which sets group_command itself, or is a separator, whose every arm sets it, or a redirection target, which is skipped, or does not exist."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_then",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "`then` changes no state in the name scan or the group scan, so `coproc then { ...; }` reads the same whether `then` is stepped over as a NAME or read as the keyword, and the `{` after it opens the group either way."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_else",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "`else` changes no state in the name scan or the group scan, so `coproc else { ...; }` reads the same whether `else` is stepped over as a NAME or read as the keyword, and the `{` after it opens the group either way."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_elif",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "`elif` changes no state in the name scan or the group scan, so `coproc elif { ...; }` reads the same whether `elif` is stepped over as a NAME or read as the keyword, and the `{` after it opens the group either way."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_do",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "`do` changes no state in the name scan or the group scan, so `coproc do { ...; }` reads the same whether `do` is stepped over as a NAME or read as the keyword, and the `{` after it opens the group either way."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_time",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "`time` before `{` only sets where its option may stand (the `{` is neither `-p` nor `--`) and keeps the next word where a name stands, so stepping over it as a NAME reads the group the same."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_coproc",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "`coproc coproc NAME {` and `coproc coproc {` read the same whether the second coproc is stepped over as a NAME or read as the keyword: it steps over the NAME that follows it, or leaves the `{`, and the group opens either way."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_in",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "`in` is a reserved word only after `case WORD` and `for NAME`, so `coproc in { ...; }` names the coprocess `in`, as the mutant reads it. The mutant opens the group the listed spelling hides, so it can only refuse more."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_fi",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "A `coproc` followed by a closing keyword and then an opener is a syntax error, so bash runs nothing from there and what the scan makes of the rest cannot matter."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_done",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "A `coproc` followed by a closing keyword and then an opener is a syntax error, so bash runs nothing from there and what the scan makes of the rest cannot matter."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_'esac'",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "A `coproc` followed by a closing keyword and then an opener is a syntax error, so bash runs nothing from there and what the scan makes of the rest cannot matter."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/DropCaseAlternative_function",
+      "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
+      "reason": "`coproc function {` is a syntax error, since `function` needs a name before its body, so bash runs nothing from there and what the scan makes of the rest cannot matter."
     }
   ]
 }

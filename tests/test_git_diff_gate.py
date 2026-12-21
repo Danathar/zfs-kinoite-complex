@@ -1749,14 +1749,29 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             "case x in x) :; { git diff HEAD; } >.env;; esac",
             "case x in x) :;; (y) { git diff HEAD; } >.env;; esac",
             "case $(git log -1) in esac >.env",
+            # A word that is `in` as the subject is a word, and the `in` after
+            # it still opens the patterns, so the `esac` closes the case.
+            "case in in (x);; esac; { git diff HEAD; } >.env",
         ):
             with self.subTest(command=command):
                 self.assertRefused(command, grouped)
 
     def test_a_word_that_is_an_argument_opens_no_group(self) -> None:
         # Bash reads a syntax error or an argument where these put a `{`, so
-        # the group the redirection would follow is never opened.
+        # the group the redirection would follow is never opened. The `:;`
+        # puts git where a command's name stands inside the braces, so a
+        # group opened here would be refused.
         for command in (
+            "-p { :; git diff HEAD; } >.env",
+            "-- { :; git diff HEAD; } >.env",
+            "true; -p { :; git diff HEAD; } >.env",
+            "true; -- { :; git diff HEAD; } >.env",
+            "echo { :; git diff HEAD; } >.env",
+            "echo $(date) { :; git diff HEAD; } >.env",
+            "for { :; git diff HEAD; } >.env",
+            "select { :; git diff HEAD; } >.env",
+            "case x in esac { :; git diff HEAD; } >.env",
+            "case x in x) :; esac { :; git diff HEAD; } >.env",
             "echo { git diff HEAD; } >.env",
             "echo $(date) { git diff HEAD; } >.env",
             "echo $((1+2)) { git diff HEAD; } >.env",
@@ -1846,6 +1861,38 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)
+
+    def test_a_closing_keyword_before_a_redirection_leaves_the_name_to_the_word_after_it(
+        self,
+    ) -> None:
+        # After `}`, `fi` and `done` the next word is still where a command's
+        # name stands, so the redirection before git is git's own. Read as the
+        # name of a command that is not git, the closing keyword would send
+        # the rest to be read alone instead, and that refusal has its own text.
+        for command in (
+            "{ :; } >.env git diff HEAD",
+            "if :; then :; fi >.env git diff HEAD",
+            "while :; do :; done >.env git diff HEAD",
+        ):
+            with self.subTest(command=command):
+                result = self.run_gate(command)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("inside a git invocation makes the shell open", result.stderr)
+                self.assertNotIn("runs a command this hook covers as a command of its own", result.stderr)
+
+    def test_an_eval_is_read_again_with_its_text_and_its_redirections_in_its_place(self) -> None:
+        # The refusal names the string that was read again. A `--` that opens
+        # the eval's words is no word of its text, and an eval that carries a
+        # redirection of its own is read held in a brace group.
+        for command, text in (
+            ("eval -- 'f() { git diff HEAD; }'; f >.env", "`f() { git diff HEAD; } ; f >.env`"),
+            (
+                "eval 'f() { git diff HEAD; }' 2>&1; f >.env",
+                "`{ f() { git diff HEAD; } \n} 2>&1; f >.env`",
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, f"is refused: {text}")
 
     def test_an_exec_is_read_only_in_its_own_command(self) -> None:
         # The words of another command are no exec text, and the state of one

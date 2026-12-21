@@ -1644,6 +1644,279 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_a_redirection_that_reaches_git_through_a_group_a_function_or_an_eval_is_refused(
+        self,
+    ) -> None:
+        # Bash applies a redirection written after a group, on a call of a
+        # function, on an `eval` or by an `exec` to the git command inside, so
+        # each opens the file exactly as `git diff HEAD >.env` does.
+        for command, message in (
+            ("{ git diff HEAD; } >.env", "is written after the `}`, `)`, `fi`"),
+            ("( git diff HEAD ) >.env", "is written after the `}`, `)`, `fi`"),
+            ("coproc { git diff HEAD; } >.env", "is written after the `}`, `)`, `fi`"),
+            ("{ git log --stdin; } <.env", "an input redirection from a file (<FILE) is written after"),
+            ("f() { git diff HEAD; }; f >.env", "defines a function whose body runs git or an allow-listed"),
+            ("f() { git log --stdin; }; f <.env", "hands a file to a command on standard input"),
+            ("exec <.env; git log --stdin", "an exec in this string opens a file for reading"),
+            ("exec >.env; git diff HEAD", "an exec in this string opens a file for writing"),
+            # A redirection on an `eval` that names git is already held to the
+            # rules of the command it runs, before the text is read again.
+            ("eval 'git diff HEAD' >.env", "eval runs a command this hook covers as a command of its own"),
+            ("eval 'git log --stdin' <.env", "eval runs a command this hook covers as a command of its own"),
+            ("eval 'f() { git diff HEAD; }'; f >.env", "eval runs its words as shell text in this shell"),
+            (
+                "function f { cd /tmp; }; f; git diff -- x .env",
+                "a cd, pushd or popd that may move the shell out of this checkout",
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, message)
+        # The same shapes with no write or file read, or with no git inside.
+        for command in (
+            "{ git log -1; } 2>&1",
+            "{ echo hi; } >out.txt; git log -1",
+            "f() { git diff HEAD; }; f 2>&1",
+            "f() { echo hi; }; f >out; git diff HEAD",
+            "exec </dev/null; git log --stdin",
+            "coproc git log -1",
+            "eval git diff HEAD 2>&1",
+            "eval echo hi >out; git diff HEAD",
+            "eval 'f() { git diff HEAD; }'; f 2>&1",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_a_keyword_in_front_of_a_command_leaves_its_name_to_the_word_after_it(self) -> None:
+        # After each of these the next word is still where a command's name
+        # stands, so a redirection written before it belongs to git. `time`
+        # and its `-p` and `--` are options, not the name; elsewhere `-p` and
+        # `--` are the name of a command that is not git, which the gate
+        # refuses as a program it does not step over (the same on main).
+        for command in (
+            "! >.env git diff HEAD",
+            "if >.env git diff HEAD; then :; fi",
+            "if false; then :; else >.env git diff HEAD; fi",
+            "if false; then :; elif >.env git diff HEAD; then :; fi",
+            "while >.env git diff HEAD; do :; done",
+            "until >.env git diff HEAD; do :; done",
+            "{ :; } >.env git diff HEAD",
+            "if :; then :; fi >.env git diff HEAD",
+            "while :; do :; done >.env git diff HEAD",
+            ">.env time git diff HEAD",
+            "time -p >.env git diff HEAD",
+            "time -- >.env git diff HEAD",
+            "time -p -- >.env git diff HEAD",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "inside a git invocation makes the shell open")
+        for command in (">.env -p git diff HEAD", ">.env -- git diff HEAD"):
+            with self.subTest(command=command):
+                self.assertRefused(command, "runs a command this hook covers as a command of its own")
+
+    def test_a_redirection_after_a_group_is_read_where_each_keyword_leaves_the_next_word_a_name(
+        self,
+    ) -> None:
+        # A group opens only where a command's name stands, so each of these
+        # keeps `{` (or a `(`) in that place and the redirection after the
+        # group is git's.
+        grouped = "is written after the `}`, `)`, `fi`"
+        for command in (
+            "( { git diff HEAD; } >.env )",
+            "echo $( { git diff HEAD; } >.env )",
+            "! { git diff HEAD; } >.env",
+            "if true; then { git diff HEAD; } >.env; fi",
+            "if false; then :; else { git diff HEAD; } >.env; fi",
+            "if false; then :; elif { git diff HEAD; } >.env; then :; fi",
+            "for i in 1; do { git diff HEAD; } >.env; done",
+            "until false; do git diff HEAD; done >.env",
+            "select x in 1; do git diff HEAD; done >.env",
+            "time { git diff HEAD; } >.env",
+            "time -p { git diff HEAD; } >.env",
+            "time -- { git diff HEAD; } >.env",
+            "time -p -- { git diff HEAD; } >.env",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, grouped)
+
+    def test_a_redirection_after_a_case_is_read_through_its_patterns_and_clauses(self) -> None:
+        # A case clause body starts after the `)` of its pattern, a `;;` ends
+        # it, and a pattern may open with a `(`. A `;` inside a body ends
+        # nothing. The word between `case` and `in` may hold a substitution.
+        grouped = "is written after the `}`, `)`, `fi`"
+        for command in (
+            "case x in x) { git diff HEAD; } >.env;; esac",
+            "case x in (x) { git diff HEAD; } >.env;; esac",
+            "case x in x) :; { git diff HEAD; } >.env;; esac",
+            "case x in x) :;; (y) { git diff HEAD; } >.env;; esac",
+            "case $(git log -1) in esac >.env",
+            # A word that is `in` as the subject is a word, and the `in` after
+            # it still opens the patterns, so the `esac` closes the case.
+            "case in in (x);; esac; { git diff HEAD; } >.env",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, grouped)
+
+    def test_a_word_that_is_an_argument_opens_no_group(self) -> None:
+        # Bash reads a syntax error or an argument where these put a `{`, so
+        # the group the redirection would follow is never opened. The `:;`
+        # puts git where a command's name stands inside the braces, so a
+        # group opened here would be refused.
+        for command in (
+            "-p { :; git diff HEAD; } >.env",
+            "-- { :; git diff HEAD; } >.env",
+            "true; -p { :; git diff HEAD; } >.env",
+            "true; -- { :; git diff HEAD; } >.env",
+            "echo { :; git diff HEAD; } >.env",
+            "echo $(date) { :; git diff HEAD; } >.env",
+            "for { :; git diff HEAD; } >.env",
+            "select { :; git diff HEAD; } >.env",
+            "case x in esac { :; git diff HEAD; } >.env",
+            "case x in x) :; esac { :; git diff HEAD; } >.env",
+            "echo { git diff HEAD; } >.env",
+            "echo $(date) { git diff HEAD; } >.env",
+            "echo $((1+2)) { git diff HEAD; } >.env",
+            "( : ) { git diff HEAD; } >.env",
+            "{ :; } { git diff HEAD; } >.env",
+            "if :; then :; fi { git diff HEAD; } >.env",
+            "for i in 1; do :; done { git diff HEAD; } >.env",
+            "case x in x) :; esac { git diff HEAD; } >.env",
+            "case x in x) :;; esac { git diff HEAD; } >.env",
+            "for { git diff HEAD; } >.env",
+            "-p { git diff HEAD; } >.env",
+            "true; -p { git diff HEAD; } >.env",
+            "true; -- { git diff HEAD; } >.env",
+            "cat <(git log -1) >out",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_a_coprocess_name_is_stepped_over_only_in_front_of_a_compound_command(self) -> None:
+        # `coproc NAME` names the coprocess when a compound command follows;
+        # otherwise the word after `coproc` is the command it runs.
+        grouped = "is written after the `}`, `)`, `fi`"
+        for command in (
+            "{ coproc git; } >.env",
+            "{ coproc git log -1; } >.env",
+            "coproc if { git diff HEAD; }; then :; fi >.env",
+            "coproc while { git diff HEAD; }; do :; done >.env",
+            "coproc until { git diff HEAD; }; do :; done >.env",
+            "coproc for ((;;)); do git diff HEAD; done >.env",
+            "coproc select { in x; do git diff HEAD; done >.env",
+            "coproc case { in x) git diff HEAD;; esac >.env",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, grouped)
+        # `env` as the NAME is no wrapper, so the words after the compound
+        # command's opener are not held to the name test; `env echo $y` runs
+        # echo through env, and `$y` is then a name built at runtime.
+        for command in (
+            "coproc env [[ -n $y ]]",
+            "coproc env if echo $y; then :; fi",
+            "coproc env for x in $y; do :; done",
+            "coproc env while echo $y; do :; done",
+            "coproc env until echo $y; do :; done",
+            "coproc env select x in $y; do :; done",
+            "coproc env case $y in x) :;; esac",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+        self.assertRefused(
+            "coproc env echo $y", "the name of a command in this string is not spelled literally"
+        )
+
+    def test_a_function_keyword_header_is_stepped_over_before_a_settings_assignment(self) -> None:
+        self.assertRefused(
+            "function f { GIT_CONFIG_COUNT=0; }; f; git log -p -1",
+            "takes git's settings environment",
+        )
+
+    def test_a_function_that_runs_git_is_held_to_every_way_its_text_can_be_run(self) -> None:
+        # Each refusal has its own message, so a rule that stops firing is
+        # not hidden by another rule refusing the same string.
+        text = "body holds a redirection"
+        for command, message in (
+            # A `>` or `<` in a quoted word, in a here-document body, or in an
+            # ANSI-C word that can spell one.
+            ("f() { git log -1; }; echo 'a<b'", text),
+            ("f() { git diff HEAD; }\ncat <<EOF\nx >out\nEOF", text),
+            ("f() { git diff HEAD; }\ncat <<EOF\nx <in\nEOF", text),
+            ("f() { git diff HEAD; }; echo $'\\x3e'", text),
+            # A child shell that inherits the function.
+            ("set -a; f() { git diff HEAD; }; f", "exports functions to child shells"),
+            ("f() { git diff HEAD; }; export -f f", "exports functions to child shells"),
+            ("f() { git diff HEAD; }; declare -fx f", "exports functions to child shells"),
+            ("f() { git diff HEAD; }; typeset -fx f", "exports functions to child shells"),
+            # A trap or a callback runs a command string in this shell.
+            ("f() { git diff HEAD; }; trap f EXIT", "and sets a trap"),
+            ("f() { git diff HEAD; }; mapfile -t a", "and uses mapfile or readarray"),
+            ("f() { git diff HEAD; }; readarray -t a", "and uses mapfile or readarray"),
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, message)
+        # An option cluster that is not after an export-family word, or is
+        # after a separator that ended one, exports nothing.
+        for command in (
+            "ls -f; f() { git diff HEAD; }; f",
+            "f() { git diff HEAD; }; declare -p; ls -f",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_a_closing_keyword_before_a_redirection_leaves_the_name_to_the_word_after_it(
+        self,
+    ) -> None:
+        # After `}`, `fi` and `done` the next word is still where a command's
+        # name stands, so the redirection before git is git's own. Read as the
+        # name of a command that is not git, the closing keyword would send
+        # the rest to be read alone instead, and that refusal has its own text.
+        for command in (
+            "{ :; } >.env git diff HEAD",
+            "if :; then :; fi >.env git diff HEAD",
+            "while :; do :; done >.env git diff HEAD",
+        ):
+            with self.subTest(command=command):
+                result = self.run_gate(command)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("inside a git invocation makes the shell open", result.stderr)
+                self.assertNotIn("runs a command this hook covers as a command of its own", result.stderr)
+
+    def test_an_eval_is_read_again_with_its_text_and_its_redirections_in_its_place(self) -> None:
+        # The refusal names the string that was read again. A `--` that opens
+        # the eval's words is no word of its text, and an eval that carries a
+        # redirection of its own is read held in a brace group.
+        for command, text in (
+            ("eval -- 'f() { git diff HEAD; }'; f >.env", "`f() { git diff HEAD; } ; f >.env`"),
+            (
+                "eval 'f() { git diff HEAD; }' 2>&1; f >.env",
+                "`{ f() { git diff HEAD; } \n} 2>&1; f >.env`",
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, f"is refused: {text}")
+
+    def test_an_eval_whose_offsets_a_line_continuation_moved_is_refused(self) -> None:
+        # A backslash-newline removed from a word moves the offsets this hook
+        # recorded, so the eval cannot be replaced in place. It is refused
+        # rather than skipped: its text still runs and `f >.env` truncates.
+        for command in (
+            "e\\\nval 'f() { git diff HEAD; }'; f >.env",
+            'eval "f() { git di\\\nff HEAD; }"; f >.env',
+            "e\\\nval 'f() { git log --stdin; }'; f <.env",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "could not locate the eval and its text")
+
+    def test_an_exec_is_read_only_in_its_own_command(self) -> None:
+        # The words of another command are no exec text, and the state of one
+        # command does not carry into the next.
+        for command in (
+            "echo 'exec <.env'; git log --stdin",
+            "git log -1; echo 'exec <.env'",
+            "git log -1; exec true",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_eval_text_that_arms_an_inherited_name_for_a_later_git_is_refused(self) -> None:
         # `eval` runs its text in this shell, so an assignment, an export or a
         # reference in it reaches the git after it as it would typed there.
@@ -5807,9 +6080,8 @@ class CorpusTests(GateRunner, unittest.TestCase):
         # `(git diff HEAD) >cosign.pub` and `{ git log --stdin; } <cosign.key`
         # write and read the same files as the refused `git diff HEAD
         # >cosign.pub` and `git log --stdin <cosign.key`, but the redirection
-        # stands outside the git command, and the gate does not charge it to
-        # git (issue #246). It does not need to while nothing here reaches
-        # those strings: Claude Code asks before it runs any command that
+        # stands outside the git command. The gate now charges it to git, so
+        # this guard is a second layer rather than the only one: Claude Code asks before it runs any command that
         # contains a subshell or a brace group, whatever the allow rows say
         # about the command inside ("Contains subshell", "Contains
         # compound_statement"). Checked on 2.1.273 and 2.1.280 with

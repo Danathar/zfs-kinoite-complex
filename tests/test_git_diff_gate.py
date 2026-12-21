@@ -1690,7 +1690,8 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
         # After each of these the next word is still where a command's name
         # stands, so a redirection written before it belongs to git. `time`
         # and its `-p` and `--` are options, not the name; elsewhere `-p` and
-        # `--` are the name of a command that is not git.
+        # `--` are the name of a command that is not git, which the gate
+        # refuses as a program it does not step over (the same on main).
         for command in (
             "! >.env git diff HEAD",
             "if >.env git diff HEAD; then :; fi",
@@ -1710,7 +1711,7 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
                 self.assertRefused(command, "inside a git invocation makes the shell open")
         for command in (">.env -p git diff HEAD", ">.env -- git diff HEAD"):
             with self.subTest(command=command):
-                self.assertAllowed(command)
+                self.assertRefused(command, "runs a command this hook covers as a command of its own")
 
     def test_a_redirection_after_a_group_is_read_where_each_keyword_leaves_the_next_word_a_name(
         self,

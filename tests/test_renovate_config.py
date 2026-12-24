@@ -57,6 +57,7 @@ import re
 import subprocess
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 from tests.test_labeler_config import AUTHORITY_LABELS, AUTHORITY_PREFIXES
 
@@ -606,7 +607,7 @@ class ReleaseDownloadTests(unittest.TestCase):
 
     DIGEST = "a" * 64
     OTHER = "b" * 64
-    MANAGERS = {
+    MANAGERS: ClassVar[dict[str, dict]] = {
         "owner/tool": {
             "managerFilePatterns": ["/^\\.github/workflows/x\\.yml$/"],
             "matchStrings": [

@@ -94,6 +94,32 @@
       "depNameTemplate": "sigstore/cosign",
       "datasourceTemplate": "github-releases",
       "versioningTemplate": "semver-coerced"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the bcvk release boot-test.yml downloads, with the tarball's SHA-256. github-release-attachments so Renovate can compute the new release's hash and move it together with the version. Strict semver, so a release candidate is not read as a final release.",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/boot-test\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "bootc-dev/bcvk/releases/download/(?<currentValue>v\\d+\\.\\d+\\.\\d+)/bcvk-x86_64-unknown-linux-gnu\\.tar\\.gz\\s+echo \"(?<currentDigest>[0-9a-f]{64})"
+      ],
+      "depNameTemplate": "bootc-dev/bcvk",
+      "datasourceTemplate": "github-release-attachments",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the just release the akmods build downloads, with the tarball's SHA-256. github-release-attachments so the version and the hash move together.",
+      "managerFilePatterns": [
+        "/^\\.github/actions/prepare-main-akmods/action\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "JUST_VERSION: \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\"\\s+JUST_SHA256: \"(?<currentDigest>[0-9a-f]{64})\""
+      ],
+      "depNameTemplate": "casey/just",
+      "datasourceTemplate": "github-release-attachments",
+      "versioningTemplate": "semver"
     }
   ],
 

@@ -253,7 +253,7 @@ the job's token (`REGISTRY_ACTOR`/`REGISTRY_TOKEN`); without one, as in a pull
 request from a fork, the floor is the configured line.
 
 A move is the only way the kernel can be supported, and it is never a step back:
-promotion refuses a candidate on an older line than `:latest` (step 6 under
+promotion refuses a candidate on an older line than `:latest` (step 7 under
 "Promotion And Signing"). When a promoted build is on a newer line than the
 previous `:latest`, promotion writes a notice to its step summary, and
 `akmods-failure-triage.yml` opens or updates one informational issue,
@@ -806,14 +806,16 @@ It:
 3. re-verifies that digest's cosign signature against the committed `cosign.pub`
 4. refuses to go on if a newer run has already promoted, that is if any
    `stable-<run>-<sha>` tag carries a higher run number than this run's
-5. refuses a held candidate (one with a `kernel-held-from` label) built on an
+5. refuses to go on if this run's own `stable-<run>-<sha>` tag already holds
+   another digest
+6. refuses a held candidate (one with a `kernel-held-from` label) built on an
    older base than `latest`, compared by the `org.opencontainers.image.version`
    both inherit from their base
-6. refuses a candidate on an older OpenZFS line than `latest`, compared by the
+7. refuses a candidate on an older OpenZFS line than `latest`, compared by the
    line of each image's `zfs-version` label
-7. copies that digest to `stable-<run>-<sha>` (the immutable audit tag)
-8. copies that digest to `latest`
-9. when the candidate is on a newer OpenZFS line than the previous `latest`,
+8. copies that digest to `stable-<run>-<sha>` (the immutable audit tag)
+9. copies that digest to `latest`
+10. when the candidate is on a newer OpenZFS line than the previous `latest`,
    writes that notice to the run log and step summary
 
 Step 2 exists because the candidate tag carries no run id, so every run of one
@@ -840,7 +842,13 @@ enabled. This check allows a re-run of the same run (step 2 still applies); a
 deliberate rollback is a new run, which gets a higher number. If this check
 refuses, neither tag moves.
 
-Step 6 exists because input resolution never selects an older OpenZFS line than
+Step 5 covers that allowed re-run. "Re-run failed jobs" promotes the digest the
+run already signed, so it can finish a promotion that stopped between the two
+copies. "Re-run all jobs" builds a new image under the same run number, and
+promoting it would take the audit tag off the image already published. If this
+check refuses, neither tag moves.
+
+Step 7 exists because input resolution never selects an older OpenZFS line than
 `latest` runs, but a lock-file replay keeps its locked version and a manual
 dispatch promotes by default, so a replay of an old lock could otherwise move
 users back to an older line. With no `latest` it promotes. With a `latest`

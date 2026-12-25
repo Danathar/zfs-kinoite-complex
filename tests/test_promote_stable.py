@@ -260,6 +260,59 @@ class PromoteStableTests(unittest.TestCase):
         self.assertIn("run 13", str(context.exception))
         skopeo_copy.assert_not_called()
 
+    def _promote_against(self, published: dict[str, str]) -> None:
+        """Run `main()` against a registry whose tags are `published`, updating it on each copy."""
+        self.list_tags.return_value = list(published)
+
+        def digest_of(image_ref: str, *, creds: str) -> str:
+            self.assertEqual(creds, "actor:token")
+            return published[image_ref.rsplit(":", 1)[1]]
+
+        def copy(source: str, destination: str, **_kwargs: object) -> None:
+            published[destination.rsplit(":", 1)[1]] = source.split("@", 1)[1]
+
+        with (
+            patch.dict(os.environ, _env(), clear=True),
+            patch("ci_tools.promote_stable.skopeo_inspect_digest", side_effect=digest_of),
+            patch("ci_tools.promote_stable.skopeo_copy", side_effect=copy),
+            patch("ci_tools.promote_stable.run_cmd"),
+        ):
+            main()
+
+    def test_a_rerun_that_built_a_new_image_never_moves_the_audit_tag(self) -> None:
+        # Run 12 promoted another image. "Re-run all jobs" then built and signed
+        # sha256:abc under the same run number and commit. One earlier digest sorts
+        # before sha256:abc and one after, so only an equality check passes both.
+        for earlier in ("sha256:000", "sha256:first"):
+            with self.subTest(earlier=earlier):
+                published = {
+                    "candidate-deadbee-43": "sha256:abc",
+                    "stable-12-deadbee": earlier,
+                    "latest": earlier,
+                }
+                with self.assertRaisesRegex(
+                    CiToolError,
+                    f"audit tag stable-12-deadbee already holds {earlier}, "
+                    "but this run signed sha256:abc",
+                ):
+                    self._promote_against(published)
+
+                self.assertEqual(published["stable-12-deadbee"], earlier)
+                self.assertEqual(published["latest"], earlier)
+
+    def test_a_rerun_finishes_a_promotion_that_stopped_before_latest(self) -> None:
+        # The audit copy landed and the `latest` copy did not. "Re-run failed
+        # jobs" keeps the digest, so the audit tag already holds it.
+        published = {
+            "candidate-deadbee-43": "sha256:abc",
+            "stable-12-deadbee": "sha256:abc",
+            "latest": "sha256:older",
+        }
+        self._promote_against(published)
+
+        self.assertEqual(published["stable-12-deadbee"], "sha256:abc")
+        self.assertEqual(published["latest"], "sha256:abc")
+
     def test_tag_listing_failure_never_moves_any_tag(self) -> None:
         self.list_tags.side_effect = CiToolError("toomanyrequests")
         with (

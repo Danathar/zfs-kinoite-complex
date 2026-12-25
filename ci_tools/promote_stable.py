@@ -2,9 +2,9 @@
 Script: ci_tools/promote_stable.py
 What: Promotes the tested candidate tag to stable tags in the same image repository.
 Doing: Refuses when the candidate tag no longer holds the digest this run signed, when a newer
-run already promoted, when a held candidate is on an older base, or when the candidate is on an
-older OpenZFS line than `latest`, then copies the candidate digest to one immutable audit tag,
-then to `latest`.
+run already promoted, when this run's audit tag already holds another digest, when a held
+candidate is on an older base, or when the candidate is on an older OpenZFS line than `latest`,
+then copies the candidate digest to one immutable audit tag, then to `latest`.
 Why: Candidate-first promotion keeps broken builds from advancing the normal user-facing tag.
 Goal: Update stable tags without rebuilding the image a second time.
 """
@@ -126,6 +126,29 @@ def refuse_moved_candidate_tag(
             f"Refusing to promote: {candidate_tag} resolves to {resolved_digest}, but this "
             f"run signed {signed_digest}. Another run of the same commit has moved the "
             "candidate tag since. To promote this commit, start a new run."
+        )
+
+
+def refuse_moved_audit_tag(*, audit_ref: str, tags: list[str], signed_digest: str, creds: str) -> None:
+    """
+    Refuse to promote when this run's audit tag already names another image.
+
+    `refuse_older_than_published` allows an equal run number, so a promotion
+    that stopped between the audit copy and the `latest` copy can be finished.
+    "Re-run failed jobs" keeps this run's digest, and the audit tag already
+    holds it. "Re-run all jobs" builds and signs a new image under the same run
+    number and commit. Without this check it would move the audit tag off the
+    image that run already published.
+    """
+    audit_tag = audit_ref.rsplit(":", 1)[1]
+    if audit_tag not in tags:
+        return
+    published_digest = skopeo_inspect_digest(audit_ref, creds=creds)
+    if published_digest != signed_digest:
+        raise CiToolError(
+            f"Refusing to promote: audit tag {audit_tag} already holds {published_digest}, "
+            f"but this run signed {signed_digest}. An audit tag never moves. To promote "
+            "this commit again, start a new run."
         )
 
 
@@ -365,9 +388,14 @@ def main() -> None:
 
     # Fail closed before any tag moves: never move `latest` backwards to an
     # image older than the one a newer run already promoted.
-    refuse_older_than_published(
-        run_number=run_number,
-        tags=list_repository_tags(f"docker://ghcr.io/{image_org}/{image_name}", creds=creds),
+    tags = list_repository_tags(f"docker://ghcr.io/{image_org}/{image_name}", creds=creds)
+    refuse_older_than_published(run_number=run_number, tags=tags)
+
+    # Fail closed before any tag moves: never repoint an audit tag that already
+    # names an image this run published in an earlier attempt.
+    audit_ref = f"docker://ghcr.io/{image_org}/{image_name}:stable-{run_number}-{sha_short}"
+    refuse_moved_audit_tag(
+        audit_ref=audit_ref, tags=tags, signed_digest=candidate_digest, creds=creds
     )
 
     stable_ref = f"docker://ghcr.io/{image_org}/{image_name}:latest"
@@ -388,7 +416,6 @@ def main() -> None:
         latest_labels=latest_labels,
         configured_line=require_env_or_default("DEFAULT_ZFS_MINOR_VERSION"),
     )
-    audit_ref = f"docker://ghcr.io/{image_org}/{image_name}:stable-{run_number}-{sha_short}"
 
     # Publish the immutable audit tag before moving the user-facing `latest`
     # tag. `build.yml` cancels in-progress runs on a newer push, so if this job

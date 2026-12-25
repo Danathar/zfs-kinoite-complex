@@ -1016,6 +1016,8 @@ class DiagnoseGuardTableTests(unittest.TestCase):
         "Refusing to promote run": False,
         # Correct refusal of a candidate tag that another run of the same commit moved.
         "has moved the candidate tag since": False,
+        # Correct refusal of a re-run that would move its run's audit tag to a new image.
+        "already holds": False,
         # Correct refusal of a held build that would move `:latest` to an older base.
         "held candidate on base": False,
         # A base version label that cannot be read: escalate, the guard is ours.
@@ -1060,12 +1062,13 @@ class DiagnoseGuardTableTests(unittest.TestCase):
         )
         text = (COMMANDS_DIR / "diagnose-build.md").read_text(encoding="utf-8")
         match = re.search(
-            r"\b(one|two|three|four|five|six|seven|eight)\b\s+of\s+the\s+entries",
+            r"\b(one|two|three|four|five|six|seven|eight|nine)\b\s+of\s+the\s+entries",
             text,
             re.IGNORECASE,
         )
         self.assertIsNotNone(match, "diagnose-build.md no longer counts the guard rows")
         words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
+        words["nine"] = 9
         self.assertEqual(words[match.group(1).lower()], unfixable)
 
 

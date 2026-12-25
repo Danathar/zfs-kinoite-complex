@@ -175,7 +175,9 @@ What still waits for the owner: major updates, an OpenZFS minor-line bump
 cosign minor or major bump (`docs/architecture-overview.md` makes
 version-specific claims about it). A cosign patch bump goes to the hive: it
 gets its own PR labelled `hive-review`, and the hive merges it once CI is
-green. `renovate.json` keeps `automerge` off for each of those, and
+green. A `cosmic-ray` minor or patch bump goes the same way, because the
+mutation check does not exercise a new release on the update's own pull
+request. `renovate.json` keeps `automerge` off for each of those, and
 `tests/test_renovate_config.py` checks that. A new GitHub Actions release also waits three days
 (`minimumReleaseAge`) before Renovate takes it, so a compromised action release
 has time to be found and pulled before it can merge into a signing workflow. The

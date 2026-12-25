@@ -831,10 +831,28 @@ class PackageRuleTests(unittest.TestCase):
     def test_github_actions_releases_wait_three_days(self) -> None:
         """Non-major action updates merge without the owner; the wait is the window to catch a bad release."""
         ages = [rule for rule in self.rules if "minimumReleaseAge" in rule]
-        self.assertEqual(len(ages), 1)
+        self.assertEqual(len(ages), 2)
         self.assertEqual(ages[0].get("matchManagers"), ["github-actions"])
         self.assertEqual(ages[0]["minimumReleaseAge"], "3 days")
         self.assertNotIn("minimumReleaseAge", self.config)
+
+    def test_downloaded_build_tool_releases_wait_three_days(self) -> None:
+        """just runs in the privileged akmods build and its checksum comes from the same release."""
+        managers = managers_by_dep(self.config)
+        for name in ("casey/just", "bootc-dev/bcvk"):
+            with self.subTest(name=name):
+                dependency = {
+                    "manager": "custom.regex",
+                    "fileName": next(iter(EXPECTED_MANAGERS[name])),
+                    "packageName": name,
+                    "depName": name,
+                    "datasource": managers[name]["datasourceTemplate"],
+                    "depType": None,
+                    "currentValue": "1.0.0",
+                    "updateType": "patch",
+                }
+                settings = resolve_package_rules(self.rules, dependency)
+                self.assertEqual(settings.get("minimumReleaseAge"), "3 days")
 
     def test_no_other_identity_can_ride_renovates_bypass(self) -> None:
         """A commit listed here would merge under Renovate's bypass without owner review."""

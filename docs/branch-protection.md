@@ -178,7 +178,10 @@ gets its own PR labelled `hive-review`, and the hive merges it once CI is
 green. `renovate.json` keeps `automerge` off for each of those, and
 `tests/test_renovate_config.py` checks that. A new GitHub Actions release also waits three days
 (`minimumReleaseAge`) before Renovate takes it, so a compromised action release
-has time to be found and pulled before it can merge into a signing workflow. Every pull request from
+has time to be found and pulled before it can merge into a signing workflow. The
+downloaded `just` and `bcvk` releases wait the same three days: `just` runs in
+the privileged akmods build, and Renovate takes the new checksum from the new
+release itself. Every pull request from
 anyone else follows [the ruleset](#the-ruleset) and the hive's owner-merge paths.
 
 `renovate.json` deliberately does not list the Hive app in

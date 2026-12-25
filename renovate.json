@@ -141,6 +141,11 @@
       "minimumReleaseAge": "3 days"
     },
     {
+      "description": "Wait three days before taking a new release of a downloaded build tool (just and bcvk). These merge without the owner too, just runs in the privileged akmods build, and Renovate reads the new SHA-256 from the same new release, so the checksum does not protect against a compromised one.",
+      "matchDatasources": ["github-release-attachments"],
+      "minimumReleaseAge": "3 days"
+    },
+    {
       "description": "Containerfile base-image ARGs are resolved at build time by this repo's own CI input resolution (ci_tools/resolve_build_inputs.py), not hand-pinned versions Renovate should track.",
       "enabled": false,
       "matchManagers": ["dockerfile"]

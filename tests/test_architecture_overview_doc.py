@@ -1105,6 +1105,7 @@ PROMOTION_STEP_PHRASES = [
     ("refuse_moved_candidate_tag", "not the digest `sign-candidate-image` signed in this run"),
     ("verify_candidate_signature", "re-verifies that digest's cosign signature"),
     ("refuse_older_than_published", "higher run number than this run's"),
+    ("refuse_moved_audit_tag", "this run's own `stable-<run>-<sha>` tag"),
     ("refuse_held_base_older_than_latest", "older base than `latest`"),
     ("refuse_zfs_line_older_than_latest", "older OpenZFS line than `latest`"),
     ("_copy_and_verify_digest:audit_ref", "copies that digest to `stable-<run>-<sha>`"),

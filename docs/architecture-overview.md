@@ -95,7 +95,7 @@ build writes four OCI labels onto the candidate (and promotion carries them
 onto `:latest`):
 
 - `org.zfs-kinoite-complex.stable-signal-image`: which upstream image was used as the signal
-- `org.zfs-kinoite-complex.stable-signal-digest`: that image's digest at build time
+- `org.zfs-kinoite-complex.stable-signal-digest`: that image's digest at build time, or for a lock-file replay the digest of the older base it was built from, so the gate sees that `:latest` is behind
 - `org.zfs-kinoite-complex.zfs-version`: the exact OpenZFS patch version this build resolved and installed
 - `org.zfs-kinoite-complex.kernel-held-from`: the newest base image's kernel when the build was held on an older base (see "Kernel hold" below); empty otherwise
 

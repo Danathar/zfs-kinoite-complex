@@ -30,8 +30,9 @@ The goal is written in four places. Read them in this order.
    says plainly that those controls "do not make the repository
    production-approved".
 4. [`docs/runtime-validation-proposal.md`](./runtime-validation-proposal.md) says
-   what is not tested yet: CI does not boot the image or import a pool before
-   `:latest` moves. See its
+   what is not tested yet. CI boots the published image in a throwaway VM and
+   checks that ZFS loads, but only after `:latest` has moved, and it never
+   creates or imports a pool. See its
    [Current boundary](./runtime-validation-proposal.md#current-boundary) and
    [Future automation requirements](./runtime-validation-proposal.md#future-automation-requirements).
 
@@ -74,17 +75,25 @@ sed -n '/^## Review checklist/,$p' docs/production-boundary-proposal.md
 An item is done when you have checked it live and can say how. Nothing in this
 repository ticks these boxes for you.
 
-### Whether runtime validation has started
+### How far runtime validation has got
 
-The runtime-validation proposal says no workflow gates promotion on a boot or a
-pool import. Look for one:
+It has started. `boot-test.yml` boots the published image after every build of
+`main` and checks that the ZFS module loaded. It reports and gates nothing: the
+image is already published when it runs. See whether recent boots passed:
 
 ```bash
-grep -rniE 'zpool (create|import)' .github/workflows
+gh run list -R Danathar/zfs-kinoite-complex --workflow boot-test.yml --limit 10
 ```
 
-No output means no workflow creates or imports a pool. Output means someone
-started the work; read the proposal's *Future automation requirements* against
+The next step in the proposal is to create or import a throwaway pool. Look for
+it in the workflows and in the scripts they run:
+
+```bash
+grep -rniE 'zpool[^a-z]+(create|import)' .github/workflows ci_tools
+```
+
+No output means nothing in CI creates or imports a pool. Output means someone
+started that step; read the proposal's *Future automation requirements* against
 it before believing it is finished.
 
 ### What merged recently, by branch prefix
@@ -111,18 +120,25 @@ Read it with three cautions:
 ### What is waiting on a person
 
 [`README.md` → Maintained with Hive (ACMM L6)](../README.md#maintained-with-hive-acmm-l6)
-says Hive puts a `hold` label on outreach pull requests only, and that the Hive
-GitHub App merges every other agent pull request once its required checks are green.
-The queue is the hold-labelled pull requests only; everything else merges on green
-checks and does not wait for a person:
+says which agent pull requests the Hive GitHub App does not merge itself. There
+are two kinds: outreach pull requests, labelled `hold`, and pull requests that
+touch a file holding or reaching a signing or AI-service key, labelled
+`needs-owner-merge`. [`.github/CODEOWNERS`](../.github/CODEOWNERS) lists those
+files. List both queues:
 
 ```bash
 gh pr list -R Danathar/zfs-kinoite-complex --state open --label hold
+gh pr list -R Danathar/zfs-kinoite-complex --state open --label needs-owner-merge
 ```
 
-Issues that need a human, and the ACMM gap issues the Hive evaluation opened:
+Some dependency updates wait for the owner too, whatever their label;
+[`docs/branch-protection.md`](./branch-protection.md) says which.
+
+Issues parked on a decision by the owner, issues that need a human, and the ACMM
+gap issues the Hive evaluation opened:
 
 ```bash
+gh issue list -R Danathar/zfs-kinoite-complex --state open --label stage/045-needs-decision
 gh issue list -R Danathar/zfs-kinoite-complex --state open --label needs-human
 gh issue list -R Danathar/zfs-kinoite-complex --state open --label acmm
 ```

@@ -196,6 +196,9 @@ What L6 means for this repository:
 - The Hive GitHub App merges other agent pull requests itself once their required checks are green.
   This is the maintainer's choice. It includes pull requests labelled `area/safety-critical`, which
   are not excluded. A merge to `main` publishes a signed image, so those checks are the gate.
+- The exception is a pull request that touches a file holding or reaching the image-signing key or
+  the AI-service keys. Hive labels it `needs-owner-merge` and leaves the merge to the maintainer.
+  [`.github/CODEOWNERS`](./.github/CODEOWNERS) lists those files.
 - Three of the agents are the reviewer, the architect and the strategist. The reviewer works through
   the open pull requests and backs each finding with a file and line; it never merges, approves or
   closes one. The architect writes RFCs and opens pull requests for structural changes. The

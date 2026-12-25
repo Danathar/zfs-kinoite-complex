@@ -324,16 +324,17 @@ Every file in `.github/workflows/` has an entry here.
   `Unclassified` means no known pattern matched. That is not evidence it is
   upstream. Read the log.
 - **Re-running a failed run:** the failure artifact is named
-  `akmods-failure-<run_id>`, per run and not per attempt, and the triage
-  workflow lists the artifacts of the run without filtering by attempt and
-  takes the first one named `akmods-failure-*`. So after a re-run, if attempt 1
-  uploaded a payload and attempt 2 fails for another reason, triage may read
-  attempt 1's payload (for example a `zfs-metadata` issue for a run whose last
-  attempt failed elsewhere). Attempt 2's upload under the same name may also be
-  refused as a duplicate of attempt 1's; this is [unverified], not observed
-  here. If the issue's kind does not match the failing step of the latest
-  attempt, trust the attempt's log. Prefer starting a new run
-  (`workflow_dispatch`) over re-running one that already uploaded a payload.
+  `akmods-failure-<run_id>`, per run and not per attempt, and a run's artifact
+  list keeps what earlier attempts uploaded. The triage workflow therefore
+  ignores an `akmods-failure-*` artifact created before the finished attempt
+  started (`run_started_at`). If attempt 1 failed in akmods and attempt 2 of a
+  scheduled run fails for another reason, the build failure issue reports
+  attempt 2, and the sticky issue from attempt 1 is left as it is.
+  `build-inputs-*` is not filtered, because re-running only the failed jobs does
+  not build again. Attempt 2's upload under the same name may be refused as a
+  duplicate of attempt 1's; this is [unverified], not observed here. If it is, a
+  second akmods failure of a scheduled run is reported by the build failure
+  issue and not by the sticky one.
 - **First:** open the failing run linked in the issue body and read the
   matched patterns and the failing step. Then follow
   [`upstream-change-response.md`](./upstream-change-response.md). A kernel

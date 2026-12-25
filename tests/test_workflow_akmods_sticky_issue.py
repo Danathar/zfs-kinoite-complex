@@ -60,6 +60,7 @@ RUN = {
     "workflow_id": 7,
     "head_branch": "main",
     "created_at": "2026-11-14T06:00:00Z",
+    "run_started_at": "2026-11-14T06:00:00Z",
 }
 ZIP_BYTES = b"PK\x03\x04 not really a zip, only bytes to copy\x00\xff"
 
@@ -137,7 +138,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(github, context, co
 
 
 def artifact(artifact_id: int, name: str) -> dict:
-    return {"id": artifact_id, "name": name}
+    return {"id": artifact_id, "name": name, "created_at": "2026-11-14T06:30:00Z"}
 
 
 def issue(number: int, body: str | None) -> dict:

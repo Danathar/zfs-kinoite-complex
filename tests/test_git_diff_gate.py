@@ -2638,6 +2638,12 @@ CORPUS: tuple[Row, ...] = (
     ),
     Row(
         "environment",
+        "set - -a; git log -1",
+        "allowed",
+        "words after set - are not options either",
+    ),
+    Row(
+        "environment",
         "f() { local x=1; git log -1; }; f",
         "allowed",
         "local without -x exports nothing",

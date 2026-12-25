@@ -1956,9 +1956,16 @@ reset_command() {
   cmd_git=0
   cmd_export=0
   cmd_exports=0 # a bare name in this export-family command is exported
+  cmd_operands=0 # its first name or `--` was read, so no later word is an option
   cmd_set=0     # its name is set (1) or shopt (2), or shopt with -s seen (3)
   cmd_xargs=0
   cmd_gh_jq=0
+}
+
+# Whether bash builds the word at $1 (`$N`, a backtick, a brace, a glob), so
+# what it becomes is not in the string.
+word_is_built() {
+  ((globs[$1])) || [[ "${raw_words[$1]}" == *[\$\`\{]* ]]
 }
 
 # The words of a command from its *name* onward: a leading assignment
@@ -1974,12 +1981,16 @@ cmd_assign=0  # an assignment stands before this command's name
 cmd_named=0   # the name has been seen; every later word belongs to it
 cmd_gated=0   # its leading words matched one of GATED_PREFIXES
 cmd_git=0     # its name is git, which the allow rows cover with their own `*`
-cmd_export=0  # its name is export/declare/typeset/readonly: its own words assign
+cmd_export=0  # its name is export/declare/typeset/readonly (1): its own words assign;
+              # or local (2), until its -x is read
 cmd_xargs=0   # an xargs in its wrapper chain appends words this gate never sees
 cmd_gh_jq=0   # the next word of this gh command is its --jq/-q filter
 cmd_stack=()  # the outer command's state, while a `$(...)` is being read
-export_idx=-1 # the first word that an export-family command assigns
-allexport=0   # `set -a`/`set -o allexport` ran: every later bare assignment exports
+export_idx=-1 # the first word that exports, or may: an export-family command's
+              # assignment, exported name, substitution or built word, or the
+              # word that turns allexport on
+allexport=0   # `set -a`, `set -o allexport`, `shopt -so allexport`, or a word of
+              # set/shopt that bash builds, ran: every later assignment exports
 inherited_idx=-1 # the first bare assignment to HOME, XDG_CONFIG_HOME or PATH
 gate_idx=-1   # the last word at which a gated command or git is running
 gated_words=() # 1 at each word of git or a gated prefix, from its name on
@@ -2004,21 +2015,31 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     # `python3 tests/run_tests.py $(date) >cosign.pub` is still that command's
     # write.
     # shellcheck disable=SC2016 # the literal `$(` is the separator's name
+    if [[ "${words[idx]}" == '$(' || "${words[idx]}" == '`' ]]; then
+      # `set $(echo -a)` builds an option this gate never reads.
+      if ((cmd_set)); then
+        allexport=1
+        ((export_idx < 0)) && export_idx=${idx}
+      fi
+      # So does `declare $(echo -x) NAME`, and `export $(echo NAME)` a name.
+      # The value in `local x=$(pwd)` is neither.
+      if ((cmd_export && export_idx < 0)) &&
+        { ((cmd_exports)) || [[ ! "${words[idx - 1]}" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]]; }; then
+        export_idx=${idx}
+      fi
+    fi
+    # shellcheck disable=SC2016 # the literal `$(` is the separator's name
     if [[ "${words[idx]}" == '$(' ]]; then
-      # `export $(echo NAME)` names a variable this gate never reads.
-      ((cmd_export && cmd_exports && export_idx < 0)) && export_idx=${idx}
-      cmd_stack+=("${cmd_writes} ${cmd_cosign} ${cmd_skopeo} ${cmd_assign} ${cmd_named} ${cmd_gated} ${cmd_git} ${cmd_export} ${cmd_exports} ${cmd_set} ${cmd_xargs} ${cmd_prefix}")
+      cmd_stack+=("${cmd_writes} ${cmd_cosign} ${cmd_skopeo} ${cmd_assign} ${cmd_named} ${cmd_gated} ${cmd_git} ${cmd_export} ${cmd_exports} ${cmd_operands} ${cmd_set} ${cmd_xargs} ${cmd_prefix}")
       reset_command
       continue
     fi
     if [[ "${words[idx]}" == '$)' ]] && ((${#cmd_stack[@]})); then
       check_gated_command
-      read -r cmd_writes cmd_cosign cmd_skopeo cmd_assign cmd_named cmd_gated cmd_git cmd_export cmd_exports cmd_set cmd_xargs cmd_prefix <<<"${cmd_stack[-1]}"
+      read -r cmd_writes cmd_cosign cmd_skopeo cmd_assign cmd_named cmd_gated cmd_git cmd_export cmd_exports cmd_operands cmd_set cmd_xargs cmd_prefix <<<"${cmd_stack[-1]}"
       unset 'cmd_stack[-1]'
       continue
     fi
-    # So does ``export `echo NAME` ``.
-    ((cmd_export && cmd_exports && export_idx < 0)) && [[ "${words[idx]}" == '`' ]] && export_idx=${idx}
     check_gated_command
     reset_command
     continue
@@ -2113,19 +2134,25 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # somewhere else. `export -n` takes the variable out of the environment, and
   # `declare` exports only with -x.
   if ((cmd_export)) && ((export_idx < 0)); then
-    case "${words[idx]}" in
+    option=''
+    ((cmd_operands)) || option="${words[idx]}"
+    case "${option}" in
+    --) cmd_operands=1 ;;
     -*x*) cmd_export=1 cmd_exports=1 ;;
     -*n*) cmd_exports=0 ;;
     *)
-      if ((cmd_exports)); then
-        # A name bash builds (`$N`, a backtick, a brace, a glob) may be any
-        # name the string sets.
-        if ((globs[idx])) || [[ "${raw_words[idx]}" == *[\$\`\{]* ]]; then
-          export_idx=${idx}
-        elif [[ "${words[idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
-          string_sets_name "${words[idx]}" && export_idx=${idx}
-        fi
+      # A word bash builds (`$N`, a backtick, a brace, a glob) may be the
+      # exporting option, or any name the string sets. `NAME=$value` is
+      # neither.
+      if word_is_built "${idx}" &&
+        [[ ! "${words[idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]]; then
+        export_idx=${idx}
+      elif ((cmd_exports)) && [[ "${words[idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        string_sets_name "${words[idx]}" && export_idx=${idx}
       fi
+      # The first word that is no option, after the command's own name, ends
+      # them: `export FOO -n NAME` still exports NAME.
+      [[ "${words[idx]}" != [-+]* && "${cmd_prefix}" != "${words[idx]}" ]] && cmd_operands=1
       ;;
     esac
   fi
@@ -2136,11 +2163,24 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # first assignment after it.
   # `+o allexport` turns the mode off, and the words after `set --` are
   # positional parameters rather than options.
+  # A word of set or shopt that bash builds (`$O`, `all{export,}`) may be the
+  # option, so it counts as one. `set -$(...)` splits into `-` and the
+  # substitution, so that `-` is not the one ending the options.
+  # shellcheck disable=SC2016 # the literal `$(` is the separator's name
+  if ((cmd_set)) && word_is_built "${idx}"; then
+    allexport=1
+    ((export_idx < 0)) && export_idx=${idx}
+  fi
+  # shellcheck disable=SC2016 # the literal `$(` is the separator's name
   case "${cmd_set}:${words[idx]}" in
-  1:-- | 1:-) cmd_set=0 ;;
+  1:--) cmd_set=0 ;;
+  1:-) [[ "${words[idx + 1]-}" == '$(' || "${words[idx + 1]-}" == '`' ]] || cmd_set=0 ;;
   2:-*s*) cmd_set=3 ;;
   1:-*a* | [13]:allexport)
-    if [[ "${words[idx]}" != allexport || "${words[idx - 1]}" != +* ]]; then
+    # Only `set +o allexport` turns it off: shopt reads `+x` as a name, and a
+    # `+x` that is a redirection's target is no word of the command.
+    if [[ "${words[idx]}" != allexport || "${cmd_set}" != 1 ||
+      "${words[idx - 1]}" != +* || "${kinds[idx - 1]}" == target ]]; then
       allexport=1
       ((export_idx < 0)) && export_idx=${idx}
     fi
@@ -2204,6 +2244,9 @@ check_gated_command
 # command it arms, and only then does it reach it.
 ((export_idx >= 0 && gate_idx > export_idx)) && refuse "${EXPORT_ENV_MSG}"
 ((inherited_idx >= 0 && gate_idx > inherited_idx)) && refuse "${INHERITED_ENV_MSG}"
+# An export-family builtin named anywhere in a text.
+export_word_re='(^|[^A-Za-z0-9_])(export|declare|typeset|readonly|local)([^A-Za-z0-9_]|$)'
+
 # A quoted substitution's body was read alone above, without the exports and
 # assignments of the string around it, and the scan here never sees its git:
 # `export GIT_EXTERNAL_DIFF=./x; echo "$(git diff HEAD)"`. When this string
@@ -2215,6 +2258,24 @@ for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
   [[ "${body}" == *[![:space:]]* ]] || continue
   ((export_idx >= 0)) && read_body_armed 'export GATE_ARMED=1' "${body}" "${EXPORT_ENV_MSG}"
   ((inherited_idx >= 0)) && read_body_armed 'HOME=.' "${body}" "${INHERITED_ENV_MSG}"
+  # A name the body exports may be set outside it:
+  # `NAME=value; echo "$(export NAME; git diff)"`. The body is read again
+  # behind an assignment of each of its names that the string sets.
+  plain="${body//[\'\"\\]/}"
+  [[ "${plain}" =~ ${export_word_re} ]] || continue
+  armed=''
+  rest="${plain}"
+  while [[ "${rest}" =~ [A-Za-z_][A-Za-z0-9_]* ]]; do
+    name="${BASH_REMATCH[0]}"
+    rest="${rest#*"${name}"}"
+    case "${name}" in
+    export | declare | typeset | readonly | local) continue ;;
+    *) ;;
+    esac
+    [[ "; ${armed}" == *"; ${name}=1; "* ]] && continue
+    string_sets_name "${name}" && armed+="${name}=1; "
+  done
+  [[ -n "${armed}" ]] && read_body_armed "${armed%; }" "${body}" "${EXPORT_ENV_MSG}"
 done
 
 # Whether a word (`NAME` or `NAME=value`, quotes already removed) names one of
@@ -4250,7 +4311,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     eval_joined+=("${words[k]}")
   done
   words_name_gated "${eval_joined[@]}" ||
-    [[ "${eval_joined[*]}" =~ (^|[^A-Za-z0-9_])(export|declare|typeset|readonly|local)([^A-Za-z0-9_]|$) ]] ||
+    [[ "${eval_joined[*]}" =~ ${export_word_re} ]] ||
     continue
   eval_text=''
   for ((k = idx + 1; k <= eval_last; k++)); do
@@ -4266,7 +4327,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # eval cannot be replaced in place. Its text still runs, so refuse.
   if [[ "${command_string:offsets[idx]:4}" != eval ||
     "${command_string:offsets[eval_last]:${#raw_words[eval_last]}}" != "${raw_words[eval_last]}" ]]; then
-    refuse 'blocked: eval runs its words as shell text, and that text holds git or an allow-listed command, but this hook could not locate the eval and its text in the string (a backslash-newline inside a word moves them), so a redirection on the eval or on a function it defines cannot be ruled out. Write the eval and its text on one line, or run the command without eval.'
+    refuse 'blocked: eval runs its words as shell text, and that text holds git, an allow-listed command or an export, but this hook could not locate the eval and its text in the string (a backslash-newline inside a word moves them), so a redirection on the eval or on a function it defines cannot be ruled out. Write the eval and its text on one line, or run the command without eval.'
   fi
   if ((eval_has_target)); then
     eval_text="{ ${eval_text}"$'\n'"}${eval_trail}"

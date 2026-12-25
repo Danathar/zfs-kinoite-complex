@@ -186,6 +186,18 @@
       "operator": "bash/DropCaseAlternative_function",
       "line": "if | then | else | elif | fi | do | done | while | until | for | select | case | 'esac' | in | function | time | coproc) return 1 ;;",
       "reason": "`coproc function {` is a syntax error, since `function` needs a name before its body, so bash runs nothing from there and what the scan makes of the rest cannot matter."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "cmd_value=0    # the last word is, or continues, a NAME=value",
+      "reason": "cmd_value is read only once a word of the command has set cmd_export, or by a word written against a `$)`. Every word recomputes it before the first read, and a `$)` restores the outer command's saved value, so the value reset_command gives it decides nothing."
+    },
+    {
+      "module": ".claude/hooks/gate-git-diff.sh",
+      "operator": "bash/FlipFlag_0_1",
+      "line": "cmd_export=0  # its name is export/declare/typeset/readonly (1): its own words assign;",
+      "reason": "This is the top-level declaration. reset_command sets cmd_export again before the word loop reads it, so this starting value is never read."
     }
   ]
 }

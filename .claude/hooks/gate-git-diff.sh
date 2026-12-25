@@ -4191,7 +4191,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # options ahead of the string count: a word after it is an argument.
   if ((seg_hit == 0)); then
     case "${word##*/}" in
-    bash | sh | dash | ksh | zsh) seg_shell=1 ;;
+    bash | rbash | sh | dash | ksh | zsh) seg_shell=1 ;;
     -a* | -[!-]*a* | allexport) ((seg_shell)) && seg_allexport=1 ;;
     *) ;;
     esac

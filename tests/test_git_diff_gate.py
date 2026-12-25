@@ -2507,6 +2507,13 @@ CORPUS: tuple[Row, ...] = (
     ),
     Row(
         "environment",
+        "rbash -a -c 'GIT_EXTERNAL_DIFF=./p; git diff'",
+        "refused",
+        "the restricted shell takes -a too",
+        "an assignment made by the export family",
+    ),
+    Row(
+        "environment",
         "timeout 5 sh -ea -c 'GIT_EXTERNAL_DIFF=/tmp/evil; git diff HEAD'",
         "refused",
         "in a cluster, behind a wrapper",

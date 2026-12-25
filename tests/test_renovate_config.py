@@ -6,7 +6,7 @@ Why: Renovate reads this file; nothing in this repository did. A regex that stop
 Goal: Make a renamed key, a reindented value, a moved file, a deleted manager or a second uncoordinated copy of a pin fail here instead of quietly freezing an update.
 
 `renovate.json` is configuration for a third-party service, so its failure mode
-is not an exception anywhere: it is silence. Every one of the five custom
+is not an exception anywhere: it is silence. Every one of the custom
 managers below is a hand-written regex aimed at a hand-written literal in
 another file. If `ci/defaults.json` gains two spaces of indentation, or
 `DEFAULT_BREW_IMAGE` is renamed, or the Chunkah default moves out of the action
@@ -57,6 +57,7 @@ import re
 import subprocess
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 from tests.test_labeler_config import AUTHORITY_LABELS, AUTHORITY_PREFIXES
 
@@ -102,6 +103,8 @@ EXPECTED_MANAGERS = {
         ".github/actions/install-signing-tools/action.yml",
         "docs/architecture-overview.md",
     },
+    "bootc-dev/bcvk": {".github/workflows/boot-test.yml"},
+    "casey/just": {".github/actions/prepare-main-akmods/action.yml"},
 }
 
 
@@ -370,7 +373,7 @@ def resolve_package_rules(rules: list[dict], dependency: dict) -> dict:
 
 
 class CustomManagerTests(unittest.TestCase):
-    """The five regex managers must select real files and match them exactly once."""
+    """The regex managers must select real files and match them exactly once."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -535,6 +538,120 @@ class PinJoinTests(unittest.TestCase):
         groups = sole_capture(self.managers["ruff"], ".github/workflows/test.yml")
         installed = set(re.findall(r"ruff==(\d+\.\d+\.\d+)", read(".github/workflows/test.yml")))
         self.assertEqual({groups["currentValue"]}, installed)
+
+
+# A release asset URL: owner/repo, then the tag (absent for `latest/download`). Both parts
+# accept `${VAR}`, so a URL built from variables is found and then has to be accounted for.
+RELEASE_DOWNLOAD_RE = re.compile(
+    r"""github\.com/([^\s"']+?)/releases/(?:latest/download|download/([^/\s"']+))/"""
+)
+WORKFLOW_OR_ACTION_RE = re.compile(
+    r"^\.github/(?:workflows/[^/]+|actions/.+/action)\.ya?ml$"
+)
+
+
+def release_downloads(text: str) -> list[tuple[str, str]]:
+    """(owner/repo, tag) for every release download outside a comment line."""
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    found = [(match[1], match[2] or "latest") for match in RELEASE_DOWNLOAD_RE.finditer(code)]
+    found.extend(("gh release download", "") for _ in re.finditer(r"\bgh release download\b", code))
+    return found
+
+
+def written_as(text: str, written: str, value: str) -> bool:
+    """`written` is `value` itself, or a `${VAR}` that the file sets to `value`."""
+    if written == value:
+        return True
+    variable = re.fullmatch(r"\$\{(\w+)\}", written)
+    return bool(variable) and f'{variable[1]}: "{value}"' in text
+
+
+def unread_downloads(files: dict[str, str], managers: dict[str, dict]) -> list[str]:
+    """Release downloads whose version and checksum no manager reads."""
+    problems: list[str] = []
+    for name, text in files.items():
+        downloads = release_downloads(text)
+        repos = [repo for repo, _ in downloads]
+        for repo, tag in downloads:
+            problem = f"{name}: {repo} {tag}".rstrip()
+            manager = managers.get(repo)
+            if manager is None or repos.count(repo) != 1:
+                problems.append(problem)
+                continue
+            if not any(file_pattern(p).search(name) for p in manager["managerFilePatterns"]):
+                problems.append(problem)
+                continue
+            found = [
+                match.groupdict()
+                for match_string in manager["matchStrings"]
+                for match in js_regex(match_string).finditer(text)
+            ]
+            if len(found) != 1:
+                problems.append(problem)
+                continue
+            version = found[0].get("currentValue")
+            digest = found[0].get("currentDigest")
+            checked = re.findall(r'echo "([0-9a-f]{64}|\$\{\w+\})  ', text)
+            if not (
+                version
+                and digest
+                and written_as(text, tag, version)
+                and any(written_as(text, value, digest) for value in checked)
+            ):
+                problems.append(problem)
+    return problems
+
+
+class ReleaseDownloadTests(unittest.TestCase):
+    """A downloaded release that no manager reads never gets offered an update."""
+
+    DIGEST = "a" * 64
+    OTHER = "b" * 64
+    MANAGERS: ClassVar[dict[str, dict]] = {
+        "owner/tool": {
+            "managerFilePatterns": ["/^\\.github/workflows/x\\.yml$/"],
+            "matchStrings": [
+                'V: "(?<currentValue>[0-9.]+)"\\s+S: "(?<currentDigest>[0-9a-f]{64})"'
+            ],
+        }
+    }
+    URL = "curl https://github.com/owner/tool/releases/download/${V}/tool.tar.gz\n"
+    PINS = f'V: "1.0.0"\nS: "{DIGEST}"\n'
+    CHECK = 'echo "${S}  tool.tar.gz" | sha256sum -c -\n'
+
+    def problems(self, text: str, name: str = ".github/workflows/x.yml") -> list[str]:
+        return unread_downloads({name: text}, self.MANAGERS)
+
+    def test_every_release_download_in_the_tree_is_read_by_a_manager(self) -> None:
+        files = {name: read(name) for name in tracked_files() if WORKFLOW_OR_ACTION_RE.match(name)}
+        self.assertEqual(
+            {repo for text in files.values() for repo, _ in release_downloads(text)},
+            {"bootc-dev/bcvk", "casey/just"},
+        )
+        self.assertEqual(unread_downloads(files, managers_by_dep(load_config())), [])
+
+    def test_a_download_whose_version_and_checksum_are_read_passes(self) -> None:
+        self.assertEqual(self.problems(self.PINS + self.URL + self.CHECK), [])
+
+    def test_a_download_no_manager_reads_is_reported(self) -> None:
+        good = self.PINS + self.URL + self.CHECK
+        cases = {
+            "no manager for the repository": good.replace("owner/tool", "owner/other"),
+            "version not the captured one": good.replace("${V}", "2.0.0"),
+            "latest": good.replace("download/${V}", "latest/download"),
+            "no checksum check": self.PINS + self.URL,
+            "another checksum checked": good.replace("${S}  ", self.OTHER + "  "),
+            "pins not matched": good.replace('S: "', 'T: "'),
+            "second download": good + self.URL,
+            "gh": "gh release download v1.0.0 --repo owner/tool\n",
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(self.problems(text), [])
+
+    def test_a_file_the_manager_does_not_select_is_reported(self) -> None:
+        text = self.PINS + self.URL + self.CHECK
+        self.assertNotEqual(self.problems(text, ".github/workflows/y.yml"), [])
 
 
 class PackageRuleTests(unittest.TestCase):
@@ -714,10 +831,28 @@ class PackageRuleTests(unittest.TestCase):
     def test_github_actions_releases_wait_three_days(self) -> None:
         """Non-major action updates merge without the owner; the wait is the window to catch a bad release."""
         ages = [rule for rule in self.rules if "minimumReleaseAge" in rule]
-        self.assertEqual(len(ages), 1)
+        self.assertEqual(len(ages), 2)
         self.assertEqual(ages[0].get("matchManagers"), ["github-actions"])
         self.assertEqual(ages[0]["minimumReleaseAge"], "3 days")
         self.assertNotIn("minimumReleaseAge", self.config)
+
+    def test_downloaded_build_tool_releases_wait_three_days(self) -> None:
+        """just runs in the privileged akmods build and its checksum comes from the same release."""
+        managers = managers_by_dep(self.config)
+        for name in ("casey/just", "bootc-dev/bcvk"):
+            with self.subTest(name=name):
+                dependency = {
+                    "manager": "custom.regex",
+                    "fileName": next(iter(EXPECTED_MANAGERS[name])),
+                    "packageName": name,
+                    "depName": name,
+                    "datasource": managers[name]["datasourceTemplate"],
+                    "depType": None,
+                    "currentValue": "1.0.0",
+                    "updateType": "patch",
+                }
+                settings = resolve_package_rules(self.rules, dependency)
+                self.assertEqual(settings.get("minimumReleaseAge"), "3 days")
 
     def test_no_other_identity_can_ride_renovates_bypass(self) -> None:
         """A commit listed here would merge under Renovate's bypass without owner review."""

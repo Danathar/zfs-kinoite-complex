@@ -1801,7 +1801,7 @@ COSIGN_EXPAND_MSG='blocked: a brace bash could expand, a $ or a backtick in a wo
 SKOPEO_CONF_MSG='blocked: skopeo --registries-conf FILE (and the = form) hands skopeo a registries file of the caller'"'"'s choosing, and skopeo parses it as TOML before it contacts a registry and quotes what it could not read back on error -- `skopeo inspect --registries-conf ./.env docker://x` prints a .env key and its value, past the Read(...) deny rules in .claude/settings.json, which gate the Read tool and not the shell. It also re-points where image names resolve. It is a global option, so every skopeo subcommand takes it, and Bash(skopeo inspect:*) approves the whole command line with no prompt. Nothing in this repository passes it. Run the command without the option.'
 
 # shellcheck disable=SC2016 # the message quotes shell spellings as literal text
-EXPORT_ENV_MSG='blocked: an assignment made by the export family (`export NAME=value`, `declare -x`, `typeset -x`, `readonly`) reaches a later command of the same string exactly as a leading `NAME=value` does, and this string arms one and then runs git or an allow-listed command: `export GIT_EXTERNAL_DIFF=prog; git diff HEAD~1 HEAD` runs prog once per changed path while no word of the git invocation carries an assignment at all. The builtin is refused rather than its options read, because the flag that exports has several spellings (-x, -gx, an earlier `declare -x NAME` with a plain `NAME=value` after it) and a half-modelled option list is a gate that disagrees with bash in some other direction. Only a string that also runs one of those commands is refused; an export on its own is not this gate'"'"'s business, and does not need to be -- a PreToolUse hook reads one command string, and Claude Code'"'"'s own permission matcher already holds every later command of that same string to its own allow rule, on every recognized separator (`;`, `&&`, `||`, `|`, `|&`, `&`, a newline): the export half of `git status; export FOO=1` prompts on its own account whether or not this gate says anything about it. The value and the export can also be written apart (`NAME=value; export NAME`, `export NAME; read NAME`), or the shell told to export everything (`set -a`, `shopt -so allexport`, `bash -a -c`), so those are refused too. A bare `export NAME` whose NAME the string does not set is left alone.'
+EXPORT_ENV_MSG='blocked: an assignment made by the export family (`export NAME=value`, `declare -x`, `typeset -x`, `readonly`) reaches a later command of the same string exactly as a leading `NAME=value` does, and this string arms one and then runs git or an allow-listed command: `export GIT_EXTERNAL_DIFF=prog; git diff HEAD~1 HEAD` runs prog once per changed path while no word of the git invocation carries an assignment at all. Any assignment made by export, declare, typeset or readonly counts, with or without -x, because the flag that exports has several spellings (-x, -gx, an earlier `declare -x NAME` with a plain `NAME=value` after it). A string that defines a function running one of those commands is refused wherever the export stands, since the function can be called after it. Only a string that also runs one of those commands is refused; an export on its own is not this gate'"'"'s business, and does not need to be -- a PreToolUse hook reads one command string, and Claude Code'"'"'s own permission matcher already holds every later command of that same string to its own allow rule, on every recognized separator (`;`, `&&`, `||`, `|`, `|&`, `&`, a newline): the export half of `git status; export FOO=1` prompts on its own account whether or not this gate says anything about it. The value and the export can also be written apart (`NAME=value; export NAME`, `export NAME; read NAME`), or the shell told to export everything (`set -a`, `shopt -so allexport`, `bash -a -c`), so those are refused too. A word bash builds (`$O`, a brace, a glob, a substitution) given to set, shopt or one of the export family may be the exporting option or name, so it counts as an export: write it out, or run git separately. A bare `export NAME` is left alone only when the string does not mention NAME again: any second mention counts as setting it, other than a plain `$NAME` read (`export FOO; git log --grep FOO` is refused).'
 
 # Whether the command string mentions variable $1 a second time other than to
 # read it. `export NAME` carries no value of its own, and the value can come
@@ -1958,6 +1958,8 @@ reset_command() {
   cmd_exports=0 # a bare name in this export-family command is exported
   cmd_operands=0 # its first name or `--` was read, so no later word is an option
   cmd_set=0     # its name is set (1) or shopt (2), or shopt with -s seen (3)
+  cmd_name_at=-1 # the word read as an export-family, set or shopt name
+  cmd_value=0    # the last word is, or continues, a NAME=value
   cmd_xargs=0
   cmd_gh_jq=0
 }
@@ -2022,21 +2024,21 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
         ((export_idx < 0)) && export_idx=${idx}
       fi
       # So does `declare $(echo -x) NAME`, and `export $(echo NAME)` a name.
-      # The value in `local x=$(pwd)` is neither.
+      # The value in `local x=$(pwd)` or `local x=$(a)-$(b)` is neither.
       if ((cmd_export && export_idx < 0)) &&
-        { ((cmd_exports)) || [[ ! "${words[idx - 1]}" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]]; }; then
+        { ((cmd_exports || cmd_value == 0)) || [[ "${kinds[idx - 1]}" != word ]]; }; then
         export_idx=${idx}
       fi
     fi
     # shellcheck disable=SC2016 # the literal `$(` is the separator's name
     if [[ "${words[idx]}" == '$(' ]]; then
-      cmd_stack+=("${cmd_writes} ${cmd_cosign} ${cmd_skopeo} ${cmd_assign} ${cmd_named} ${cmd_gated} ${cmd_git} ${cmd_export} ${cmd_exports} ${cmd_operands} ${cmd_set} ${cmd_xargs} ${cmd_prefix}")
+      cmd_stack+=("${cmd_writes} ${cmd_cosign} ${cmd_skopeo} ${cmd_assign} ${cmd_named} ${cmd_gated} ${cmd_git} ${cmd_export} ${cmd_exports} ${cmd_operands} ${cmd_set} ${cmd_name_at} ${cmd_value} ${cmd_xargs} ${cmd_prefix}")
       reset_command
       continue
     fi
     if [[ "${words[idx]}" == '$)' ]] && ((${#cmd_stack[@]})); then
       check_gated_command
-      read -r cmd_writes cmd_cosign cmd_skopeo cmd_assign cmd_named cmd_gated cmd_git cmd_export cmd_exports cmd_operands cmd_set cmd_xargs cmd_prefix <<<"${cmd_stack[-1]}"
+      read -r cmd_writes cmd_cosign cmd_skopeo cmd_assign cmd_named cmd_gated cmd_git cmd_export cmd_exports cmd_operands cmd_set cmd_name_at cmd_value cmd_xargs cmd_prefix <<<"${cmd_stack[-1]}"
       unset 'cmd_stack[-1]'
       continue
     fi
@@ -2050,6 +2052,14 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     ;;
   *) ;;
   esac
+  # A word written against the `)` of a substitution that stands in a value is
+  # more of that value: `local x=$(a)$(b)`, `local x=$(a)/$y`.
+  if [[ "${words[idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]]; then
+    cmd_value=1
+  elif ! { ((idx > 0 && cmd_value)) && [[ "${words[idx - 1]}" == '$)' ]] &&
+    ((offsets[idx] == offsets[idx - 1] + 1)); }; then
+    cmd_value=0
+  fi
   # An assignment before the name is an environment the command runs under,
   # never a word of its argv, so the scans that read words never see it. It is
   # recorded for the command and decided when the command ends, because a
@@ -2096,7 +2106,13 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     # The export family. Its assignments stand *after* the name rather than
     # before it, so the scan that records a leading `NAME=value` never sees
     # them, and bash applies them to every later command of the string.
-    if [[ -z "${cmd_prefix}" ]]; then
+    # Only the first such name counts: behind `command` or `builtin` the prefix
+    # restarts at each later word, so an operand would be read as the name.
+    if [[ -z "${cmd_prefix}" ]] && ((cmd_name_at < 0)); then
+      case "${words[idx]}" in
+      export | declare | typeset | readonly | local | set | shopt) cmd_name_at=${idx} ;;
+      *) ;;
+      esac
       case "${words[idx]}" in
       export | declare | typeset | readonly) cmd_export=1 ;;
       # `local` exports only with -x, so it is 2 until that flag is read.
@@ -2144,15 +2160,14 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       # A word bash builds (`$N`, a backtick, a brace, a glob) may be the
       # exporting option, or any name the string sets. `NAME=$value` is
       # neither.
-      if word_is_built "${idx}" &&
-        [[ ! "${words[idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]]; then
+      if ((cmd_value == 0)) && word_is_built "${idx}"; then
         export_idx=${idx}
       elif ((cmd_exports)) && [[ "${words[idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
         string_sets_name "${words[idx]}" && export_idx=${idx}
       fi
       # The first word that is no option, after the command's own name, ends
       # them: `export FOO -n NAME` still exports NAME.
-      [[ "${words[idx]}" != [-+]* && "${cmd_prefix}" != "${words[idx]}" ]] && cmd_operands=1
+      [[ "${words[idx]}" != [-+]* ]] && ((idx != cmd_name_at)) && cmd_operands=1
       ;;
     esac
   fi
@@ -2166,7 +2181,6 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # A word of set or shopt that bash builds (`$O`, `all{export,}`) may be the
   # option, so it counts as one. `set -$(...)` splits into `-` and the
   # substitution, so that `-` is not the one ending the options.
-  # shellcheck disable=SC2016 # the literal `$(` is the separator's name
   if ((cmd_set)) && word_is_built "${idx}"; then
     allexport=1
     ((export_idx < 0)) && export_idx=${idx}
@@ -3431,6 +3445,12 @@ if ((fn_writes || fn_reads)); then
       ;;
     esac
   done
+  # A function body runs where the function is called, after anything written
+  # between the definition and the call, so the word positions compared above
+  # do not order them. A call has as many spellings as for a redirection, so
+  # none is looked for: an export or inherited assignment anywhere is refused.
+  ((export_idx >= 0)) && refuse "${EXPORT_ENV_MSG}"
+  ((inherited_idx >= 0)) && refuse "${INHERITED_ENV_MSG}"
 fi
 
 # An `exec` that opens a file for the shell itself. `exec <.env` makes the

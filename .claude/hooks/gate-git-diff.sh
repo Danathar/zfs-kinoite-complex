@@ -2254,12 +2254,129 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   fi
 done
 check_gated_command
+# The word a program receives for a word as typed, in `unquoted`: quotes
+# removed and backslash escapes undone the way bash does both, and an ANSI-C
+# `$'...'` decoded with printf's own escapes, which are bash's for that form
+# (`\xHH`, `\NNN`, `\uHHHH`, `\n`, `\t`, ...). The spellings kept by the split
+# above drop every quote mark and backslash, which reads `'.[] | .name'`
+# inside a double-quoted string as an unquoted glob and `$'\x67it'` as no
+# git at all.
+unquote_word() {
+  local raw="$1" ch next quote='' ansi='' decoded i
+  unquoted=''
+  for ((i = 0; i < ${#raw}; i++)); do
+    ch="${raw:i:1}"
+    if [[ "${quote}" == ansi ]]; then
+      if [[ "${ch}" == $'\\' ]]; then
+        ansi+="${ch}${raw:i+1:1}"
+        ((i++))
+      elif [[ "${ch}" == "'" ]]; then
+        # shellcheck disable=SC2059 # the escapes are the format's own, and every % is doubled
+        printf -v decoded -- "${ansi//%/%%}"
+        unquoted+="${decoded}"
+        quote=''
+      else
+        ansi+="${ch}"
+      fi
+      continue
+    fi
+    if [[ "${quote}" == "'" ]]; then
+      if [[ "${ch}" == "'" ]]; then quote=''; else unquoted+="${ch}"; fi
+      continue
+    fi
+    if [[ "${ch}" == $'\\' ]]; then
+      next="${raw:i+1:1}"
+      if [[ "${quote}" == '"' && "${next}" != [\$\`\"\\] ]]; then
+        unquoted+="${ch}"
+      else
+        unquoted+="${next}"
+        ((i++))
+      fi
+      continue
+    fi
+    if [[ "${quote}" == '"' ]]; then
+      if [[ "${ch}" == '"' ]]; then quote=''; else unquoted+="${ch}"; fi
+      continue
+    fi
+    case "${ch}" in
+    "'" | '"') quote="${ch}" ;;
+    '$')
+      if [[ "${raw:i+1:1}" == "'" ]]; then
+        quote=ansi
+        ansi=''
+        ((i++))
+      else
+        unquoted+='$'
+      fi
+      ;;
+    *) unquoted+="${ch}" ;;
+    esac
+  done
+}
+
+# An export-family builtin named anywhere in a text.
+export_word_re='(^|[^A-Za-z0-9_])(export|declare|typeset|readonly|local)([^A-Za-z0-9_]|$)'
+
+# Sets `armed` to an assignment of each name in text $1 that the string sets.
+arm_set_names() {
+  local rest="$1" name
+  armed=''
+  while [[ "${rest}" =~ [A-Za-z_][A-Za-z0-9_]* ]]; do
+    name="${BASH_REMATCH[0]}"
+    rest="${rest#*"${name}"}"
+    case "${name}" in
+    export | declare | typeset | readonly | local) continue ;;
+    *) ;;
+    esac
+    [[ "; ${armed}" == *"; ${name}=1; "* ]] && continue
+    string_sets_name "${name}" && armed+="${name}=1; "
+  done
+}
+
+# A `trap` action and the text `source` or `.` reads run in this shell, so an
+# export there reaches a later git: `trap 'export X=p' DEBUG; git diff`,
+# `source /dev/stdin <<< 'export X=p'; git diff`. The text may be written
+# anywhere in the string (`a='export X=p'; trap "$a" DEBUG`), so when the
+# string has one of those commands, every word that holds an export or turns
+# allexport on is read as shell text ahead of a git. A refusal counts as an
+# export written at the command. In `source <(echo export X=p)` the export is
+# a bare word, which counts as it stands.
+allexport_re='allexport|(^|[^A-Za-z0-9_])set[[:space:]]+-[A-Za-z]*a'
+runner_idx=-1
+sourced=0
+for ((k = 0; k < ${#words[@]}; k++)); do
+  [[ "${kinds[k]}" == word ]] || continue
+  case "${words[k]}" in
+  trap | source | .) ;;
+  *) continue ;;
+  esac
+  ((${command_names[k]:-0})) ||
+    { ((k > 0)) && [[ "${words[k - 1]}" == command || "${words[k - 1]}" == builtin ]]; } ||
+    continue
+  ((runner_idx < 0)) && runner_idx=${k}
+  [[ "${words[k]}" == trap ]] || sourced=1
+done
+if ((runner_idx >= 0 && (export_idx < 0 || export_idx > runner_idx))); then
+  for ((k = 0; k < ${#words[@]}; k++)); do
+    [[ "${kinds[k]}" != sep ]] || continue
+    unquote_word "${raw_words[k]}"
+    text="${unquoted}"
+    [[ "${text}" =~ ^[A-Za-z_][A-Za-z0-9_]*\+?=(.*)$ ]] && text="${BASH_REMATCH[1]}"
+    [[ "${text}" =~ ${export_word_re} || "${text}" =~ ${allexport_re} ]] || continue
+    if [[ "${text}" != *[[:space:]]* ]]; then
+      ((sourced && k > 0)) && [[ "${words[k]}" =~ ^(export|declare|typeset)$ ]] &&
+        [[ "${command_string}" == *'<('* ]] && export_idx=${runner_idx}
+      continue
+    fi
+    arm_set_names "${text//[\'\"\\]/}"
+    gate_alone "${armed}${text}"$'\n'"git log -1" >/dev/null || export_idx=${runner_idx}
+  done
+fi
+
 # Decided once, over the whole string: the export may be written before the
 # command it arms, and only then does it reach it.
 ((export_idx >= 0 && gate_idx > export_idx)) && refuse "${EXPORT_ENV_MSG}"
 ((inherited_idx >= 0 && gate_idx > inherited_idx)) && refuse "${INHERITED_ENV_MSG}"
-# An export-family builtin named anywhere in a text.
-export_word_re='(^|[^A-Za-z0-9_])(export|declare|typeset|readonly|local)([^A-Za-z0-9_]|$)'
 
 # A quoted substitution's body was read alone above, without the exports and
 # assignments of the string around it, and the scan here never sees its git:
@@ -2277,18 +2394,7 @@ for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
   # behind an assignment of each of its names that the string sets.
   plain="${body//[\'\"\\]/}"
   [[ "${plain}" =~ ${export_word_re} ]] || continue
-  armed=''
-  rest="${plain}"
-  while [[ "${rest}" =~ [A-Za-z_][A-Za-z0-9_]* ]]; do
-    name="${BASH_REMATCH[0]}"
-    rest="${rest#*"${name}"}"
-    case "${name}" in
-    export | declare | typeset | readonly | local) continue ;;
-    *) ;;
-    esac
-    [[ "; ${armed}" == *"; ${name}=1; "* ]] && continue
-    string_sets_name "${name}" && armed+="${name}=1; "
-  done
+  arm_set_names "${plain}"
   [[ -n "${armed}" ]] && read_body_armed "${armed%; }" "${body}" "${EXPORT_ENV_MSG}"
 done
 
@@ -2774,66 +2880,6 @@ directory_change_leaves() {
   candidate="$(realpath -m -- "${root}/${target}" 2>/dev/null)" || return 0
   [[ "${candidate}" == "${root}" || "${candidate}" == "${root}"/* ]] && return 1
   return 0
-}
-
-# The word a program receives for a word as typed, in `unquoted`: quotes
-# removed and backslash escapes undone the way bash does both, and an ANSI-C
-# `$'...'` decoded with printf's own escapes, which are bash's for that form
-# (`\xHH`, `\NNN`, `\uHHHH`, `\n`, `\t`, ...). The spellings kept by the split
-# above drop every quote mark and backslash, which reads `'.[] | .name'`
-# inside a double-quoted string as an unquoted glob and `$'\x67it'` as no
-# git at all.
-unquote_word() {
-  local raw="$1" ch next quote='' ansi='' decoded i
-  unquoted=''
-  for ((i = 0; i < ${#raw}; i++)); do
-    ch="${raw:i:1}"
-    if [[ "${quote}" == ansi ]]; then
-      if [[ "${ch}" == $'\\' ]]; then
-        ansi+="${ch}${raw:i+1:1}"
-        ((i++))
-      elif [[ "${ch}" == "'" ]]; then
-        # shellcheck disable=SC2059 # the escapes are the format's own, and every % is doubled
-        printf -v decoded -- "${ansi//%/%%}"
-        unquoted+="${decoded}"
-        quote=''
-      else
-        ansi+="${ch}"
-      fi
-      continue
-    fi
-    if [[ "${quote}" == "'" ]]; then
-      if [[ "${ch}" == "'" ]]; then quote=''; else unquoted+="${ch}"; fi
-      continue
-    fi
-    if [[ "${ch}" == $'\\' ]]; then
-      next="${raw:i+1:1}"
-      if [[ "${quote}" == '"' && "${next}" != [\$\`\"\\] ]]; then
-        unquoted+="${ch}"
-      else
-        unquoted+="${next}"
-        ((i++))
-      fi
-      continue
-    fi
-    if [[ "${quote}" == '"' ]]; then
-      if [[ "${ch}" == '"' ]]; then quote=''; else unquoted+="${ch}"; fi
-      continue
-    fi
-    case "${ch}" in
-    "'" | '"') quote="${ch}" ;;
-    '$')
-      if [[ "${raw:i+1:1}" == "'" ]]; then
-        quote=ansi
-        ansi=''
-        ((i++))
-      else
-        unquoted+='$'
-      fi
-      ;;
-    *) unquoted+="${ch}" ;;
-    esac
-  done
 }
 
 # `eval` runs its words in this shell, so a cd in them moves every later
@@ -4153,6 +4199,10 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       opens=b
     fi
     if [[ -n "${opens}" ]]; then
+      # `` bash `echo -a` -c ... ``: a substitution written among a shell's
+      # options may be the exporting one, and its words are never read as
+      # options of that shell.
+      ((seg_shell && !seg_hit)) && [[ "${opens}" != p ]] && seg_allexport=1
       seg_stack+=("${opens} ${seg_named} ${seg_reading} ${seg_assign} ${seg_hit} ${seg_hit_idx} ${seg_git} ${seg_writes} ${seg_reads} ${seg_launcher_idx} ${seg_shell} ${seg_allexport} ${seg_program}")
       reset_segment
       continue
@@ -4193,7 +4243,12 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     case "${word##*/}" in
     bash | rbash | sh | dash | ksh | zsh) seg_shell=1 ;;
     -a* | -[!-]*a* | allexport) ((seg_shell)) && seg_allexport=1 ;;
-    *) ;;
+    # A word bash builds (`$o`, `"$(echo -a)"`) may be the option too. The
+    # one after -c is the command string.
+    *)
+      ((seg_shell)) && word_is_built "${idx}" && [[ "${words[idx - 1]}" != -*c* ]] &&
+        seg_allexport=1
+      ;;
     esac
   fi
   if ((!seg_named)); then

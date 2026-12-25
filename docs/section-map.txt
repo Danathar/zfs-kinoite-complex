@@ -559,7 +559,7 @@
   prose: narrative: read-only gh commands for the live state; the numbers live on GitHub, not in the tree
 ### What is still open on the production boundary
   joined: tests/test_strategy_doc.py
-### Whether runtime validation has started
+### How far runtime validation has got
   joined: tests/test_strategy_doc.py
 ### What merged recently, by branch prefix
   prose: narrative: read-only gh commands for the live state; the numbers live on GitHub, not in the tree

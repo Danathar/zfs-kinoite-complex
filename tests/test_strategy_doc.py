@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import unittest
@@ -52,7 +53,7 @@ SCHEDULED = (
 )
 
 # `gh` subcommands the page may use. Every command on it is a look, not a change.
-READERS = {("pr", "list"), ("issue", "list"), ("label", "list")}
+READERS = {("pr", "list"), ("issue", "list"), ("label", "list"), ("run", "list")}
 
 LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 QUOTE = re.compile(r'"([^"\n]{12,}?)"')
@@ -216,9 +217,9 @@ class LocalCommandTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("grep"), "grep is missing")
     def test_no_workflow_creates_or_imports_a_pool(self) -> None:
-        # The page tells the reader that no output means runtime validation has not
-        # started. That is true today; the day it is not, the page's sentence and the
-        # proposal's "Future automation requirements" both need a reader.
+        # The page tells the reader that no output means nothing in CI creates or
+        # imports a pool. That is true today; the day it is not, the page's sentence and
+        # the proposal's "Future automation requirements" both need a reader.
         result = run_local("grep -rniE")
         self.assertEqual(
             result.returncode,
@@ -226,6 +227,26 @@ class LocalCommandTests(unittest.TestCase):
             f"a workflow now mentions creating or importing a pool: {result.stdout}",
         )
         self.assertEqual(result.stderr, "", "the grep failed instead of finding nothing")
+
+    def test_the_pool_grep_reads_the_boot_test_script(self) -> None:
+        # boot-test.yml only calls ci_tools/boot_test.py, so a pool step would be added
+        # there. A grep of the workflows alone would stay silent on the day it was.
+        command = next(line for line in shell_lines() if line.startswith("grep -rniE"))
+        pattern, *paths = shlex.split(command)[2:]
+        self.assertIn("ci_tools", paths)
+        self.assertIn("ci_tools.cli boot-test", read(".github/workflows/boot-test.yml"))
+        for spelling in ("zpool create tank", '["zpool", "import", "tank"]'):
+            with self.subTest(spelling=spelling):
+                self.assertRegex(spelling, pattern)
+
+    def test_the_page_says_the_image_is_booted_after_promotion(self) -> None:
+        self.assertIn(
+            'workflows: ["Build And Promote Main Image"]',
+            read(".github/workflows/boot-test.yml"),
+        )
+        page = squash(doc())
+        self.assertIn("only after `:latest` has moved", page)
+        self.assertNotIn("CI does not boot the image", page)
 
     def test_every_path_in_a_local_command_exists(self) -> None:
         for line in shell_lines():
@@ -305,14 +326,23 @@ class GhCommandTests(unittest.TestCase):
         limit = flag_value(prefix_calls[0], "--limit")
         self.assertIn(f"`--limit {limit}`", doc())
 
-    def test_the_hold_queue_uses_the_label_the_readme_names(self) -> None:
+    def test_the_waiting_queues_use_the_labels_the_readme_names(self) -> None:
         labels = {
             flag_value(argv, "--label")
             for argv in self.calls()
             if flag_value(argv, "--state") == "open" and argv[1] == "pr"
         }
-        self.assertEqual(labels, {"hold"})
+        self.assertEqual(labels, {"hold", "needs-owner-merge"})
         self.assertIn("`hold` label", read("README.md"))
+        self.assertIn("labels it `needs-owner-merge`", read("README.md"))
+        # CODEOWNERS wraps the sentence across comment lines.
+        owners = squash(read(".github/CODEOWNERS").replace("\n#", " "))
+        self.assertIn("`needs-owner-merge` and leaves the merge to the owner", owners)
+
+    def test_the_parked_issue_queue_uses_the_label_agents_md_names(self) -> None:
+        labels = {flag_value(argv, "--label") for argv in self.calls() if argv[1] == "issue"}
+        self.assertIn("stage/045-needs-decision", labels)
+        self.assertIn("`stage/045-needs-decision`", read("AGENTS.md"))
 
 
 class NoStoredNumbersTests(unittest.TestCase):

@@ -2899,6 +2899,12 @@ CORPUS: tuple[Row, ...] = (
     ),
     Row(
         "environment",
+        "local=1; echo \"$(export local; git log -1)\"",
+        "allowed",
+        "a builtin's name in a body is not a variable to arm",
+    ),
+    Row(
+        "environment",
         "git status --short; export GIT_EXTERNAL_DIFF=/tmp/evil",
         "allowed",
         "an export with nothing gated after it in the same string is not this gate's business "

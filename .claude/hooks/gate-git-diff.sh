@@ -1801,7 +1801,19 @@ COSIGN_EXPAND_MSG='blocked: a brace bash could expand, a $ or a backtick in a wo
 SKOPEO_CONF_MSG='blocked: skopeo --registries-conf FILE (and the = form) hands skopeo a registries file of the caller'"'"'s choosing, and skopeo parses it as TOML before it contacts a registry and quotes what it could not read back on error -- `skopeo inspect --registries-conf ./.env docker://x` prints a .env key and its value, past the Read(...) deny rules in .claude/settings.json, which gate the Read tool and not the shell. It also re-points where image names resolve. It is a global option, so every skopeo subcommand takes it, and Bash(skopeo inspect:*) approves the whole command line with no prompt. Nothing in this repository passes it. Run the command without the option.'
 
 # shellcheck disable=SC2016 # the message quotes shell spellings as literal text
-EXPORT_ENV_MSG='blocked: an assignment made by the export family (`export NAME=value`, `declare -x`, `typeset -x`, `readonly`) reaches a later command of the same string exactly as a leading `NAME=value` does, and this string arms one and then runs git or an allow-listed command: `export GIT_EXTERNAL_DIFF=prog; git diff HEAD~1 HEAD` runs prog once per changed path while no word of the git invocation carries an assignment at all. The builtin is refused rather than its options read, because the flag that exports has several spellings (-x, -gx, an earlier `declare -x NAME` with a plain `NAME=value` after it) and a half-modelled option list is a gate that disagrees with bash in some other direction. Only a string that also runs one of those commands is refused; an export on its own is not this gate'"'"'s business, and does not need to be -- a PreToolUse hook reads one command string, and Claude Code'"'"'s own permission matcher already holds every later command of that same string to its own allow rule, on every recognized separator (`;`, `&&`, `||`, `|`, `|&`, `&`, a newline): the export half of `git status; export FOO=1` prompts on its own account whether or not this gate says anything about it.'
+EXPORT_ENV_MSG='blocked: an assignment made by the export family (`export NAME=value`, `declare -x`, `typeset -x`, `readonly`) reaches a later command of the same string exactly as a leading `NAME=value` does, and this string arms one and then runs git or an allow-listed command: `export GIT_EXTERNAL_DIFF=prog; git diff HEAD~1 HEAD` runs prog once per changed path while no word of the git invocation carries an assignment at all. The value may stand apart from the export (`NAME=value; export NAME`, `export NAME; read NAME`), so exporting a name the string mentions a second time counts too, and so does a shell told to export everything (`set -a`, `shopt -so allexport`, `bash -a`). The builtin is refused rather than its options read, because the flag that exports has several spellings (-x, -gx, an earlier `declare -x NAME` with a plain `NAME=value` after it) and a half-modelled option list is a gate that disagrees with bash in some other direction. Only a string that also runs one of those commands is refused; an export on its own is not this gate'"'"'s business, and does not need to be -- a PreToolUse hook reads one command string, and Claude Code'"'"'s own permission matcher already holds every later command of that same string to its own allow rule, on every recognized separator (`;`, `&&`, `||`, `|`, `|&`, `&`, a newline): the export half of `git status; export FOO=1` prompts on its own account whether or not this gate says anything about it.'
+
+# Whether the string names variable $1 at two places or more. `export NAME`
+# carries no value, and the value can come from `NAME=value`, `read`, `printf
+# -v`, a `for` loop or `${NAME:=value}`, before the export or after it. Each of
+# them writes the name, so the name is counted and no builtin is modelled. A
+# plain `$NAME` only reads it and is not counted; any other second mention is,
+# which can only over-refuse.
+names_variable_twice() {
+  local before='[^A-Za-z0-9_$]' after='[^A-Za-z0-9_]'
+  local twice_re="${before}$1(${before}|${after}.*${before})$1${after}"
+  [[ " ${command_string} " =~ ${twice_re} ]]
+}
 
 # shellcheck disable=SC2016 # the message quotes shell spellings as literal text
 XARGS_MSG='blocked: xargs adds the words it reads from standard input (or from the file named by -a) to the command it runs, so the operands git or an allow-listed command receive are not in this string and nothing here can check them: `printf '"'"'%s\n'"'"' /dev/null ./cosign.key | xargs git diff` is the plain-file read of the key with no operand written anywhere, and `xargs cosign verify <args.txt` hands cosign an --output-file this gate never sees. The allow rule is no stop either: Claude Code matches Bash(git diff:*) against `xargs git diff` as readily as against `git diff`, so nothing prompts. So xargs is refused when the command it runs is git or one of the allow-listed prefixes, wherever it stands among the wrappers (`timeout 5 xargs git diff`, `xargs -a list.txt git diff`). Name the operands in the command itself instead. xargs in front of any other command (`git diff --name-only | xargs echo`) is not affected: it matches no allow row in .claude/settings.json, so it is left to the permission prompt.'
@@ -1997,14 +2009,11 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # never a word of its argv, so the scans that read words never see it. It is
   # recorded for the command and decided when the command ends, because a
   # refusal here would have to guess at a name that has not been seen yet.
-  # `set -a`/`set -o allexport` (below) turns *every* bare assignment after
-  # it into the export family's own reach, without an `export` word anywhere
-  # near it, so a bare assignment seen while that mode is on is treated the
-  # same as one exported (arms export_idx too), the same over-refusing
-  # direction `readonly`/bare `declare` already take.
+  # Behind a wrapper (`command export NAME=value`) every later word may still
+  # be the name, so the export's own assignment is read here.
   if ((${name_assignments[idx]:-0})); then
     cmd_assign=1
-    ((allexport)) && ((export_idx < 0)) && export_idx=${idx}
+    ((cmd_export)) && ((export_idx < 0)) && export_idx=${idx}
     # HOME, XDG_CONFIG_HOME and PATH come into this shell exported, so a bare
     # assignment to one reaches every later command without `set -a`. Armed
     # whether or not a name follows, the over-refusing direction: a leading
@@ -2044,19 +2053,24 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     # them, and bash applies them to every later command of the string.
     if [[ -z "${cmd_prefix}" ]]; then
       case "${words[idx]}" in
-      export | declare | typeset | readonly) cmd_export=1 ;;
+      # 2 when a bare name is exported too; the others need -x for that (below).
+      export) cmd_export=2 ;;
+      declare | typeset | readonly) cmd_export=1 ;;
       *) ;;
       esac
     fi
-    # `set -a`/`set -o allexport` puts the shell itself into a mode where
-    # every later bare assignment exports, with no `export` word anywhere
-    # near it -- checked against `cmd_prefix` before this word is appended
-    # to it, so it reads a *later* word of a `set` command (`-a`, clustered
+    # `set -a`/`set -o allexport`/`shopt -so allexport` puts the shell itself
+    # into a mode where every later assignment exports, with no `export` word
+    # anywhere near it. `read`, `printf -v` and `for` assign too, so the mode
+    # itself counts as the export and not the first assignment after it --
+    # checked against `cmd_prefix` before this word is appended
+    # to it, so it reads a *later* word of the command (`-a`, clustered
     # as `-ea`, or the long form's own argument `allexport`) rather than
-    # the name `set` itself.
-    if [[ "${cmd_prefix}" == "set" || "${cmd_prefix}" == "set "* ]] &&
+    # the name itself.
+    if [[ "${cmd_prefix%% *}" =~ ^(set|shopt)$ ]] &&
       [[ "${words[idx]}" == -*a* || "${words[idx]}" == "allexport" ]]; then
       allexport=1
+      ((export_idx < 0)) && export_idx=${idx}
     fi
     cmd_prefix="${cmd_prefix:+${cmd_prefix} }${words[idx]}"
     command_is_gated "${cmd_prefix}" && cmd_gated=1
@@ -2076,6 +2090,16 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # spelling the leading-assignment scan is not looking at.
   if ((cmd_export)) && ((export_idx < 0)) &&
     [[ "${raw_words[idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?= ]]; then
+    export_idx=${idx}
+  fi
+  # `declare -x NAME`, and `local -x` in a function, export as `export` does.
+  # `local` without -x is not one: `local x=1` is ordinary in a function.
+  if [[ "${words[idx]}" == -*x* ]] && { ((cmd_export)) || [[ "${cmd_prefix}" =~ ^local\  ]]; }; then
+    cmd_export=2
+  fi
+  # An exported name whose value the string sets somewhere else.
+  if ((cmd_export == 2 && export_idx < 0)) && [[ "${words[idx]}" != export ]] &&
+    [[ "${words[idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && names_variable_twice "${words[idx]}"; then
     export_idx=${idx}
   fi
   # gh's --jq filter runs in gojq, whose `env` builtin and `$ENV` are the
@@ -3301,6 +3325,10 @@ if ((fn_writes || fn_reads)); then
       ;;
     esac
   done
+  # The body stands before an export it can be called after: `f() { git diff
+  # HEAD; }; export GIT_EXTERNAL_DIFF=prog; f`. Which call comes where is not
+  # read, so an export anywhere in such a string counts.
+  ((export_idx >= 0)) && refuse "${EXPORT_ENV_MSG}"
 fi
 
 # An `exec` that opens a file for the shell itself. `exec <.env` makes the
@@ -3982,6 +4010,8 @@ reset_segment() {
   seg_program=''
 }
 
+# A shell started with allexport on: `bash -a`, `sh -ac`, `bash -o allexport`.
+allexport_shell_re='(^|[ /])r?(ba|da|k|z)?sh (.* )?(-[A-Za-z]*a[A-Za-z]*|allexport) '
 seg_stack=() # the outer command's state while a nested one is read
 reset_segment
 for ((idx = 0; idx < ${#words[@]}; idx++)); do
@@ -4106,6 +4136,13 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     seg_hit=1
     ((seg_hit_idx < 0)) && seg_hit_idx=${idx}
     ((text_git)) && seg_git=1
+    # `bash -a -c TEXT` runs TEXT as `set -a; TEXT` does.
+    typed=''
+    for ((k = idx - 1; k >= 0; k--)); do
+      [[ "${kinds[k]}" == sep ]] && break
+      typed="${words[k]} ${typed}"
+    done
+    [[ "${typed}" =~ ${allexport_shell_re} ]] && text="set -a; ${text}"
     read_alone "${text}"
   done
 done
@@ -4133,12 +4170,15 @@ done
 # held in a brace group when the `eval` carries a redirection of its own, so
 # the redirection is written after a group holding the command, which is the
 # case read above -- and the copy is read by running this hook on it alone.
-# An `eval` whose words name neither is left as it stands, so `eval echo hi
+# So is one whose text holds an export-family word, since the name it exports
+# can be set outside it: `NAME=value; eval 'export NAME'; git diff`.
+# An `eval` whose words name none of these is left as it stands, so `eval echo hi
 # >out; git diff HEAD` is the echo's own redirection. The copy holds one
 # `eval` fewer for each one replaced, so the readings end.
 #
 # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
-EVAL_TEXT_MSG_HEAD='blocked: eval runs its words as shell text in this shell, and that text holds git or an allow-listed command, so a redirection written on the eval (`eval '"'"'git diff HEAD'"'"' >cosign.pub`) or on a function the text defines (`eval '"'"'f() { git diff HEAD; }'"'"'; f >cosign.pub`) reaches that command exactly as it does without the eval. The string is read again with the eval removed and its text in its place, and that reading is refused:'
+EVAL_TEXT_MSG_HEAD='blocked: eval runs its words as shell text in this shell, and that text holds an export, git or an allow-listed command, so an export of a name set outside the eval, or a redirection written on the eval (`eval '"'"'git diff HEAD'"'"' >cosign.pub`) or on a function the text defines (`eval '"'"'f() { git diff HEAD; }'"'"'; f >cosign.pub`) reaches that command exactly as it does without the eval. The string is read again with the eval removed and its text in its place, and that reading is refused:'
+eval_export_re='(^|[^A-Za-z0-9_])(export|declare|typeset|readonly|local)([^A-Za-z0-9_]|$)'
 eval_edit_starts=()
 eval_edit_ends=()
 eval_edit_texts=()
@@ -4165,7 +4205,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   for k in "${eval_args[@]}"; do
     eval_joined+=("${words[k]}")
   done
-  words_name_gated "${eval_joined[@]}" || continue
+  words_name_gated "${eval_joined[@]}" || [[ "${eval_joined[*]}" =~ ${eval_export_re} ]] || continue
   eval_text=''
   for ((k = idx + 1; k <= eval_last; k++)); do
     if [[ "${kinds[k]}" == target ]]; then
@@ -4180,7 +4220,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # eval cannot be replaced in place. Its text still runs, so refuse.
   if [[ "${command_string:offsets[idx]:4}" != eval ||
     "${command_string:offsets[eval_last]:${#raw_words[eval_last]}}" != "${raw_words[eval_last]}" ]]; then
-    refuse 'blocked: eval runs its words as shell text, and that text holds git or an allow-listed command, but this hook could not locate the eval and its text in the string (a backslash-newline inside a word moves them), so a redirection on the eval or on a function it defines cannot be ruled out. Write the eval and its text on one line, or run the command without eval.'
+    refuse 'blocked: eval runs its words as shell text, and that text holds an export, git or an allow-listed command, but this hook could not locate the eval and its text in the string (a backslash-newline inside a word moves them), so a redirection on the eval or on a function it defines cannot be ruled out. Write the eval and its text on one line, or run the command without eval.'
   fi
   if ((eval_has_target)); then
     eval_text="{ ${eval_text}"$'\n'"}${eval_trail}"

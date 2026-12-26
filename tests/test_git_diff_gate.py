@@ -877,6 +877,52 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_an_export_written_apart_from_its_value_is_refused(self) -> None:
+        # Danathar/zfs-kinoite-complex#763, #765 and #768: the value and the
+        # export stand in different commands, or the shell exports everything.
+        for command in (
+            "GIT_EXTERNAL_DIFF=./p; export GIT_EXTERNAL_DIFF; git diff",
+            "export GIT_EXTERNAL_DIFF; GIT_EXTERNAL_DIFF=./p; git diff",
+            "declare -x GIT_EXTERNAL_DIFF; GIT_EXTERNAL_DIFF=./p; git diff",
+            "typeset -x GIT_EXTERNAL_DIFF; GIT_EXTERNAL_DIFF=./p; git diff",
+            ": ${GIT_EXTERNAL_DIFF:=./p}; export GIT_EXTERNAL_DIFF; git diff",
+            "read GIT_EXTERNAL_DIFF <<< ./p; export GIT_EXTERNAL_DIFF; git diff",
+            "printf -v GIT_EXTERNAL_DIFF ./p; export GIT_EXTERNAL_DIFF; git diff",
+            "GIT_EXTERNAL_DIFF=./p; export GIT_EXTERNAL_DIFF; setarch x86_64 git diff",
+            "command export GIT_EXTERNAL_DIFF=./p; git diff",
+            "set -a; read GIT_EXTERNAL_DIFF <<< ./p; git diff",
+            "shopt -so allexport; GIT_EXTERNAL_DIFF=./p; git diff",
+            "bash -ac 'GIT_EXTERNAL_DIFF=./p; git diff'",
+            "bash -a -c 'GIT_EXTERNAL_DIFF=./p; git diff'",
+            "/bin/bash -o allexport -c 'GIT_EXTERNAL_DIFF=./p; git diff'",
+            "sh -ac 'GIT_EXTERNAL_DIFF=./p; git diff'",
+            "GIT_EXTERNAL_DIFF=./p; eval 'export GIT_EXTERNAL_DIFF'; git diff",
+            "GIT_EXTERNAL_DIFF=./p; eval 'declare -x GIT_EXTERNAL_DIFF'; git diff",
+            "f() { local -x GIT_EXTERNAL_DIFF=./p; git diff; }; f",
+            "f() { local -x GIT_EXTERNAL_DIFF; GIT_EXTERNAL_DIFF=./p; git diff; }; f",
+            "f() { git diff HEAD; }; export GIT_EXTERNAL_DIFF=./p; f",
+            "f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p; export GIT_EXTERNAL_DIFF; f",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "export family")
+        # An export of a name the string does not set, a name set and never
+        # exported, and options that do not export.
+        for command in (
+            "export GIT_PAGER; git log -1",
+            "export FOO; export BAR; git log -1",
+            'export FOO; echo "$FOO"; git log -1',
+            "GIT_EXTERNAL_DIFF=./p; git diff; export GIT_EXTERNAL_DIFF",
+            "f() { git diff HEAD; }; x=1; f",
+            "f() { local x=1; git log -1; }; f",
+            "eval 'export FOO'; git log -1",
+            "ls -a; git log -1",
+            "set -euo pipefail; git log -1",
+            "shopt -s extglob; git log -1",
+            "bash -e -c 'x=1; git log -1'",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_a_wrapper_option_does_not_take_a_gated_command_off_the_list(self) -> None:
         # The prefix a gated row matches begins at the name, and after a
         # wrapper the wrapper's own option is a name candidate of its own. It
@@ -1842,7 +1888,7 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             ("f() { git diff HEAD; }\ncat <<EOF\nx <in\nEOF", text),
             ("f() { git diff HEAD; }; echo $'\\x3e'", text),
             # A child shell that inherits the function.
-            ("set -a; f() { git diff HEAD; }; f", "exports functions to child shells"),
+            ("f() { git diff HEAD; }; set -a; f", "exports functions to child shells"),
             ("f() { git diff HEAD; }; export -f f", "exports functions to child shells"),
             ("f() { git diff HEAD; }; declare -fx f", "exports functions to child shells"),
             ("f() { git diff HEAD; }; typeset -fx f", "exports functions to child shells"),
@@ -5506,8 +5552,8 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "declare, typeset and readonly counted as the export family",
-        "export | declare | typeset | readonly) cmd_export=1 ;;",
-        "export) cmd_export=1 ;;",
+        "declare | typeset | readonly) cmd_export=1 ;;",
+        "not-a-builtin) cmd_export=1 ;;",
         "declare -x GIT_EXTERNAL_DIFF=/tmp/evil; git diff HEAD",
     ),
     (

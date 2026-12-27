@@ -932,6 +932,132 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_a_setting_that_reaches_git_later_in_the_string_is_refused(self) -> None:
+        # Bash runs a loop's body again, a trap's action later and a function's
+        # body when it is called, each with what has been set by then.
+        exported = "export family"
+        assigned = "an assignment before a command"
+        inherited = "HOME, XDG_CONFIG_HOME and PATH are already exported"
+        for command, reason in (
+            ("for i in 1 2; do git diff HEAD; export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("while git diff HEAD; do export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("until git diff HEAD; do export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("select i in 1 2; do git diff HEAD; export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("for i in 1 2; do bash -c 'git diff HEAD'; export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("for i in 1; do for j in 1; do git diff; done; export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("for i in 1; do git diff; for j in 1; do export GIT_EXTERNAL_DIFF=./p; done; done", exported),
+            ("for i in 1 2; do git log -1; HOME=planted; done", inherited),
+            ("for i in 1 2; do bash -c 'git log -1'; HOME=planted; done", inherited),
+            ("trap 'git diff HEAD' EXIT; export GIT_EXTERNAL_DIFF=./p", exported),
+            ("trap 'git diff HEAD' EXIT; set -a; GIT_EXTERNAL_DIFF=./p", exported),
+            ("trap 'git log -1' EXIT; HOME=planted", inherited),
+            ("trap 'export GIT_EXTERNAL_DIFF=./p' DEBUG; git diff HEAD", exported),
+            ("trap 'declare -x GIT_EXTERNAL_DIFF=./p' DEBUG; git diff HEAD", exported),
+            ("trap 'set -a' DEBUG; GIT_EXTERNAL_DIFF=./p; git diff HEAD", exported),
+            ("trap 'shopt -so allexport' DEBUG; GIT_EXTERNAL_DIFF=./p; git diff HEAD", exported),
+            ("trap 'PATH=planted:$PATH' DEBUG; git diff HEAD", inherited),
+            ("f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p f", assigned),
+            ("function f { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p f", assigned),
+            ("f() { git diff HEAD; }; g() { f; }; GIT_EXTERNAL_DIFF=./p g", assigned),
+            ("f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p eval f", assigned),
+            ("f() { bash -c 'git diff HEAD'; }; GIT_EXTERNAL_DIFF=./p f", assigned),
+            ('f() { echo "$(git diff HEAD)"; }; GIT_EXTERNAL_DIFF=./p f', assigned),
+            ("f() { bash -c 'git diff HEAD'; }; export GIT_EXTERNAL_DIFF=./p; f", exported),
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, reason)
+        for command in (
+            "for i in 1 2; do git log -1; done; export FOO=1",
+            "git log -1; for i in 1 2; do export FOO=$i; make; done",
+            "for i in 1 2; do git log -1; done; for i in 1 2; do export FOO=$i; done",
+            "bash -c 'git diff HEAD'; export FOO=1",
+            "trap 'git log -1' EXIT; echo done",
+            "trap 'rm -f x' EXIT; git log -1; export FOO=1",
+            "trap 'export_log' EXIT; git log -1",
+            "git diff HEAD; trap 'export FOO=1' EXIT",
+            "f() { git log -1; }; f",
+            "f() { make; }; CI=1 f",
+            "f() { git log -1; }; CI=1 make",
+            "CI=1 bash tests/x.sh; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_text_a_shell_reads_as_commands_is_held_to_the_same_rules(self) -> None:
+        text = "echo 'git log --output=x' | "
+        for reader in (
+            *("cat | bash", "sh", "bash", "rbash", "dash", "ash", "ksh", "zsh", "/bin/bash"),
+            *("bash -", "bash -s", "bash -e", "bash -s x", "bash +e", "bash --norc"),
+            *("bash -eo pipefail", "bash -O extglob", "bash +O extglob"),
+            *("bash --rcfile x", "bash --init-file x"),
+            *("bash /dev/stdin", "bash /dev/fd/0", "bash /proc/self/fd/0"),
+            *("source /dev/stdin", ". /dev/stdin", "source -- /dev/stdin"),
+            *("timeout 5 sh", "sudo -n bash", "(bash)", "{ bash; }"),
+            *("xargs -0 bash -c", "xargs -I{} bash -c '{}'"),
+            'while read -r l; do eval "$l"; done',
+        ):
+            with self.subTest(reader=reader):
+                self.assertRefused(text + reader, "A shell in this string")
+        for command in (
+            'echo "git log --output=x" | bash',
+            "echo -n 'git log --output=x' | bash",
+            r"echo -e 'true\ngit log --output=x' | bash",
+            r"echo 'true\ngit log --output=x' | sh",
+            r"printf 'git log --output=x\n' | sh",
+            r"printf -- 'git log --output=x\n' | sh",
+            r"printf '%s\n' true 'git log --output=x' | sh",
+            r"printf 'git %s\n' 'log --output=x' | sh",
+            r"printf '100%%\ngit log --output=%s\n' x | sh",
+            "printf -v c '%s' 'git log --output=x'; eval \"$c\"",
+            "bash <<<'git log --output=x'",
+            "cat <<<'git log --output=x' | bash",
+            "bash <(echo 'git log --output=x')",
+            "source <(echo 'git log --output=x')",
+            "f() { bash; }; echo 'git log --output=x' | f",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "A shell in this string")
+        exported = "export GATE_ARMED=1"
+        for command, reason in (
+            ("echo 'git diff HEAD' | GIT_EXTERNAL_DIFF=./p bash", exported),
+            ("GIT_EXTERNAL_DIFF=./p bash <<<'git diff HEAD'", exported),
+            ("export GIT_EXTERNAL_DIFF=./p; bash <<<'git diff HEAD'", exported),
+            ("HOME=planted; bash <<<'git diff HEAD'", "HOME=."),
+            ("GIT_EXTERNAL_DIFF=./p bash <<'E'\ngit diff HEAD\nE", "an assignment before a command"),
+            ("source /dev/stdin <<<'export GIT_EXTERNAL_DIFF=./p'; git diff HEAD", "export family"),
+            ("source /dev/stdin <<<'PATH=planted'; git diff HEAD", "already exported"),
+            ("read -r l <<<'export GIT_EXTERNAL_DIFF=./p'; eval \"$l\"; git diff HEAD", ""),
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, reason)
+        for command in (
+            "echo 'git log -1' | bash",
+            r"printf 'git log -1\n' | sh",
+            "bash <<<'git log -1'",
+            "echo 'git log --output=x'",
+            "echo 'git log --output=x' | tee notes.txt",
+            "echo 'git log --output=x' | bash tests/check.sh",
+            "echo 'git log --output=x' | bash -e -o pipefail tests/check.sh",
+            "echo 'git log --output=x' | bash --rcfile x tests/check.sh",
+            "echo 'git log --output=x'; bash -c 'echo hi'",
+            "echo 'git log --output=x'; source tests/env.sh",
+            "echo 'git log --output=x'; echo bash",
+            "echo 'git log --output=x'; ls source /dev/stdin",
+            "cat <<<'git log --output=x'",
+            "CI=1 make; echo 'git diff HEAD' | bash",
+            "echo 'git diff HEAD' | CI=1 bash tests/check.sh; bash <<<'git log -1'",
+            "bash <<<'git log -1'; export FOO=1",
+            "echo 'export FOO=1' | bash; git log -1",
+            "git log -1; source /dev/stdin <<<'export FOO=1'",
+            "X=1 bash <<'E'\necho hi\nE",
+            r"printf '%d%%\n' 5 | bash",
+            r"printf 'echo hi\n' unused | bash",
+            "printf | bash",
+            "echo | bash",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_a_wrapper_option_does_not_take_a_gated_command_off_the_list(self) -> None:
         # The prefix a gated row matches begins at the name, and after a
         # wrapper the wrapper's own option is a name candidate of its own. It
@@ -5555,7 +5681,7 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "the ordered export-before-gated check",
-        '((export_idx >= 0 && gate_idx > export_idx)) && refuse "${EXPORT_ENV_MSG}"',
+        '((export_idx >= 0 && gate_idx > export_reach)) && refuse "${EXPORT_ENV_MSG}"',
         "((export_idx >= 0 && gate_idx > export_idx)) && true",
         "export GIT_EXTERNAL_DIFF=/tmp/evil; git diff HEAD",
     ),
@@ -5701,7 +5827,7 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "an export before the program",
-        '((export_idx >= 0 && seg_hit_idx > export_idx)) && refuse_behind "${EXPORT_ENV_MSG}"',
+        '((export_idx >= 0 && seg_hit_idx > export_reach)) && refuse_behind "${EXPORT_ENV_MSG}"',
         "true",
         "export GIT_EXTERNAL_DIFF=/tmp/evil; setarch x86_64 git diff HEAD",
     ),

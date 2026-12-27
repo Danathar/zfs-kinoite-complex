@@ -173,9 +173,9 @@
 # above `exit 0` at the end of this file).
 #
 # What it still cannot see, stated rather than implied: a command such a
-# program takes from somewhere this hook cannot read -- a file, standard
-# input, a variable -- and anything a command reads or writes once it has
-# started. A git argument built at runtime (`git diff $x $y`,
+# program takes from somewhere this hook cannot read -- a file, a variable,
+# standard input that is not the text of an echo, a printf or a here-string --
+# and anything a command reads or writes once it has started. A git argument built at runtime (`git diff $x $y`,
 # `$(...)`, a backtick, `$'\x74'`) is no longer waved through -- every `$` and
 # backtick in a word of a git invocation is refused, see `EXPAND_MSG` -- but
 # that is a refusal, not an inspection. `xargs` is the one runtime reader
@@ -1927,6 +1927,11 @@ check_gh_filter() {
   return 0
 }
 
+# Shell text that exports, and text that assigns a variable every command
+# already inherits.
+text_exports_re='(^|[^A-Za-z0-9_-])(export|set[[:space:]]+-[A-Za-z]*a|(set|shopt)[[:space:]].*allexport|(declare|typeset|local|readonly)[[:space:]]+-[A-Za-z]*x)([^A-Za-z0-9_]|$)'
+text_inherited_re='(^|[^A-Za-z0-9_-])(HOME|XDG_CONFIG_HOME|PATH)\+?='
+
 reset_command() {
   cmd_prefix=''
   cmd_writes=0
@@ -1962,6 +1967,7 @@ export_idx=-1 # the first word that an export-family command assigns
 allexport=0   # `set -a`/`set -o allexport` ran: every later bare assignment exports
 inherited_idx=-1 # the first bare assignment to HOME, XDG_CONFIG_HOME or PATH
 gate_idx=-1   # the last word at which a gated command or git is running
+assigned_names=() # the name of each command an assignment stands before
 gated_words=() # 1 at each word of git or a gated prefix, from its name on
 git_words=()   # 1 at each word of a git command, from its name on
 reset_command
@@ -2029,6 +2035,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # git, a gated prefix, or anything else -- is known.
   ((${xargs_words[idx]:-0})) && cmd_xargs=1
   ((cmd_named)) || ((${command_names[idx]:-0})) || continue
+  ((cmd_assign && !cmd_named)) && assigned_names+=("${words[idx]}")
   cmd_named=1
   if ((cmd_gated == 0)); then
     # The words so far cannot grow into a gated prefix and this word may still
@@ -2071,6 +2078,12 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       [[ "${words[idx]}" == -*a* || "${words[idx]}" == "allexport" ]]; then
       allexport=1
       ((export_idx < 0)) && export_idx=${idx}
+    fi
+    # A trap's action runs in this shell (`trap 'export NAME=value' DEBUG` runs
+    # it before the next command), so a setting it makes counts from here on.
+    if [[ "${cmd_prefix%% *}" == trap ]]; then
+      ((export_idx < 0)) && [[ "${words[idx]}" =~ ${text_exports_re} ]] && export_idx=${idx}
+      ((inherited_idx < 0)) && [[ "${words[idx]}" =~ ${text_inherited_re} ]] && inherited_idx=${idx}
     fi
     cmd_prefix="${cmd_prefix:+${cmd_prefix} }${words[idx]}"
     command_is_gated "${cmd_prefix}" && cmd_gated=1
@@ -2155,10 +2168,6 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   fi
 done
 check_gated_command
-# Decided once, over the whole string: the export may be written before the
-# command it arms, and only then does it reach it.
-((export_idx >= 0 && gate_idx > export_idx)) && refuse "${EXPORT_ENV_MSG}"
-((inherited_idx >= 0 && gate_idx > inherited_idx)) && refuse "${INHERITED_ENV_MSG}"
 # A quoted substitution's body was read alone above, without the exports and
 # assignments of the string around it, and the scan here never sees its git:
 # `export GIT_EXTERNAL_DIFF=./x; echo "$(git diff HEAD)"`. When this string
@@ -3056,6 +3065,9 @@ closed_reads=0
 body_next=0 # a function's name was just read: the next group is its body
 fn_writes=0 # a function body that closed ran git or a gated prefix
 fn_reads=0  # a function body that closed ran git
+fn_names=() # the name of each function the string defines
+loop_spans=() # "START END" for each loop: the entries of its keyword and its `done`
+closed_start=-1 # the entry that opened the group pop_group ended
 
 push_group() {
   group_kinds+=("$1")
@@ -3078,6 +3090,7 @@ pop_group() {
   for ((p = ${#group_kinds[@]} - 1; p >= 0; p--)); do
     [[ " $1 " == *" ${group_kinds[p]} "* ]] || continue
     closed_kind="${group_kinds[p]}"
+    closed_start="${group_starts[p]}"
     closed_writes="${group_writes[p]}"
     closed_reads="${group_reads[p]}"
     if ((group_bodies[p])); then
@@ -3156,6 +3169,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
           closed_kind=''
           group_command=1
           body_next=1
+          ((top_start > 0)) && fn_names+=("${words[top_start - 1]}")
         fi
       elif [[ "${top_kind}" == case ]]; then
         case_states[top]=body # the `)` that ends a clause's pattern
@@ -3186,6 +3200,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     group_function=0
     group_command=1
     body_next=1
+    fn_names+=("${words[idx]}")
   elif ((group_command)); then
     case "${raw}" in
     '{') push_group '{' "${idx}" ;;
@@ -3203,7 +3218,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       group_command=0
       ;;
     'done')
-      pop_group 'for select while until'
+      pop_group 'for select while until' && loop_spans+=("${closed_start} ${idx}")
       group_command=0
       ;;
     'esac')
@@ -3329,6 +3344,47 @@ if ((fn_writes || fn_reads)); then
   # HEAD; }; export GIT_EXTERNAL_DIFF=prog; f`. Which call comes where is not
   # read, so an export anywhere in such a string counts.
   ((export_idx >= 0)) && refuse "${EXPORT_ENV_MSG}"
+fi
+
+# From which entry on a setting made at entry $1 reaches a command, in `reach`.
+# Bash can run a command written before the setting after it: the next pass of
+# a loop holding both (`for i in 1 2; do git diff HEAD; export
+# GIT_EXTERNAL_DIFF=./x; done`), so the setting counts from the loop's start,
+# and a function called later, so in a string that defines one it counts
+# everywhere, as for the function rule above.
+setting_reach() {
+  local span
+  reach=$1
+  ((reach >= 0)) || return 0
+  ((${#fn_names[@]})) && reach=-1
+  for span in "${loop_spans[@]+"${loop_spans[@]}"}"; do
+    (($1 > ${span% *} && $1 < ${span#* } && ${span% *} < reach)) && reach=${span% *}
+  done
+  return 0
+}
+# Decided once, over the whole string.
+setting_reach "${export_idx}"
+export_reach=${reach}
+setting_reach "${inherited_idx}"
+inherited_reach=${reach}
+((export_idx >= 0 && gate_idx > export_reach)) && refuse "${EXPORT_ENV_MSG}"
+((inherited_idx >= 0 && gate_idx > inherited_reach)) && refuse "${INHERITED_ENV_MSG}"
+
+# An assignment in front of a call of a function is exported to every command
+# of its body: `f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./x f` runs ./x, and
+# so does `... eval f`. The string is read again as though the setting were
+# exported, so git or an allow-listed command anywhere in it counts, in the
+# body or not. A string that exports is not read again: the rule above has
+# decided it, and the second reading is such a string, so there is no third. A
+# function an earlier Bash call defined is not seen.
+if ((export_idx < 0 && ${#fn_names[@]})); then
+  for name in "${assigned_names[@]+"${assigned_names[@]}"}"; do
+    for fn_name in "${fn_names[@]}" eval; do
+      [[ "${name}" == "${fn_name}" ]] || continue
+      gate_alone "export GATE_ARMED=1"$'\n'"${command_string}" >/dev/null || refuse "${GATED_ENV_MSG}"
+      break 2
+    done
+  done
 fi
 
 # An `exec` that opens a file for the shell itself. `exec <.env` makes the
@@ -3987,8 +4043,11 @@ finish_segment() {
   ((seg_hit)) || return 0
   ((seg_launcher_idx >= 0 && seg_launcher_idx <= seg_hit_idx)) && refuse "${LAUNCHER_MSG}"
   ((seg_assign)) && refuse_behind "${GATED_ENV_MSG}"
-  ((export_idx >= 0 && seg_hit_idx > export_idx)) && refuse_behind "${EXPORT_ENV_MSG}"
-  ((inherited_idx >= 0 && seg_hit_idx > inherited_idx)) && refuse_behind "${INHERITED_ENV_MSG}"
+  # A trap's action runs later, with whatever has been set by then: `trap 'git
+  # diff HEAD' EXIT; export GIT_EXTERNAL_DIFF=./x` runs ./x as the shell ends.
+  [[ "${seg_program}" == trap ]] && seg_hit_idx=${#words[@]}
+  ((export_idx >= 0 && seg_hit_idx > export_reach)) && refuse_behind "${EXPORT_ENV_MSG}"
+  ((inherited_idx >= 0 && seg_hit_idx > inherited_reach)) && refuse_behind "${INHERITED_ENV_MSG}"
   if ((seg_writes)); then
     ((seg_git)) && refuse_behind "${REDIRECT_MSG}"
     refuse_behind "${GATED_REDIRECT_MSG}"
@@ -4147,6 +4206,186 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   done
 done
 finish_segment
+
+# Text a shell reads as commands. `echo 'git log --output=x' | bash`, `printf
+# '...' | sh`, `bash <<<'...'`, `source /dev/stdin <<<'...'` and `bash <(echo
+# '...')` run git from text that echo, printf or a here-string supplies, and
+# the pass above reads neither those words nor a here-string. (A here-document's
+# body is read as commands already.) So when any command of the string starts a
+# shell that takes its commands from input, the text of every echo, printf and
+# here-string in the string is read as a command of its own. Which of them
+# feeds which shell is not followed, since `cat`, `tee` or a group can stand
+# between them; the text is refused only when it is refused typed out. A shell
+# given a script file (`echo '...' | bash check.sh`) runs that file, so text
+# handed to it is left alone. Not read: text from a file or from any other
+# program.
+takes_input=0   # some shell of the string reads commands from input
+input_assigned=0 # and an assignment stands before it
+sources_input=0 # `source` does, so the text runs in this shell
+is_input_path() {
+  case "$1" in
+  /dev/stdin | /dev/fd/* | /proc/self/fd/* | '<(') return 0 ;;
+  *) return 1 ;;
+  esac
+}
+note_input_shell() {
+  takes_input=1
+  ((shell_assigned)) && input_assigned=1
+  shell_state=''
+}
+reset_shell() {
+  shell_state=''     # shell, value (of a shell's option), source or eval, once its name is read
+  shell_assigned=0   # an assignment stands in this command
+  shell_xargs=0      # xargs does, so the shell's words come from input
+  shell_first=''     # this command's first word
+}
+reset_shell
+for ((idx = 0; idx <= ${#words[@]}; idx++)); do
+  if ((idx == ${#words[@]})) || [[ "${kinds[idx]}" == sep ]]; then
+    # A shell with no script to run reads its commands from standard input.
+    [[ "${shell_state}" == shell ]] && note_input_shell
+    reset_shell
+    continue
+  fi
+  [[ "${kinds[idx]}" == target ]] && continue
+  word="${words[idx]}"
+  case "${shell_state}" in
+  shell)
+    case "${word}" in
+    --rcfile | --init-file) shell_state=value ;;
+    --*) ;;
+    -*s*) note_input_shell ;;
+    [-+]*[oO]) shell_state=value ;;
+    [-+]*) ;;
+    *) if is_input_path "${word}"; then note_input_shell; else shell_state=''; fi ;;
+    esac
+    ;;
+  value) shell_state=shell ;;
+  source)
+    if is_input_path "${word}"; then
+      sources_input=1
+      note_input_shell
+    elif [[ "${word}" != -- ]]; then
+      shell_state=''
+    fi
+    ;;
+  eval)
+    # Text eval takes from a variable or a substitution: `while read -r l; do
+    # eval "$l"; done <<<'...'`. Git after such an eval is refused above.
+    [[ "${raw_words[idx]}" == *[\$\`]* ]] && note_input_shell
+    ;;
+  *)
+    if ((${name_assignments[idx]:-0})); then
+      shell_assigned=1
+      continue
+    fi
+    [[ -n "${shell_first}" ]] || shell_first="${word##*/}"
+    [[ " ${ARGUMENT_ONLY_PROGRAMS[*]} " == *" ${shell_first} "* ]] && continue
+    case "${word##*/}" in
+    sh | bash | rbash | dash | ash | ksh | zsh)
+      shell_state=shell
+      ((shell_xargs)) && note_input_shell
+      ;;
+    xargs) shell_xargs=1 ;;
+    source | . | eval)
+      if ((${command_names[idx]:-0})); then
+        shell_state=source
+        [[ "${word}" == eval ]] && shell_state=eval
+      fi
+      ;;
+    *) ;;
+    esac
+    ;;
+  esac
+done
+
+# What printf prints for the format $1 and the arguments after it, in
+# `rendered`: escapes decoded and each conversion replaced by its argument, the
+# format used again while arguments are left. A width or precision is dropped.
+render_printf() {
+  local format rest used
+  local conversion_re='^([^%]*)%(%|[^%A-Za-z]*[A-Za-z])(.*)$'
+  printf -v format '%b' "$1"
+  shift
+  rendered=''
+  while :; do
+    rest="${format}"
+    used=0
+    while [[ "${rest}" =~ ${conversion_re} ]]; do
+      rendered+="${BASH_REMATCH[1]}"
+      rest="${BASH_REMATCH[3]}"
+      if [[ "${BASH_REMATCH[2]}" == % ]]; then
+        rendered+=%
+      else
+        rendered+="${1-}"
+        (($#)) && shift
+        used=1
+      fi
+    done
+    rendered+="${rest}"
+    ((used && $#)) || return 0
+  done
+}
+
+# Refuses text $1, supplied at entry `idx`, when it is refused as a command.
+# UNLISTED_TAIL ends the message `read_alone` gives, so it is set for this case.
+read_fed_text() {
+  # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
+  local fed="$1" UNLISTED_TAIL='A shell in this string (`bash`, `source /dev/stdin`, `eval "$line"`) takes its commands from input, so the text echo, printf or a here-string supplies is read as the command it becomes. Run the command on its own instead, or give the shell a script file.'
+  # Text that `source` runs sets variables for the commands after it.
+  if ((sources_input && gate_idx > idx)); then
+    [[ "${fed}" =~ ${text_exports_re} ]] && refuse "${EXPORT_ENV_MSG}"
+    [[ "${fed}" =~ ${text_inherited_re} ]] && refuse "${INHERITED_ENV_MSG}"
+  fi
+  text_gated_name "${fed}" || return 0
+  ((inherited_idx >= 0 && idx > inherited_reach)) && fed="HOME=."$'\n'"${fed}"
+  if ((input_assigned)) || ((export_idx >= 0 && idx > export_reach)); then
+    fed="export GATE_ARMED=1"$'\n'"${fed}"
+  fi
+  read_alone "${fed}"
+}
+
+if ((takes_input)); then
+  for ((idx = 0; idx < ${#words[@]}; idx++)); do
+    seg_program="${raw_words[idx]}"
+    if [[ "${kinds[idx]}" == target && "${redirects[idx]}" == *'<<<' ]]; then
+      unquote_word "${raw_words[idx]}"
+      seg_program='a shell reading a here-string'
+      read_fed_text "${unquoted}"
+      continue
+    fi
+    # `X=1 bash <<'EOF'`: the body's commands run under the assignment.
+    ((input_assigned && ${body_flags[idx]:-0} && ${gated_words[idx]:-0})) && refuse "${GATED_ENV_MSG}"
+    [[ "${kinds[idx]}" == word ]] && ((${command_names[idx]:-0})) || continue
+    fed_name="${words[idx]##*/}"
+    [[ "${fed_name}" == echo || "${fed_name}" == printf ]] || continue
+    fed_words=()
+    for ((k = idx + 1; k < ${#words[@]}; k++)); do
+      [[ "${kinds[k]}" == sep ]] && break
+      [[ "${kinds[k]}" == word ]] || continue
+      unquote_word "${raw_words[k]}"
+      fed_words+=("${unquoted}")
+    done
+    if [[ "${fed_name}" == printf ]]; then
+      [[ "${fed_words[0]-}" == -v ]] && fed_words=("${fed_words[@]:2}")
+      [[ "${fed_words[0]-}" == -- ]] && fed_words=("${fed_words[@]:1}")
+      ((${#fed_words[@]})) || continue
+      render_printf "${fed_words[@]}"
+      read_fed_text "${rendered}"
+      continue
+    fi
+    while [[ "${fed_words[0]-}" =~ ^-[neE]+$ ]]; do
+      fed_words=("${fed_words[@]:1}")
+    done
+    rendered="${fed_words[*]-}"
+    read_fed_text "${rendered}"
+    # `echo -e`, and dash's plain echo, decode escapes.
+    if [[ "${rendered}" == *\\* ]]; then
+      printf -v rendered '%b' "${rendered}"
+      read_fed_text "${rendered}"
+    fi
+  done
+fi
 
 # The text `open_heredocs` read as plain text, read again with its quotes as
 # a command of its own, and refused with that reading's reason when it is

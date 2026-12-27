@@ -4086,7 +4086,7 @@ finish_segment() {
   # diff HEAD' EXIT; export GIT_EXTERNAL_DIFF=./x` runs ./x as the shell ends.
   [[ "${seg_program}" == trap ]] && seg_hit_idx=${#words[@]}
   [[ "${seg_program}" == trap ]] && ((left_at >= 0)) && refuse_behind "${DIRECTORY_CHANGE_MSG}"
-  ((left_at >= 0 && seg_hit_idx > left_reach)) && refuse_behind "${DIRECTORY_CHANGE_MSG}"
+  ((left_at >= 0 && seg_dir_hit_idx > left_reach)) && refuse_behind "${DIRECTORY_CHANGE_MSG}"
   ((export_idx >= 0 && seg_hit_idx > export_reach)) && refuse_behind "${EXPORT_ENV_MSG}"
   ((inherited_idx >= 0 && seg_hit_idx > inherited_reach)) && refuse_behind "${INHERITED_ENV_MSG}"
   if ((seg_writes)); then
@@ -4103,6 +4103,9 @@ reset_segment() {
   seg_assign=0  # an assignment stands before the name
   seg_hit=0     # a gated command runs behind it
   seg_hit_idx=-1
+  # The first hit that is more than a bare `*` or `./*`. Such a glob matches
+  # every gated name, so `cd /tmp && ls *` is no reason to refuse the cd.
+  seg_dir_hit_idx=-1
   seg_git=0    # and that command is git
   seg_writes=0 # a redirection of this command opens a path for writing
   seg_reads=0  # or puts a file on stdin
@@ -4130,13 +4133,13 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       opens=b
     fi
     if [[ -n "${opens}" ]]; then
-      seg_stack+=("${opens} ${seg_named} ${seg_reading} ${seg_assign} ${seg_hit} ${seg_hit_idx} ${seg_git} ${seg_writes} ${seg_reads} ${seg_launcher_idx} ${seg_program}")
+      seg_stack+=("${opens} ${seg_named} ${seg_reading} ${seg_assign} ${seg_hit} ${seg_hit_idx} ${seg_git} ${seg_writes} ${seg_reads} ${seg_launcher_idx} ${seg_dir_hit_idx} ${seg_program}")
       reset_segment
       continue
     fi
     finish_segment
     if [[ (-n "${top}") && ("${word}" == '$)' && "${top}" == s || "${word}" == ')' && "${top}" == p || "${word}" == '`' && "${top}" == b) ]]; then
-      read -r _ seg_named seg_reading seg_assign seg_hit seg_hit_idx seg_git seg_writes seg_reads seg_launcher_idx seg_program <<<"${seg_stack[-1]}"
+      read -r _ seg_named seg_reading seg_assign seg_hit seg_hit_idx seg_git seg_writes seg_reads seg_launcher_idx seg_dir_hit_idx seg_program <<<"${seg_stack[-1]}"
       unset 'seg_stack[-1]'
       continue
     fi
@@ -4186,6 +4189,8 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   if gated_name_at "${idx}" || expands_to_gated_name "${raw_words[idx]}" "${globs[idx]:-0}"; then
     seg_hit=1
     ((seg_hit_idx < 0)) && seg_hit_idx=${idx}
+    [[ "${raw_words[idx]}" != '*' && "${raw_words[idx]}" != './*' ]] &&
+      ((seg_dir_hit_idx < 0)) && seg_dir_hit_idx=${idx}
     [[ "${word##*/}" == git ]] && seg_git=1
     for expanded in "${expansions[@]+"${expansions[@]}"}"; do
       [[ "${expanded%% *}" == git ]] && seg_git=1
@@ -4235,6 +4240,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     "${BASH:-bash}" -O extglob -n -c "${text}" 2>/dev/null || continue
     seg_hit=1
     ((seg_hit_idx < 0)) && seg_hit_idx=${idx}
+    ((seg_dir_hit_idx < 0)) && seg_dir_hit_idx=${idx}
     ((text_git)) && seg_git=1
     # `bash -a -c TEXT` runs TEXT as `set -a; TEXT` does.
     typed=''
@@ -4382,8 +4388,9 @@ fed_inherited=0 # some supplied text assigns HOME, XDG_CONFIG_HOME or PATH
 # The same texts in order, as one shell reads them: $2 is what the program
 # writes after its text, a newline for echo and nothing for printf.
 fed_joined=''
+# And as a shell reads them when each echo decodes its escapes (`echo -e`).
+fed_decoded=''
 note_fed_text() {
-  fed_joined+="$1${2-}"
   fed_texts+=("$1")
   fed_entries+=("${idx}")
   fed_programs+=("${seg_program}")
@@ -4430,7 +4437,9 @@ if ((takes_input)); then
     if [[ "${kinds[idx]}" == target && "${redirects[idx]}" == *'<<<' ]]; then
       unquote_word "${raw_words[idx]}"
       seg_program='a shell reading a here-string'
-      note_fed_text "${unquoted}" $'\n'
+      note_fed_text "${unquoted}"
+      fed_joined+="${unquoted}"$'\n'
+      fed_decoded+="${unquoted}"$'\n'
       continue
     fi
     # `X=1 bash <<'EOF'`: the body's commands run under the assignment.
@@ -4451,6 +4460,8 @@ if ((takes_input)); then
       ((${#fed_words[@]})) || continue
       render_printf "${fed_words[@]}"
       note_fed_text "${rendered}"
+      fed_joined+="${rendered}"
+      fed_decoded+="${rendered}"
       continue
     fi
     fed_end=$'\n'
@@ -4459,22 +4470,29 @@ if ((takes_input)); then
       fed_words=("${fed_words[@]:1}")
     done
     rendered="${fed_words[*]-}"
-    note_fed_text "${rendered}" "${fed_end}"
+    note_fed_text "${rendered}"
+    fed_joined+="${rendered}${fed_end}"
     # `echo -e`, and dash's plain echo, decode escapes.
     if [[ "${rendered}" == *\\* ]]; then
+      # `\c` ends the output there, newline included.
+      [[ "${rendered}" == *'\c'* ]] && fed_end=''
       printf -v rendered '%b' "${rendered}"
-      # Read alone only: the joined text holds this echo once already.
-      joined_so_far="${fed_joined}"
       note_fed_text "${rendered}"
-      fed_joined="${joined_so_far}"
     fi
+    fed_decoded+="${rendered}${fed_end}"
   done
   # A here-document's body reaches the same shell as the text beside it, and
-  # was read without the settings that text makes.
+  # was read without the settings that text makes, or the folder it changes to.
+  fed_leaves=0
+  for text in "${fed_texts[@]+"${fed_texts[@]}"}" "${fed_joined}" "${fed_decoded}"; do
+    may_change_directory "${text}" || continue
+    [[ "$(gate_alone "${text}" || printf 'gate-dir-left')" == *gate-dir-left* ]] && fed_leaves=1
+  done
   for ((idx = 0; idx < ${#words[@]}; idx++)); do
     ((${body_flags[idx]:-0} && ${gated_words[idx]:-0})) || continue
     ((fed_exports)) && refuse "${EXPORT_ENV_MSG}"
     ((fed_inherited)) && refuse "${INHERITED_ENV_MSG}"
+    ((fed_leaves)) && refuse "${DIRECTORY_CHANGE_MSG}"
   done
   for ((n = 0; n < ${#fed_texts[@]}; n++)); do
     idx=${fed_entries[n]}
@@ -4486,6 +4504,7 @@ if ((takes_input)); then
   if ((${#fed_texts[@]} > 1)); then
     seg_program='a shell reading several texts'
     read_fed_text "${fed_joined}"
+    [[ "${fed_decoded}" == "${fed_joined}" ]] || read_fed_text "${fed_decoded}"
   fi
 fi
 

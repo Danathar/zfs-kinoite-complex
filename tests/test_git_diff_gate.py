@@ -932,6 +932,40 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_a_catch_all_glob_after_a_folder_change_is_allowed(self) -> None:
+        for command in (
+            "cd /tmp && ls *",
+            "cd /tmp && ls ./*",
+            "cd /tmp && rm -f *",
+            'cd /tmp && for f in *; do echo "$f"; done',
+            'cd /tmp && case "$x" in *) echo hi ;; esac',
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+        for command in (
+            "cd /tmp && flock l /usr/bin/g?t diff -- b a.env",
+            "cd /tmp && flock l * /usr/bin/g?t diff -- b a.env",
+            "cd /tmp && bash -c $'g\\x69t diff -- b a.env'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+
+    def test_decoded_and_here_document_texts_are_read_together(self) -> None:
+        for command in (
+            "{ echo -e 'echo hi\\ncd /outside'; echo 'git diff -- b a.env'; } | bash",
+            "{ echo -en 'git\\tlog '; echo '--output=x'; } | bash",
+            "{ echo -e 'git\\tlog \\c'; echo '--output=x'; } | bash",
+            "{ echo 'cd /outside'; cat <<'EOF'\ngit diff -- b a.env\nEOF\n} | bash",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        for command in (
+            "{ echo -e 'echo a\\tb'; echo 'git log -1'; } | bash",
+            "{ echo 'cd tests'; cat <<'EOF'\ngit log -1\nEOF\n} | bash",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_a_folder_change_reaches_fed_text_and_earlier_commands(self) -> None:
         for command in (
             "{ echo 'cd /tmp'; echo 'git diff -- x .env'; } | bash",

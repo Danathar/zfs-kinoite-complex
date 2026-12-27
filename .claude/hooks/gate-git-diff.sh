@@ -1943,6 +1943,7 @@ reset_command() {
   cmd_git=0
   cmd_export=0
   cmd_xargs=0
+  cmd_head=0 # the name behind `command`: 1 trap, 2 set or shopt, 3 other
   cmd_gh_jq=0
 }
 
@@ -1991,13 +1992,13 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     # write.
     # shellcheck disable=SC2016 # the literal `$(` is the separator's name
     if [[ "${words[idx]}" == '$(' ]]; then
-      cmd_stack+=("${cmd_writes} ${cmd_cosign} ${cmd_skopeo} ${cmd_assign} ${cmd_named} ${cmd_gated} ${cmd_git} ${cmd_export} ${cmd_xargs} ${cmd_prefix}")
+      cmd_stack+=("${cmd_writes} ${cmd_cosign} ${cmd_skopeo} ${cmd_assign} ${cmd_named} ${cmd_gated} ${cmd_git} ${cmd_export} ${cmd_xargs} ${cmd_head} ${cmd_prefix}")
       reset_command
       continue
     fi
     if [[ "${words[idx]}" == '$)' ]] && ((${#cmd_stack[@]})); then
       check_gated_command
-      read -r cmd_writes cmd_cosign cmd_skopeo cmd_assign cmd_named cmd_gated cmd_git cmd_export cmd_xargs cmd_prefix <<<"${cmd_stack[-1]}"
+      read -r cmd_writes cmd_cosign cmd_skopeo cmd_assign cmd_named cmd_gated cmd_git cmd_export cmd_xargs cmd_head cmd_prefix <<<"${cmd_stack[-1]}"
       unset 'cmd_stack[-1]'
       continue
     fi
@@ -2037,6 +2038,21 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   ((cmd_named)) || ((${command_names[idx]:-0})) || continue
   ((cmd_assign && !cmd_named)) && assigned_names+=("${words[idx]}")
   cmd_named=1
+  # The command's own name, behind `command`, `builtin` and their options. The
+  # prefix below starts over at each word after a wrapper, so it cannot say.
+  if ((cmd_head == 0)) && [[ "${words[idx]}" != -* ]]; then
+    case "${words[idx]}" in
+    command | builtin) ;;
+    trap) cmd_head=1 ;;
+    set | shopt) cmd_head=2 ;;
+    *) cmd_head=3 ;;
+    esac
+  elif ((cmd_head == 1)); then
+    # A trap's action runs in this shell (`trap 'export NAME=value' DEBUG` runs
+    # it before the next command), so a setting it makes counts from here on.
+    ((export_idx < 0)) && [[ "${words[idx]}" =~ ${text_exports_re} ]] && export_idx=${idx}
+    ((inherited_idx < 0)) && [[ "${words[idx]}" =~ ${text_inherited_re} ]] && inherited_idx=${idx}
+  fi
   if ((cmd_gated == 0)); then
     # The words so far cannot grow into a gated prefix and this word may still
     # be the name (a wrapper's own option came first): start over here. Without
@@ -2074,16 +2090,10 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     # to it, so it reads a *later* word of the command (`-a`, clustered
     # as `-ea`, or the long form's own argument `allexport`) rather than
     # the name itself.
-    if [[ "${cmd_prefix%% *}" =~ ^(set|shopt)$ ]] &&
+    if ((cmd_head == 2)) &&
       [[ "${words[idx]}" == -*a* || "${words[idx]}" == "allexport" ]]; then
       allexport=1
       ((export_idx < 0)) && export_idx=${idx}
-    fi
-    # A trap's action runs in this shell (`trap 'export NAME=value' DEBUG` runs
-    # it before the next command), so a setting it makes counts from here on.
-    if [[ "${cmd_prefix%% *}" == trap ]]; then
-      ((export_idx < 0)) && [[ "${words[idx]}" =~ ${text_exports_re} ]] && export_idx=${idx}
-      ((inherited_idx < 0)) && [[ "${words[idx]}" =~ ${text_inherited_re} ]] && inherited_idx=${idx}
     fi
     cmd_prefix="${cmd_prefix:+${cmd_prefix} }${words[idx]}"
     command_is_gated "${cmd_prefix}" && cmd_gated=1
@@ -4094,6 +4104,27 @@ only_catch_all() {
   ! text_gated_name "${rest}"
 }
 
+# A quoted substitution's body is read alone, where a function of this string
+# is an unknown program: `x="$(GIT_EXTERNAL_DIFF=./x f)"`. A body that calls one
+# is read again behind a definition of each that runs git.
+if ((${#fn_names[@]} && ${#subst_bodies[@]})) && text_gated_name "${command_string}"; then
+  stubs=''
+  for fn_name in "${fn_names[@]}"; do
+    stubs+="${fn_name}() { git log -1; }"$'\n'
+  done
+  for body in "${subst_bodies[@]}"; do
+    spaced=" ${body//[$';&|(){}<>\n\t\"\'`']/ } "
+    for fn_name in "${fn_names[@]}"; do
+      [[ "${spaced}" == *" ${fn_name} "* ]] || continue
+      # A body that already defines them is one of these readings.
+      [[ "${body}" == "${stubs}"* ]] && break
+      reason="$(gate_alone "${stubs}${body}")" ||
+        refuse "${reason:-blocked: reading a substitution that calls a function failed}"
+      break
+    done
+  done
+fi
+
 # What is written on the program for the command it runs, decided when the
 # command ends, because a redirection can follow the word it applies to.
 finish_segment() {
@@ -4297,8 +4328,15 @@ is_input_path() {
 # A `-c` text that itself starts a shell, sources or evals can hand that the
 # input: `bash -c bash`, `bash -c 'cat | sh'`.
 input_reader_re='(^|[^A-Za-z0-9_.-])(sh|bash|rbash|dash|ash|ksh|zsh|source|eval|\.)($|[^A-Za-z0-9_.-])'
+input_moved=0     # a program starts such a shell in another folder
+input_allexport=0 # such a shell exports every assignment (`bash -a`)
+c_sourcing=()     # each `-c` text that runs its input in its own shell
+# shellcheck disable=SC2016 # the literal `$` is looked for
+c_sources_re='(^|[^A-Za-z0-9_.-])((source|\.)[[:space:]]+[^;&|]*(/dev/stdin|/dev/fd/|/proc/self/fd/|<\()|eval[[:space:]][^;&|]*[$`])'
 note_input_shell() {
   takes_input=1
+  shell_took=1
+  ((shell_moved)) && input_moved=1
   ((shell_assigned)) && input_assigned=1
   shell_state=''
 }
@@ -4308,17 +4346,23 @@ reset_shell() {
   shell_xargs=0      # xargs does, so the shell's words come from input
   shell_first=''     # this command's first word
   shell_command=0    # the shell has -c, so its first operand is the text it runs
+  shell_took=0       # it takes commands from input
+  shell_moved=0      # `env -C`, `unshare -w` or a launcher stands in front of it
+  shell_unshare=0    # unshare does
+  shell_line=''      # its words
 }
 reset_shell
 for ((idx = 0; idx <= ${#words[@]}; idx++)); do
   if ((idx == ${#words[@]})) || [[ "${kinds[idx]}" == sep ]]; then
     # A shell with no script to run reads its commands from standard input.
     [[ "${shell_state}" == shell ]] && note_input_shell
+    ((shell_took)) && [[ "${shell_line}" =~ ${allexport_shell_re} ]] && input_allexport=1
     reset_shell
     continue
   fi
   [[ "${kinds[idx]}" == target ]] && continue
   word="${words[idx]}"
+  shell_line+="${word} "
   case "${shell_state}" in
   shell)
     case "${word}" in
@@ -4333,6 +4377,7 @@ for ((idx = 0; idx <= ${#words[@]}; idx++)); do
     [-+]*) ;;
     *)
       if is_input_path "${word}" || { ((shell_command)) && [[ "${word}" =~ ${input_reader_re} ]]; }; then
+        ((shell_command)) && [[ "${word}" =~ ${c_sources_re} ]] && c_sourcing+=("${word}")
         note_input_shell
       else
         shell_state=''
@@ -4358,6 +4403,17 @@ for ((idx = 0; idx <= ${#words[@]}; idx++)); do
     if ((${name_assignments[idx]:-0})); then
       shell_assigned=1
       continue
+    fi
+    # The folder change these make is not on the shell's own words.
+    ((${chdir_words[idx]:-0})) && shell_moved=1
+    case "${word##*/}" in
+    unshare) shell_unshare=1 ;;
+    systemd-run | bwrap | nsenter | flatpak-spawn | -execdir | -okdir) shell_moved=1 ;;
+    *) ;;
+    esac
+    if ((shell_unshare)) &&
+      [[ "${word}" =~ ^-[A-Za-z]*[wR] || "${word}" =~ ^--(w|r) ]]; then
+      shell_moved=1
     fi
     [[ -n "${shell_first}" ]] || shell_first="${word##*/}"
     [[ " ${ARGUMENT_ONLY_PROGRAMS[*]} " == *" ${shell_first} "* ]] && continue
@@ -4449,7 +4505,15 @@ read_fed_text() {
     [[ "${fed}" =~ ${text_exports_re} ]] && refuse "${EXPORT_ENV_MSG}"
     [[ "${fed}" =~ ${text_inherited_re} ]] && refuse "${INHERITED_ENV_MSG}"
   fi
+  # `bash -c 'source /dev/stdin; git diff'` runs the text ahead of its own git,
+  # so the two are read as one command.
+  for text in "${c_sourcing[@]+"${c_sourcing[@]}"}"; do
+    text_gated_name "${text}" || continue
+    ((input_allexport)) && text="set -a"$'\n'"${text}"
+    read_alone "${fed}"$'\n'"${text}"
+  done
   text_gated_name "${fed}" || return 0
+  ((input_moved)) && refuse "${DIRECTORY_CHANGE_MSG}"
   # The shell that reads it may stand in the folder the string changed to.
   # Which shell that is is not followed, so where the cd is written is not
   # weighed.
@@ -4462,6 +4526,7 @@ read_fed_text() {
   if ((input_assigned || fed_exports)) || ((export_idx >= 0 && idx > export_reach)); then
     fed="export GATE_ARMED=1"$'\n'"${fed}"
   fi
+  ((input_allexport)) && fed="set -a"$'\n'"${fed}"
   read_alone "${fed}"
 }
 
@@ -4526,8 +4591,18 @@ if ((takes_input)); then
     ((${body_flags[idx]:-0} && ${gated_words[idx]:-0})) || continue
     ((fed_exports)) && refuse "${EXPORT_ENV_MSG}"
     ((fed_inherited)) && refuse "${INHERITED_ENV_MSG}"
-    ((fed_leaves)) && refuse "${DIRECTORY_CHANGE_MSG}"
+    ((fed_leaves || input_moved)) && refuse "${DIRECTORY_CHANGE_MSG}"
   done
+  # `bash -a <<'EOF'`: every assignment of the body is exported.
+  if ((input_allexport)); then
+    body_assigns=0 body_gated=0
+    for ((idx = 0; idx < ${#words[@]}; idx++)); do
+      ((${body_flags[idx]:-0})) || continue
+      ((${name_assignments[idx]:-0})) && body_assigns=1
+      ((${gated_words[idx]:-0})) && body_gated=1
+    done
+    ((body_assigns && body_gated)) && refuse "${EXPORT_ENV_MSG}"
+  fi
   for ((n = 0; n < ${#fed_texts[@]}; n++)); do
     idx=${fed_entries[n]}
     seg_program="${fed_programs[n]}"

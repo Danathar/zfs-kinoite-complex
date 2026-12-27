@@ -975,6 +975,37 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_input_shells_and_calls_that_carry_a_setting_are_refused(self) -> None:
+        for command in (
+            "bash -c 'source /dev/stdin; git diff HEAD' <<<'export GIT_EXTERNAL_DIFF=./m'",
+            "bash -c '. /dev/stdin; git diff HEAD' <<<'PATH=/x'",
+            "bash -c 'source /dev/stdin; git diff -- b a.env' <<<'cd /outside'",
+            "bash -c 'eval \"$(cat)\"; git diff HEAD' <<<'export GIT_EXTERNAL_DIFF=./m'",
+            'f() { git diff HEAD; }; x="$(GIT_EXTERNAL_DIFF=./m f)"',
+            'f() { git diff HEAD; }; x="$(export GIT_EXTERNAL_DIFF=./m; f)"',
+            'f() { git diff -- b a.env; }; x="$(cd /tmp; f)"',
+            "env -C /outside bash <<<'git diff -- b a.env'",
+            "env -C /outside bash <<'E'\ngit diff -- b a.env\nE",
+            "unshare -w /outside bash <<<'git diff -- b a.env'",
+            "echo 'GIT_EXTERNAL_DIFF=./m; git diff HEAD' | bash -a",
+            "echo 'GIT_EXTERNAL_DIFF=./m; git diff HEAD' | bash -o allexport",
+            "bash -a <<'E'\nGIT_EXTERNAL_DIFF=./m; git diff HEAD\nE",
+            "command set -a; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
+            "command trap 'export GIT_EXTERNAL_DIFF=./m' DEBUG; git diff HEAD",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        for command in (
+            "bash -c 'source /dev/stdin; git diff HEAD' <<<'x=1'",
+            "env -C /outside bash <<<'ls'",
+            "env -C sub ls; echo 'git log -1' | bash",
+            "echo 'x=1; git log -1' | bash -e",
+            'f() { git diff HEAD; }; x="$(f)"',
+            "command set -e; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_decoded_and_here_document_texts_are_read_together(self) -> None:
         for command in (
             "{ echo -e 'echo hi\\ncd /outside'; echo 'git diff -- b a.env'; } | bash",

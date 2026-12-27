@@ -902,6 +902,11 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             "f() { local -x GIT_EXTERNAL_DIFF; GIT_EXTERNAL_DIFF=./p; git diff; }; f",
             "f() { git diff HEAD; }; export GIT_EXTERNAL_DIFF=./p; f",
             "f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p; export GIT_EXTERNAL_DIFF; f",
+            # One character between the two mentions of the name.
+            "export GIT_EXTERNAL_DIFF;GIT_EXTERNAL_DIFF=./p; git diff",
+            # The other builtins that export from inside an eval.
+            "GIT_EXTERNAL_DIFF=./p; eval 'typeset -x GIT_EXTERNAL_DIFF'; git diff",
+            "f() { eval 'local -x GIT_EXTERNAL_DIFF'; GIT_EXTERNAL_DIFF=./p; git diff; }; f",
         ):
             with self.subTest(command=command):
                 self.assertRefused(command, "export family")
@@ -919,6 +924,10 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             "set -euo pipefail; git log -1",
             "shopt -s extglob; git log -1",
             "bash -e -c 'x=1; git log -1'",
+            # A longer name that starts with the exported one is another variable.
+            "export FOO; echo FOOBAR; git log -1",
+            # The -a belongs to the command before, not to the shell given the text.
+            "bash build.sh -a; bash -c 'x=1; git log -1'",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)

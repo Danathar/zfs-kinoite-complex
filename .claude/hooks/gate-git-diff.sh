@@ -4076,6 +4076,24 @@ refuse_behind() {
   refuse "blocked: ${seg_program} runs a command this hook covers as a command of its own, so what is written on ${seg_program} for it is held to the same rules: ${1#blocked: } ${UNLISTED_TAIL}"
 }
 
+# Whether word $1, quotes removed, is `*` or `**`, alone or under a folder.
+is_catch_all() {
+  local typed="${1//[\'\"]/}"
+  typed="${typed##*/}"
+  [[ "${typed}" == '*' || "${typed}" == '**' ]]
+}
+
+# Whether command string $1 names a gated command only through catch-all globs
+# (`rm -f ./out/*`). One in command position is kept.
+catch_all_re='^(.*[^;&|()[:space:]][ \t]+)([^ \t;&|()]*/)?\*\*?([ \t;&|()].*)?$'
+only_catch_all() {
+  local rest="$1"
+  while [[ "${rest}" =~ ${catch_all_re} ]]; do
+    rest="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
+  done
+  ! text_gated_name "${rest}"
+}
+
 # What is written on the program for the command it runs, decided when the
 # command ends, because a redirection can follow the word it applies to.
 finish_segment() {
@@ -4085,7 +4103,7 @@ finish_segment() {
   # A trap's action runs later, with whatever has been set by then: `trap 'git
   # diff HEAD' EXIT; export GIT_EXTERNAL_DIFF=./x` runs ./x as the shell ends.
   [[ "${seg_program}" == trap ]] && seg_hit_idx=${#words[@]}
-  [[ "${seg_program}" == trap ]] && ((left_at >= 0)) && refuse_behind "${DIRECTORY_CHANGE_MSG}"
+  [[ "${seg_program}" == trap ]] && ((left_at >= 0 && seg_dir_hit_idx >= 0)) && refuse_behind "${DIRECTORY_CHANGE_MSG}"
   ((left_at >= 0 && seg_dir_hit_idx > left_reach)) && refuse_behind "${DIRECTORY_CHANGE_MSG}"
   ((export_idx >= 0 && seg_hit_idx > export_reach)) && refuse_behind "${EXPORT_ENV_MSG}"
   ((inherited_idx >= 0 && seg_hit_idx > inherited_reach)) && refuse_behind "${INHERITED_ENV_MSG}"
@@ -4103,8 +4121,8 @@ reset_segment() {
   seg_assign=0  # an assignment stands before the name
   seg_hit=0     # a gated command runs behind it
   seg_hit_idx=-1
-  # The first hit that is more than a bare `*` or `./*`. Such a glob matches
-  # every gated name, so `cd /tmp && ls *` is no reason to refuse the cd.
+  # The first hit that is more than a catch-all `*` or `folder/*`. Such a glob
+  # matches every gated name, so `cd /tmp && ls *` is no reason to refuse the cd.
   seg_dir_hit_idx=-1
   seg_git=0    # and that command is git
   seg_writes=0 # a redirection of this command opens a path for writing
@@ -4189,8 +4207,8 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   if gated_name_at "${idx}" || expands_to_gated_name "${raw_words[idx]}" "${globs[idx]:-0}"; then
     seg_hit=1
     ((seg_hit_idx < 0)) && seg_hit_idx=${idx}
-    [[ "${raw_words[idx]}" != '*' && "${raw_words[idx]}" != './*' ]] &&
-      ((seg_dir_hit_idx < 0)) && seg_dir_hit_idx=${idx}
+    is_catch_all "${raw_words[idx]}" ||
+      ((seg_dir_hit_idx >= 0)) || seg_dir_hit_idx=${idx}
     [[ "${word##*/}" == git ]] && seg_git=1
     for expanded in "${expansions[@]+"${expansions[@]}"}"; do
       [[ "${expanded%% *}" == git ]] && seg_git=1
@@ -4240,8 +4258,9 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     "${BASH:-bash}" -O extglob -n -c "${text}" 2>/dev/null || continue
     seg_hit=1
     ((seg_hit_idx < 0)) && seg_hit_idx=${idx}
-    ((seg_dir_hit_idx < 0)) && seg_dir_hit_idx=${idx}
     ((text_git)) && seg_git=1
+    only_catch_all "${text}" ||
+      ((seg_dir_hit_idx >= 0)) || seg_dir_hit_idx=${idx}
     # `bash -a -c TEXT` runs TEXT as `set -a; TEXT` does.
     typed=''
     for ((k = idx - 1; k >= 0; k--)); do
@@ -4275,6 +4294,9 @@ is_input_path() {
   *) return 1 ;;
   esac
 }
+# A `-c` text that itself starts a shell, sources or evals can hand that the
+# input: `bash -c bash`, `bash -c 'cat | sh'`.
+input_reader_re='(^|[^A-Za-z0-9_.-])(sh|bash|rbash|dash|ash|ksh|zsh|source|eval|\.)($|[^A-Za-z0-9_.-])'
 note_input_shell() {
   takes_input=1
   ((shell_assigned)) && input_assigned=1
@@ -4285,6 +4307,7 @@ reset_shell() {
   shell_assigned=0   # an assignment stands in this command
   shell_xargs=0      # xargs does, so the shell's words come from input
   shell_first=''     # this command's first word
+  shell_command=0    # the shell has -c, so its first operand is the text it runs
 }
 reset_shell
 for ((idx = 0; idx <= ${#words[@]}; idx++)); do
@@ -4302,9 +4325,19 @@ for ((idx = 0; idx <= ${#words[@]}; idx++)); do
     --rcfile | --init-file) shell_state=value ;;
     --*) ;;
     -*s*) note_input_shell ;;
-    [-+]*[oO]) shell_state=value ;;
+    [-+]*[oO])
+      [[ "${word}" == -*c* ]] && shell_command=1
+      shell_state=value
+      ;;
+    -*c*) shell_command=1 ;;
     [-+]*) ;;
-    *) if is_input_path "${word}"; then note_input_shell; else shell_state=''; fi ;;
+    *)
+      if is_input_path "${word}" || { ((shell_command)) && [[ "${word}" =~ ${input_reader_re} ]]; }; then
+        note_input_shell
+      else
+        shell_state=''
+      fi
+      ;;
     esac
     ;;
   value) shell_state=shell ;;
@@ -4331,6 +4364,7 @@ for ((idx = 0; idx <= ${#words[@]}; idx++)); do
     case "${word##*/}" in
     sh | bash | rbash | dash | ash | ksh | zsh)
       shell_state=shell
+      shell_command=0
       ((shell_xargs)) && note_input_shell
       ;;
     xargs) shell_xargs=1 ;;

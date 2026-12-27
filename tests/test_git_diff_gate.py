@@ -939,16 +939,41 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             "cd /tmp && rm -f *",
             'cd /tmp && for f in *; do echo "$f"; done',
             'cd /tmp && case "$x" in *) echo hi ;; esac',
+            "cd /tmp && rm -rf ./out/*",
+            "cd /tmp && cp -r /tmp/a/* /tmp/b/",
+            'cd "$(mktemp -d)" && cp /tmp/a/* .',
+            "cd /tmp && ls **",
+            "cd /tmp && sh -c 'rm -f ./out/*'",
+            "trap 'rm -f *' EXIT; cd /tmp",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)
         for command in (
             "cd /tmp && flock l /usr/bin/g?t diff -- b a.env",
             "cd /tmp && flock l * /usr/bin/g?t diff -- b a.env",
+            "cd /tmp && flock l g* diff -- b a.env",
+            "cd /tmp && bash -c '* diff -- b a.env'",
+            "cd /tmp && sh -c '/usr/bin/g?t diff -- b ./*'",
+            "trap '/usr/bin/g?t diff -- b a.env' EXIT; cd /tmp",
             "cd /tmp && bash -c $'g\\x69t diff -- b a.env'",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.run_gate(command).returncode, 2, command)
+
+    def test_a_shell_started_by_a_c_string_reads_the_input(self) -> None:
+        for command in (
+            "bash -c bash <<<'git log --output=x'",
+            "echo 'git log --output=x' | bash -c 'cat | bash'",
+            "echo 'git log --output=x' | sh -ec '. /dev/stdin'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        for command in (
+            "bash -c 'echo hi'",
+            "echo 'git log --output=x' | bash -c 'cat'",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
 
     def test_decoded_and_here_document_texts_are_read_together(self) -> None:
         for command in (

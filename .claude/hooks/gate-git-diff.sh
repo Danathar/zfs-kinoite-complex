@@ -3066,7 +3066,7 @@ body_next=0 # a function's name was just read: the next group is its body
 fn_writes=0 # a function body that closed ran git or a gated prefix
 fn_reads=0  # a function body that closed ran git
 fn_names=() # the name of each function the string defines
-loop_spans=() # "START END" for each loop: the entries of its keyword and its `done`
+loop_spans=() # "START END" for each loop: the entries of its keyword and its `done` or `}`
 closed_start=-1 # the entry that opened the group pop_group ended
 
 push_group() {
@@ -3201,11 +3201,25 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     group_command=1
     body_next=1
     fn_names+=("${words[idx]}")
+  elif [[ "${top_kind}" == for || "${top_kind}" == select ]] && [[ "${raw}" == do || "${raw}" == '{' ]] &&
+    { ((group_command)) || [[ "${words[idx - 1]}" == ')' ]]; }; then
+    # The loop's body opens, after `for ((...))` with no separator too. A
+    # brace body has no `done`, so its `}` ends the loop.
+    if [[ "${raw}" == do ]]; then
+      group_kinds[top]=loop-do
+    else
+      group_kinds[top]=loop-brace
+      push_group '{' "${idx}"
+    fi
+    group_command=1
   elif ((group_command)); then
     case "${raw}" in
     '{') push_group '{' "${idx}" ;;
     '}')
       pop_group '{'
+      if [[ "${closed_kind}" == '{' ]] && ((${#group_kinds[@]})) && [[ "${group_kinds[-1]}" == loop-brace ]]; then
+        pop_group loop-brace && loop_spans+=("${closed_start} ${idx}")
+      fi
       group_command=0
       ;;
     if | while | until) push_group "${raw}" "${idx}" ;;
@@ -3218,7 +3232,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       group_command=0
       ;;
     'done')
-      pop_group 'for select while until' && loop_spans+=("${closed_start} ${idx}")
+      pop_group 'for select while until loop-do loop-brace' && loop_spans+=("${closed_start} ${idx}")
       group_command=0
       ;;
     'esac')
@@ -4301,10 +4315,12 @@ done
 
 # What printf prints for the format $1 and the arguments after it, in
 # `rendered`: escapes decoded and each conversion replaced by its argument, the
-# format used again while arguments are left. A width or precision is dropped.
+# format used again while arguments are left. The argument of `%b` has its
+# escapes decoded too. A width or precision is dropped.
 render_printf() {
   local format rest used
-  local conversion_re='^([^%]*)%(%|[^%A-Za-z]*[A-Za-z])(.*)$'
+  local conversion_re='^([^%]*)%(%|[^%A-Za-z]*[hjlLtz]*[A-Za-z])(.*)$'
+  local argument
   printf -v format '%b' "$1"
   shift
   rendered=''
@@ -4317,7 +4333,9 @@ render_printf() {
       if [[ "${BASH_REMATCH[2]}" == % ]]; then
         rendered+=%
       else
-        rendered+="${1-}"
+        argument="${1-}"
+        [[ "${BASH_REMATCH[2]}" == *b ]] && printf -v argument '%b' "${argument}"
+        rendered+="${argument}"
         (($#)) && shift
         used=1
       fi
@@ -4325,6 +4343,22 @@ render_printf() {
     rendered+="${rest}"
     ((used && $#)) || return 0
   done
+}
+
+# Keeps text $1, supplied at entry `idx`, to be read once every supplied text
+# is known, and notes a setting in it.
+fed_texts=()
+fed_entries=()
+fed_programs=()
+fed_exports=0   # some supplied text exports
+fed_inherited=0 # some supplied text assigns HOME, XDG_CONFIG_HOME or PATH
+note_fed_text() {
+  fed_texts+=("$1")
+  fed_entries+=("${idx}")
+  fed_programs+=("${seg_program}")
+  [[ "$1" =~ ${text_exports_re} ]] && fed_exports=1
+  [[ "$1" =~ ${text_inherited_re} ]] && fed_inherited=1
+  return 0
 }
 
 # Refuses text $1, supplied at entry `idx`, when it is refused as a command.
@@ -4338,8 +4372,12 @@ read_fed_text() {
     [[ "${fed}" =~ ${text_inherited_re} ]] && refuse "${INHERITED_ENV_MSG}"
   fi
   text_gated_name "${fed}" || return 0
-  ((inherited_idx >= 0 && idx > inherited_reach)) && fed="HOME=."$'\n'"${fed}"
-  if ((input_assigned)) || ((export_idx >= 0 && idx > export_reach)); then
+  # One shell can read several of these texts, so a setting in any of them
+  # counts for each: `{ echo 'export NAME=value'; echo 'git diff'; } | bash`.
+  if ((fed_inherited)) || ((inherited_idx >= 0 && idx > inherited_reach)); then
+    fed="HOME=."$'\n'"${fed}"
+  fi
+  if ((input_assigned || fed_exports)) || ((export_idx >= 0 && idx > export_reach)); then
     fed="export GATE_ARMED=1"$'\n'"${fed}"
   fi
   read_alone "${fed}"
@@ -4351,7 +4389,7 @@ if ((takes_input)); then
     if [[ "${kinds[idx]}" == target && "${redirects[idx]}" == *'<<<' ]]; then
       unquote_word "${raw_words[idx]}"
       seg_program='a shell reading a here-string'
-      read_fed_text "${unquoted}"
+      note_fed_text "${unquoted}"
       continue
     fi
     # `X=1 bash <<'EOF'`: the body's commands run under the assignment.
@@ -4371,19 +4409,31 @@ if ((takes_input)); then
       [[ "${fed_words[0]-}" == -- ]] && fed_words=("${fed_words[@]:1}")
       ((${#fed_words[@]})) || continue
       render_printf "${fed_words[@]}"
-      read_fed_text "${rendered}"
+      note_fed_text "${rendered}"
       continue
     fi
     while [[ "${fed_words[0]-}" =~ ^-[neE]+$ ]]; do
       fed_words=("${fed_words[@]:1}")
     done
     rendered="${fed_words[*]-}"
-    read_fed_text "${rendered}"
+    note_fed_text "${rendered}"
     # `echo -e`, and dash's plain echo, decode escapes.
     if [[ "${rendered}" == *\\* ]]; then
       printf -v rendered '%b' "${rendered}"
-      read_fed_text "${rendered}"
+      note_fed_text "${rendered}"
     fi
+  done
+  # A here-document's body reaches the same shell as the text beside it, and
+  # was read without the settings that text makes.
+  for ((idx = 0; idx < ${#words[@]}; idx++)); do
+    ((${body_flags[idx]:-0} && ${gated_words[idx]:-0})) || continue
+    ((fed_exports)) && refuse "${EXPORT_ENV_MSG}"
+    ((fed_inherited)) && refuse "${INHERITED_ENV_MSG}"
+  done
+  for ((n = 0; n < ${#fed_texts[@]}; n++)); do
+    idx=${fed_entries[n]}
+    seg_program="${fed_programs[n]}"
+    read_fed_text "${fed_texts[n]}"
   done
 fi
 

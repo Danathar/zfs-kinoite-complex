@@ -2735,11 +2735,11 @@ unquote_word() {
 check_eval_segment() {
   local at=$(($1 + 1)) text='' armed='' reason k
   [[ "${seg_words[at]:-}" == -- ]] && ((at++))
-  [[ "$2" == '$(' || "$2" == '`' ]] && left=eval
+  [[ "$2" == '$(' || "$2" == '`' ]] && left=eval-unread
   for ((k = at; k < ${#seg_words[@]}; k++)); do
     # shellcheck disable=SC2016 # the literal backtick is looked for
     if word_substitutes "${seg_raws[k]}" || [[ "${seg_raws[k]}" == *'`'* ]]; then
-      left=eval
+      left=eval-unread
     fi
     unquote_word "${seg_raws[k]}"
     text+="${unquoted} "
@@ -2763,9 +2763,20 @@ check_eval_segment() {
     if words_name_gated "${seg_words[@]}"; then
       refuse "${DIRECTORY_CHANGE_MSG}"
     fi
-    left=eval
+    [[ "${left}" == eval-unread ]] || left=eval
   fi
   return 0
+}
+
+# Whether a text may hold a cd, pushd or popd, the only commands the directory
+# state reaches. A text with none is not read a second time: each such reading
+# repeats at every level of nesting below it.
+may_change_directory() {
+  local joined="${1//$'\\\n'/}"
+  # `$'\143d'` spells cd with none of its letters, and `c$""d` splits it.
+  [[ "${joined}" == *'$'[\'\"]* ]] && return 0
+  local bare="${joined//[\'\"\\]/}"
+  [[ "${bare}" == *cd* || "${bare}" == *pushd* || "${bare}" == *popd* ]]
 }
 
 # One simple command, as the quote-removed words between two separators. Once
@@ -2782,6 +2793,9 @@ check_eval_segment() {
 # .env \;` ran git outside any repository, where it printed /tmp/.env or
 # /.env. (`env -C DIR` is read above.)
 left=''
+# The separator that ended the command which first set it, as an index into
+# `words`; -1 while there is none. Read with `setting_reach` below.
+left_at=-1
 # Set when the text of an `eval` arms something a later git or allow-listed
 # command runs under (see `check_eval_segment`).
 eval_armed=''
@@ -2822,7 +2836,12 @@ check_directory_segment() {
     # string around this one has to hear of it: `x="$(cd -- . && ln -s / t)";
     # cd t` follows the new link.
     case "${seg_words[i]:-}" in
-    '' | cd | pushd | popd) ;;
+    cd | pushd | popd)
+      # Text eval builds at run time names no folder. A cd that does leave
+      # replaces that mark, so it reaches fed text and earlier commands.
+      [[ "${left}" == eval-unread ]] && directory_change_leaves "${i}" && left="${seg_words[i]}"
+      ;;
+    '') ;;
     *) dir_changed=1 seg_entry=1 ;;
     esac
     return 0
@@ -2852,6 +2871,16 @@ check_directory_segment() {
   ((moved)) && words_name_gated "${seg_words[@]}" && refuse "${WRAPPER_CHDIR_MSG}"
   ((i < n)) || return 0
   case "${seg_words[i]}" in
+  trap)
+    # The action runs later in this shell, so a cd in it moves commands written
+    # anywhere after: `trap 'cd /tmp' DEBUG; git diff`.
+    for w in "${seg_raws[@]:i+1}"; do
+      unquote_word "${w}"
+      may_change_directory "${unquoted}" || continue
+      [[ "$(gate_alone "${unquoted}" || printf 'gate-dir-left')" == *gate-dir-left* ]] && left=trap
+    done
+    dir_changed=1 seg_entry=1
+    ;;
   cd | pushd | popd)
     directory_change_leaves "${i}" && left="${seg_words[i]}"
     ;;
@@ -2876,6 +2905,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   case "${kinds[idx]}" in
   sep)
     check_directory_segment "${words[idx]}"
+    [[ -n "${left}" && "${left}" != eval-unread ]] && ((left_at < 0)) && left_at=${idx}
     ((seg_entry)) && entry_seps[idx]=1
     ((dir_changed && dir_changed_at < 0)) && dir_changed_at=${idx}
     seg_words=()
@@ -2890,18 +2920,8 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   esac
 done
 check_directory_segment
+[[ -n "${left}" && "${left}" != eval-unread ]] && ((left_at < 0)) && left_at=${#words[@]}
 ((body_changed_at <= ${#command_string})) && dir_changed=1
-
-# Whether a text may hold a cd, pushd or popd, the only commands the directory
-# state reaches. A text with none is not read a second time: each such reading
-# repeats at every level of nesting below it.
-may_change_directory() {
-  local joined="${1//$'\\\n'/}"
-  # `$'\143d'` spells cd with none of its letters, and `c$""d` splits it.
-  [[ "${joined}" == *'$'[\'\"]* ]] && return 0
-  local bare="${joined//[\'\"\\]/}"
-  [[ "${bare}" == *cd* || "${bare}" == *pushd* || "${bare}" == *popd* ]]
-}
 
 # A quoted substitution's body was read alone above, without the directory
 # state of the string around it, and the scan here reads that body as one
@@ -3383,6 +3403,11 @@ setting_reach "${inherited_idx}"
 inherited_reach=${reach}
 ((export_idx >= 0 && gate_idx > export_reach)) && refuse "${EXPORT_ENV_MSG}"
 ((inherited_idx >= 0 && gate_idx > inherited_reach)) && refuse "${INHERITED_ENV_MSG}"
+# A directory change reaches as far back as a setting does: `f() { git diff; };
+# cd /tmp; f`. The scan above has refused what is written after it.
+setting_reach "${left_at}"
+left_reach=${reach}
+((left_at >= 0 && left_reach < left_at && gate_idx > left_reach)) && refuse "${DIRECTORY_CHANGE_MSG}"
 
 # An assignment in front of a call of a function is exported to every command
 # of its body: `f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./x f` runs ./x, and
@@ -4060,6 +4085,8 @@ finish_segment() {
   # A trap's action runs later, with whatever has been set by then: `trap 'git
   # diff HEAD' EXIT; export GIT_EXTERNAL_DIFF=./x` runs ./x as the shell ends.
   [[ "${seg_program}" == trap ]] && seg_hit_idx=${#words[@]}
+  [[ "${seg_program}" == trap ]] && ((left_at >= 0)) && refuse_behind "${DIRECTORY_CHANGE_MSG}"
+  ((left_at >= 0 && seg_hit_idx > left_reach)) && refuse_behind "${DIRECTORY_CHANGE_MSG}"
   ((export_idx >= 0 && seg_hit_idx > export_reach)) && refuse_behind "${EXPORT_ENV_MSG}"
   ((inherited_idx >= 0 && seg_hit_idx > inherited_reach)) && refuse_behind "${INHERITED_ENV_MSG}"
   if ((seg_writes)); then
@@ -4352,7 +4379,11 @@ fed_entries=()
 fed_programs=()
 fed_exports=0   # some supplied text exports
 fed_inherited=0 # some supplied text assigns HOME, XDG_CONFIG_HOME or PATH
+# The same texts in order, as one shell reads them: $2 is what the program
+# writes after its text, a newline for echo and nothing for printf.
+fed_joined=''
 note_fed_text() {
+  fed_joined+="$1${2-}"
   fed_texts+=("$1")
   fed_entries+=("${idx}")
   fed_programs+=("${seg_program}")
@@ -4367,11 +4398,21 @@ read_fed_text() {
   # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
   local fed="$1" UNLISTED_TAIL='A shell in this string (`bash`, `source /dev/stdin`, `eval "$line"`) takes its commands from input, so the text echo, printf or a here-string supplies is read as the command it becomes. Run the command on its own instead, or give the shell a script file.'
   # Text that `source` runs sets variables for the commands after it.
-  if ((sources_input && gate_idx > idx)); then
+  setting_reach "${idx}"
+  if ((sources_input && gate_idx > reach)); then
+    # So does a cd in it move them.
+    if may_change_directory "${fed}" &&
+      [[ "$(gate_alone "${fed}" || printf 'gate-dir-left')" == *gate-dir-left* ]]; then
+      refuse "${DIRECTORY_CHANGE_MSG}"
+    fi
     [[ "${fed}" =~ ${text_exports_re} ]] && refuse "${EXPORT_ENV_MSG}"
     [[ "${fed}" =~ ${text_inherited_re} ]] && refuse "${INHERITED_ENV_MSG}"
   fi
   text_gated_name "${fed}" || return 0
+  # The shell that reads it may stand in the folder the string changed to.
+  # Which shell that is is not followed, so where the cd is written is not
+  # weighed.
+  ((left_at >= 0)) && refuse "${DIRECTORY_CHANGE_MSG}"
   # One shell can read several of these texts, so a setting in any of them
   # counts for each: `{ echo 'export NAME=value'; echo 'git diff'; } | bash`.
   if ((fed_inherited)) || ((inherited_idx >= 0 && idx > inherited_reach)); then
@@ -4389,7 +4430,7 @@ if ((takes_input)); then
     if [[ "${kinds[idx]}" == target && "${redirects[idx]}" == *'<<<' ]]; then
       unquote_word "${raw_words[idx]}"
       seg_program='a shell reading a here-string'
-      note_fed_text "${unquoted}"
+      note_fed_text "${unquoted}" $'\n'
       continue
     fi
     # `X=1 bash <<'EOF'`: the body's commands run under the assignment.
@@ -4412,15 +4453,20 @@ if ((takes_input)); then
       note_fed_text "${rendered}"
       continue
     fi
+    fed_end=$'\n'
     while [[ "${fed_words[0]-}" =~ ^-[neE]+$ ]]; do
+      [[ "${fed_words[0]}" == *n* ]] && fed_end=''
       fed_words=("${fed_words[@]:1}")
     done
     rendered="${fed_words[*]-}"
-    note_fed_text "${rendered}"
+    note_fed_text "${rendered}" "${fed_end}"
     # `echo -e`, and dash's plain echo, decode escapes.
     if [[ "${rendered}" == *\\* ]]; then
       printf -v rendered '%b' "${rendered}"
+      # Read alone only: the joined text holds this echo once already.
+      joined_so_far="${fed_joined}"
       note_fed_text "${rendered}"
+      fed_joined="${joined_so_far}"
     fi
   done
   # A here-document's body reaches the same shell as the text beside it, and
@@ -4435,6 +4481,12 @@ if ((takes_input)); then
     seg_program="${fed_programs[n]}"
     read_fed_text "${fed_texts[n]}"
   done
+  # A cd in one text moves git in the next, and one command can be split
+  # across two: `{ printf 'git log '; echo '--output=x'; } | bash`.
+  if ((${#fed_texts[@]} > 1)); then
+    seg_program='a shell reading several texts'
+    read_fed_text "${fed_joined}"
+  fi
 fi
 
 # The text `open_heredocs` read as plain text, read again with its quotes as

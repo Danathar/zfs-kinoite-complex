@@ -932,6 +932,38 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_a_folder_change_reaches_fed_text_and_earlier_commands(self) -> None:
+        for command in (
+            "{ echo 'cd /tmp'; echo 'git diff -- x .env'; } | bash",
+            "{ printf 'git log '; echo '--output=x'; } | bash",
+            "{ echo -n 'git log '; echo '--output=x'; } | bash",
+            "cd /tmp && bash <<<'git diff -- b a.env'",
+            "{ echo 'cd /tmp'; echo 'git diff -- b a.env'; } | bash",
+            "source /dev/stdin <<<'cd /tmp'; git diff -- b a.env",
+            'f() { git diff -- b a.env; }; cd /tmp; f',
+            "trap 'git diff -- b a.env' EXIT; cd /tmp",
+            "eval \"$x\"; cd /tmp && bash <<<'git diff -- b a.env'",
+            "eval 'cd /tmp'; bash <<<'git diff -- b a.env'",
+            'for i in 1 2; do git diff -- b a.env; cd /tmp; done',
+            "for i in 1 2; do bash -c 'git diff -- b a.env'; cd /tmp; done",
+            "trap 'cd /tmp' DEBUG; git diff -- b a.env",
+            "for i in 1 2; do git log -1; source /dev/stdin <<<'cd /tmp'; done",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        for command in (
+            "trap 'git log -1' EXIT; echo done",
+            'git log -1; cd /tmp',
+            'for i in 1; do git log -1; done; cd /tmp',
+            "trap 'cd tests' EXIT; git log -1",
+            "cd /tmp && bash <<<'echo hi'",
+            "cd tests && bash <<<'git log -1'",
+            "{ echo 'git log -1'; echo 'git status'; } | bash",
+            "source /dev/stdin <<<'cd tests'; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_a_setting_that_reaches_git_later_in_the_string_is_refused(self) -> None:
         # Bash runs a loop's body again, a trap's action later and a function's
         # body when it is called, each with what has been set by then.

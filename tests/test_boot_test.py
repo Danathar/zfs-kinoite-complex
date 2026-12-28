@@ -49,7 +49,7 @@ ALL_PASS = [{"name": name, "status": "pass", "detail": ""} for name, _ in GUEST_
 def passing_session() -> str:
     lines = [f"{MARKER}STATE degraded", f"{MARKER}INFO kernel 7.2.11-200.fc44.x86_64"]
     lines += [f"{MARKER}CHECK {name} pass detail" for name, _ in GUEST_CHECKS]
-    lines += [f"{MARKER}FAILED-UNIT bootloader-update.service", f"{MARKER}DONE"]
+    lines += [f"{MARKER}FAILED-UNIT mcelog.service", f"{MARKER}DONE"]
     return "\n".join(lines) + "\n"
 
 
@@ -415,14 +415,11 @@ class MainTests(unittest.TestCase):
         _, _, summary, _ = self.run_main([session])
         self.assertTrue(summary.startswith("earlier step\n## Boot test\n"))
         self.assertIn("| `zfs version` | `zfs-2.4.4-1` |", summary)
-        self.assertIn("Failed units expected in this VM: `bootloader-update.service` (", summary)
+        self.assertIn("Failed units expected in this VM: `mcelog.service` (", summary)
         self.assertNotIn("bcvk output (tail)", summary)
 
     def test_only_expected_units_failing_says_so_and_warns_nothing(self) -> None:
-        session = passing_session().replace(
-            f"{MARKER}DONE", f"{MARKER}FAILED-UNIT mcelog.service\n{MARKER}DONE"
-        )
-        _, _, summary, error = self.run_main([session])
+        _, _, summary, error = self.run_main([passing_session()])
         self.assertIsNone(error)
         self.assertIn("| systemd state | `degraded` (expected units only) |", summary)
         self.assertIn("`mcelog.service` (", summary)
@@ -438,9 +435,21 @@ class MainTests(unittest.TestCase):
         self.assertTrue(result["passed"])
         self.assertIn("| systemd state | `degraded` (unexpected units failed) |", summary)
         self.assertIn("**Unexpected failed units (not judged):** `zfs-import-cache.service`", summary)
-        self.assertIn("Failed units expected in this VM: `bootloader-update.service`", summary)
+        self.assertIn("Failed units expected in this VM: `mcelog.service`", summary)
         self.assertIn(
             "::warning title=Boot test::Unexpected failed units: zfs-import-cache.service",
+            self.stdout.getvalue(),
+        )
+
+    def test_a_failed_bootloader_update_is_unexpected(self) -> None:
+        # bcvk masks this unit in every ephemeral boot, so a failure is news.
+        session = passing_session().replace(
+            f"{MARKER}DONE", f"{MARKER}FAILED-UNIT bootloader-update.service\n{MARKER}DONE"
+        )
+        _, _, summary, _ = self.run_main([session])
+        self.assertIn("**Unexpected failed units (not judged):** `bootloader-update.service`", summary)
+        self.assertIn(
+            "::warning title=Boot test::Unexpected failed units: bootloader-update.service",
             self.stdout.getvalue(),
         )
 
@@ -450,11 +459,11 @@ class MainTests(unittest.TestCase):
         session = passing_session().replace("STATE degraded", "STATE timeout")
         _, _, summary, _ = self.run_main([session])
         self.assertIn("| systemd state | `timeout` |", summary)
-        self.assertIn("Failed units expected in this VM: `bootloader-update.service`", summary)
+        self.assertIn("Failed units expected in this VM: `mcelog.service`", summary)
 
     def test_a_running_system_gets_no_label(self) -> None:
         session = passing_session().replace("STATE degraded", "STATE running").replace(
-            f"{MARKER}FAILED-UNIT bootloader-update.service\n", ""
+            f"{MARKER}FAILED-UNIT mcelog.service\n", ""
         )
         _, _, summary, _ = self.run_main([session])
         self.assertIn("| systemd state | `running` |", summary)

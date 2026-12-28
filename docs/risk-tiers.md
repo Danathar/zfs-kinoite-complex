@@ -159,7 +159,9 @@ Nothing here reaches CI or the image: `README.md` badges, `LICENSE`,
 
 Worth knowing because `build.yml` and `build-pr.yml` both set
 `paths-ignore` for `**/*.md` and `docs/**`, so a documentation-only change
-**starts no build at all**. That is a useful property when merging a batch — see
+**starts no build at all**. `build.yml` also ignores tests, agent settings and
+the other paths its `paths-ignore` lists, so merging a change to only those
+publishes nothing, though its pull request still builds an image. That is a useful property when merging a batch — see
 [`quality.md`](./quality.md) on why back-to-back merges turn the build badge
 red.
 

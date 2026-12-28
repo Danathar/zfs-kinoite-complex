@@ -61,8 +61,9 @@ Every file in `.github/workflows/` has an entry here.
 ### `build.yml` — "Build And Promote Main Image"
 
 - **Means:** the production path. The only workflow that signs and moves
-  `:latest`. Runs on a push to `main` that changes more than documentation,
-  daily on a schedule, and on manual dispatch.
+  `:latest`. Runs on a push to `main` that changes a path outside its
+  `paths-ignore` list (documentation, tests, agent settings), daily on a
+  schedule, and on manual dispatch.
 - **First:** run `gh run list --workflow build.yml --limit 10 --json createdAt,conclusion,event`
   and check it is `failure`, not `cancelled`. Then find the failing step.
   Then check the published digest yourself; a red run does not prove

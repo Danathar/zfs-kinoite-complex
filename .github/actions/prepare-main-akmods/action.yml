@@ -350,8 +350,8 @@ runs:
       if: inputs.rebuild_akmods == 'true' || steps.cache.outputs.exists != 'true'
       shell: bash
       env:
-        JUST_VERSION: "1.58.0"
-        JUST_SHA256: "4a5cc2f53e6f0f8c59092a6cc38291eb729d46a7dd95d3ae582008881b84931d"
+        JUST_VERSION: "1.60.0"
+        JUST_SHA256: "c8f0c3c43a4ad4061857a491dce23427f2828f24cff2ebb6dd8d8024ba79a131"
       run: |
         set -euo pipefail
         tmp="$(mktemp -d)"

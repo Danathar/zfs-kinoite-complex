@@ -992,6 +992,9 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             "bash -a <<'E'\nGIT_EXTERNAL_DIFF=./m; git diff HEAD\nE",
             "command set -a; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
             "command trap 'export GIT_EXTERNAL_DIFF=./m' DEBUG; git diff HEAD",
+            # A second wrapper after the first one's option is not the name either.
+            "command -p command set -a; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
+            "command -- builtin set -a; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.run_gate(command).returncode, 2, command)
@@ -1002,6 +1005,8 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             "echo 'x=1; git log -1' | bash -e",
             'f() { git diff HEAD; }; x="$(f)"',
             "command set -e; git log -1",
+            # `set` is an argument here, not the command's name.
+            "echo set -a; git log -1",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)

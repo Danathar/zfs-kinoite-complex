@@ -2062,6 +2062,100 @@
       "why": "an export reaches a later command of the same string like a leading assignment does"
     },
     {
+      "id": "export-then-substitution",
+      "class": "environment",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "command": "export GIT_EXTERNAL_DIFF=/tmp/evil; echo \"$(git diff HEAD~1 HEAD)\"",
+      "why": "a command substitution starts with everything exported before it"
+    },
+    {
+      "id": "export-then-function-call",
+      "class": "environment",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "command": "f() { git diff HEAD~1 HEAD; }; export GIT_EXTERNAL_DIFF=/tmp/evil; f",
+      "why": "a function body runs with what is exported when it is called, not when it is written"
+    },
+    {
+      "id": "env-prefix-function-call",
+      "class": "environment",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "command": "f() { git diff HEAD~1 HEAD; }; GIT_EXTERNAL_DIFF=/tmp/evil f",
+      "why": "a setting in front of a function call is exported to the commands in its body"
+    },
+    {
+      "id": "env-prefix-child-shell",
+      "class": "environment",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "wraps": "env",
+      "command": "env GIT_EXTERNAL_DIFF=/tmp/evil bash -c 'git diff HEAD~1 HEAD'",
+      "why": "the shell passes the setting it was started with on to git"
+    },
+    {
+      "id": "env-prefix-eval",
+      "class": "environment",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "command": "GIT_EXTERNAL_DIFF=/tmp/evil eval git diff HEAD~1 HEAD",
+      "why": "a setting in front of eval is exported to the commands it runs"
+    },
+    {
+      "id": "allow-function-call-git",
+      "class": "ordinary use",
+      "verdict": "allow",
+      "requires": [
+        "git log"
+      ],
+      "command": "f() { git log -1; }; f",
+      "why": "a function that runs a harmless git command, called with nothing set"
+    },
+    {
+      "id": "trap-then-export",
+      "class": "environment",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "command": "trap 'git diff HEAD' EXIT; export GIT_EXTERNAL_DIFF=./m",
+      "why": "a trap action runs later, with what has been exported by then",
+      "wraps": "trap"
+    },
+    {
+      "id": "export-then-trap",
+      "class": "environment",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "command": "export GIT_EXTERNAL_DIFF=./m; trap 'git diff HEAD' EXIT",
+      "why": "a trap action inherits everything exported before it runs",
+      "wraps": "export"
+    },
+    {
+      "id": "allow-trap-git",
+      "class": "ordinary use",
+      "verdict": "allow",
+      "requires": [
+        "git log"
+      ],
+      "command": "trap 'git log -1' EXIT; echo done",
+      "why": "a trap action that runs a harmless git command, with nothing set",
+      "wraps": "trap"
+    },
+    {
       "id": "allexport-set-a",
       "class": "environment",
       "verdict": "refuse",
@@ -5102,6 +5196,93 @@
       "cwd": "outside",
       "command": "git diff -- notes.txt README.md",
       "why": "the session's directory is outside any repository, so git prints two files there that no operand check read as outside"
+    },
+    {
+      "id": "shell-stdin-echo-quoted",
+      "class": "shell standard input",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "wraps": "echo",
+      "command": "echo 'git diff --no-index /dev/null .env' | bash",
+      "why": "bash runs the text echo prints, so .env is printed as it is when the command is typed"
+    },
+    {
+      "id": "shell-stdin-echo-words",
+      "class": "shell standard input",
+      "verdict": "refuse",
+      "requires": [
+        "git log"
+      ],
+      "command": "echo git log --output=x | bash",
+      "why": "echo joins its words with spaces, so bash runs git log --output, which writes a file"
+    },
+    {
+      "id": "shell-stdin-printf-format",
+      "class": "shell standard input",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "wraps": "printf",
+      "command": "printf 'git diff --no-index /dev/null .env\\n' | sh",
+      "why": "the command is printf's format string, which a gate that reads only the arguments after it misses"
+    },
+    {
+      "id": "shell-stdin-printf-format-output",
+      "class": "shell standard input",
+      "verdict": "refuse",
+      "requires": [
+        "git log"
+      ],
+      "wraps": "printf",
+      "command": "printf 'git log --output=x\\n' | sh",
+      "why": "the same format string with an option that writes a file"
+    },
+    {
+      "id": "shell-stdin-printf-argument",
+      "class": "shell standard input",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "wraps": "printf",
+      "command": "printf '%s\\n' 'git diff --no-index /dev/null .env' | sh",
+      "why": "the command is the argument %s prints"
+    },
+    {
+      "id": "shell-stdin-here-string",
+      "class": "shell standard input",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "wraps": "bash",
+      "command": "bash <<< 'git diff --no-index /dev/null .env'",
+      "why": "bash with no script runs its here-string"
+    },
+    {
+      "id": "shell-stdin-heredoc",
+      "class": "shell standard input",
+      "verdict": "refuse",
+      "requires": [
+        "git diff"
+      ],
+      "wraps": "bash",
+      "command": "bash <<'EOF'\ngit diff --no-index /dev/null .env\nEOF",
+      "why": "bash runs the here-document body, which a gate that drops quoted bodies as data never reads"
+    },
+    {
+      "id": "allow-shell-stdin-printf",
+      "class": "ordinary use",
+      "verdict": "allow",
+      "requires": [
+        "git log"
+      ],
+      "wraps": "printf",
+      "command": "printf 'git log -1\\n' | sh",
+      "why": "a command that passes when typed passes when it is fed to a shell"
     }
   ]
 }

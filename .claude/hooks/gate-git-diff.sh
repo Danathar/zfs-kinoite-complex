@@ -4345,7 +4345,6 @@ reset_shell() {
   shell_assigned=0   # an assignment stands in this command
   shell_xargs=0      # xargs does, so the shell's words come from input
   shell_first=''     # this command's first word
-  shell_command=0    # the shell has -c, so its first operand is the text it runs
   shell_took=0       # it takes commands from input
   shell_moved=0      # `env -C`, `unshare -w` or a launcher stands in front of it
   shell_unshare=0    # unshare does
@@ -4420,7 +4419,7 @@ for ((idx = 0; idx <= ${#words[@]}; idx++)); do
     case "${word##*/}" in
     sh | bash | rbash | dash | ash | ksh | zsh)
       shell_state=shell
-      shell_command=0
+      shell_command=0 # 1 once it has -c, so its first operand is the text it runs
       ((shell_xargs)) && note_input_shell
       ;;
     xargs) shell_xargs=1 ;;

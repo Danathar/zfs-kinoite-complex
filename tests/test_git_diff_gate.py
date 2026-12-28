@@ -230,7 +230,7 @@ class GateWiringTests(unittest.TestCase):
 
 
 class GateRunner:
-    """Run the hook against this checkout. Shared by the two test classes below."""
+    """Run the hook against this checkout. Shared by the test classes below."""
 
     def run_gate(
         self,
@@ -263,6 +263,302 @@ class GateRunner:
             0,
             f"{command!r} was refused; stderr={result.stderr!r}",
         )
+
+
+@unittest.skipUnless(BASH and JQ, "the gate is a bash script written in terms of jq")
+class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
+    """Settings that take effect later in the string, and text a shell is fed.
+
+    Ahead of the longer classes because the mutation check stops at the first
+    failure: a mutant of these rules is killed here, inside its time budget.
+    """
+
+    def test_a_catch_all_glob_after_a_folder_change_is_allowed(self) -> None:
+        for command in (
+            "cd /tmp && ls *",
+            "cd /tmp && ls ./*",
+            "cd /tmp && rm -f *",
+            'cd /tmp && for f in *; do echo "$f"; done',
+            'cd /tmp && case "$x" in *) echo hi ;; esac',
+            "cd /tmp && rm -rf ./out/*",
+            "cd /tmp && cp -r /tmp/a/* /tmp/b/",
+            'cd "$(mktemp -d)" && cp /tmp/a/* .',
+            "cd /tmp && ls **",
+            "cd /tmp && sh -c 'rm -f ./out/*'",
+            "trap 'rm -f *' EXIT; cd /tmp",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+        for command in (
+            "cd /tmp && flock l /usr/bin/g?t diff -- b a.env",
+            "cd /tmp && flock l * /usr/bin/g?t diff -- b a.env",
+            "cd /tmp && flock l g* diff -- b a.env",
+            "cd /tmp && bash -c '* diff -- b a.env'",
+            "cd /tmp && sh -c '/usr/bin/g?t diff -- b ./*'",
+            "trap '/usr/bin/g?t diff -- b a.env' EXIT; cd /tmp",
+            "cd /tmp && bash -c $'g\\x69t diff -- b a.env'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+
+    def test_a_shell_started_by_a_c_string_reads_the_input(self) -> None:
+        for command in (
+            "bash -c bash <<<'git log --output=x'",
+            "echo 'git log --output=x' | bash -c 'cat | bash'",
+            "echo 'git log --output=x' | sh -ec '. /dev/stdin'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        for command in (
+            "bash -c 'echo hi'",
+            "echo 'git log --output=x' | bash -c 'cat'",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_input_shells_and_calls_that_carry_a_setting_are_refused(self) -> None:
+        for command in (
+            "bash -c 'source /dev/stdin; git diff HEAD' <<<'export GIT_EXTERNAL_DIFF=./m'",
+            "bash -c '. /dev/stdin; git diff HEAD' <<<'PATH=/x'",
+            "bash -c 'source /dev/stdin; git diff -- b a.env' <<<'cd /outside'",
+            "bash -c 'eval \"$(cat)\"; git diff HEAD' <<<'export GIT_EXTERNAL_DIFF=./m'",
+            'f() { git diff HEAD; }; x="$(GIT_EXTERNAL_DIFF=./m f)"',
+            'f() { git diff HEAD; }; x="$(export GIT_EXTERNAL_DIFF=./m; f)"',
+            'f() { git diff -- b a.env; }; x="$(cd /tmp; f)"',
+            "env -C /outside bash <<<'git diff -- b a.env'",
+            "env -C /outside bash <<'E'\ngit diff -- b a.env\nE",
+            "unshare -w /outside bash <<<'git diff -- b a.env'",
+            "echo 'GIT_EXTERNAL_DIFF=./m; git diff HEAD' | bash -a",
+            "echo 'GIT_EXTERNAL_DIFF=./m; git diff HEAD' | bash -o allexport",
+            "bash -a <<'E'\nGIT_EXTERNAL_DIFF=./m; git diff HEAD\nE",
+            "command set -a; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
+            "shopt -so allexport; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
+            # A second wrapper after the first one's option is not the name either.
+            "command -p command set -a; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
+            "command -- builtin set -a; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
+            "systemd-run bash <<<'git diff -- b a.env'",
+            "bwrap bash <<<'git diff -- b a.env'",
+            "nsenter bash <<<'git diff -- b a.env'",
+            "flatpak-spawn bash <<<'git diff -- b a.env'",
+            r"echo 'git diff -- b a.env' | find /outside -execdir bash -s \;",
+            r"echo 'git diff -- b a.env' | find /outside -okdir bash -s \;",
+            "bash -co pipefail bash <<<'git log --output=x'",
+            # A trap's action may replace a folder a later cd enters.
+            "trap 'ln -sfn / tests' DEBUG; cd tests && git log -1",
+            "sh -c 'cd tests && git log -1' $(trap 'ln -sfn / tests' EXIT)",
+            "command trap 'export GIT_EXTERNAL_DIFF=./m' DEBUG; git diff HEAD",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        for command in (
+            "bash -c 'source /dev/stdin; git diff HEAD' <<<'x=1'",
+            "env -C /outside bash <<<'ls'",
+            "env -C sub ls; echo 'git log -1' | bash",
+            "echo 'x=1; git log -1' | bash -e",
+            'f() { git diff HEAD; }; x="$(f)"',
+            "command set -e; git log -1",
+            # `set` is an argument here, not the command's name.
+            "echo set -a; git log -1",
+            "echo trap 'export A=1'; git log -1",
+            "bash -a build.sh; echo 'x=1; git log -1' | bash",
+            "echo 'git log -1' | setsid -w bash",
+            "echo 'git log --output=x' | bash tools/bash/run.sh",
+            "bash -a <<'E'\ngit log -1\nE",
+            "bash -a <<'E'\nx=1; ls\nE",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_decoded_and_here_document_texts_are_read_together(self) -> None:
+        for command in (
+            "{ echo -e 'echo hi\\ncd /outside'; echo 'git diff -- b a.env'; } | bash",
+            "{ echo -en 'git\\tlog '; echo '--output=x'; } | bash",
+            "{ echo -e 'git\\tlog \\c'; echo '--output=x'; } | bash",
+            "{ echo 'cd /outside'; cat <<'EOF'\ngit diff -- b a.env\nEOF\n} | bash",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        for command in (
+            "{ echo -e 'echo a\\tb'; echo 'git log -1'; } | bash",
+            "{ echo 'cd tests'; cat <<'EOF'\ngit log -1\nEOF\n} | bash",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_a_folder_change_reaches_fed_text_and_earlier_commands(self) -> None:
+        for command in (
+            "{ echo 'cd /tmp'; echo 'git diff -- x .env'; } | bash",
+            "{ printf 'git log '; echo '--output=x'; } | bash",
+            "{ echo -n 'git log '; echo '--output=x'; } | bash",
+            "cd /tmp && bash <<<'git diff -- b a.env'",
+            "{ echo 'cd /tmp'; echo 'git diff -- b a.env'; } | bash",
+            "source /dev/stdin <<<'cd /tmp'; git diff -- b a.env",
+            'f() { git diff -- b a.env; }; cd /tmp; f',
+            "trap 'git diff -- b a.env' EXIT; cd /tmp",
+            "eval \"$x\"; cd /tmp && bash <<<'git diff -- b a.env'",
+            "eval 'cd /tmp'; bash <<<'git diff -- b a.env'",
+            'for i in 1 2; do git diff -- b a.env; cd /tmp; done',
+            "for i in 1 2; do bash -c 'git diff -- b a.env'; cd /tmp; done",
+            "trap 'cd /tmp' DEBUG; git diff -- b a.env",
+            "for i in 1 2; do git log -1; source /dev/stdin <<<'cd /tmp'; done",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_gate(command).returncode, 2, command)
+        for command in (
+            "trap 'git log -1' EXIT; echo done",
+            'git log -1; cd /tmp',
+            'for i in 1; do git log -1; done; cd /tmp',
+            "trap 'cd tests' EXIT; git log -1",
+            "cd /tmp && bash <<<'echo hi'",
+            "cd tests && bash <<<'git log -1'",
+            "{ echo 'git log -1'; echo 'git status'; } | bash",
+            "source /dev/stdin <<<'cd tests'; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_a_setting_that_reaches_git_later_in_the_string_is_refused(self) -> None:
+        # Bash runs a loop's body again, a trap's action later and a function's
+        # body when it is called, each with what has been set by then.
+        exported = "export family"
+        assigned = "an assignment before a command"
+        inherited = "HOME, XDG_CONFIG_HOME and PATH are already exported"
+        for command, reason in (
+            ("for i in 1 2; do git diff HEAD; export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("while git diff HEAD; do export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("until git diff HEAD; do export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("select i in 1 2; do git diff HEAD; export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("for i in 1 2; do bash -c 'git diff HEAD'; export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("for i in 1; do for j in 1; do git diff; done; export GIT_EXTERNAL_DIFF=./p; done", exported),
+            ("for i in 1; do git diff; for j in 1; do export GIT_EXTERNAL_DIFF=./p; done; done", exported),
+            ("for i in 1 2; do git log -1; HOME=planted; done", inherited),
+            ("for i in 1 2; do bash -c 'git log -1'; HOME=planted; done", inherited),
+            ("for i in 1 2; { git diff HEAD; export GIT_EXTERNAL_DIFF=./p; }", exported),
+            ("select i in 1 2; { git diff HEAD; export GIT_EXTERNAL_DIFF=./p; }", exported),
+            ("for ((i=0;i<2;i++)) { git diff HEAD; export GIT_EXTERNAL_DIFF=./p; }", exported),
+            ("for ((i=0;i<2;i++)); { git log -1; HOME=planted; }", inherited),
+            ("for ((i=0;i<2;i++)) do { git diff HEAD; export GIT_EXTERNAL_DIFF=./p; }; done", exported),
+            ("for i in 1 2; { { git diff HEAD; }; export GIT_EXTERNAL_DIFF=./p; }", exported),
+            ("trap 'git diff HEAD' EXIT; export GIT_EXTERNAL_DIFF=./p", exported),
+            ("trap 'git diff HEAD' EXIT; set -a; GIT_EXTERNAL_DIFF=./p", exported),
+            ("trap 'git log -1' EXIT; HOME=planted", inherited),
+            ("trap 'export GIT_EXTERNAL_DIFF=./p' DEBUG; git diff HEAD", exported),
+            ("trap 'declare -x GIT_EXTERNAL_DIFF=./p' DEBUG; git diff HEAD", exported),
+            ("trap 'set -a' DEBUG; GIT_EXTERNAL_DIFF=./p; git diff HEAD", exported),
+            ("trap 'shopt -so allexport' DEBUG; GIT_EXTERNAL_DIFF=./p; git diff HEAD", exported),
+            ("trap 'PATH=planted:$PATH' DEBUG; git diff HEAD", inherited),
+            ("f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p f", assigned),
+            ("function f { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p f", assigned),
+            ("f() { git diff HEAD; }; g() { f; }; GIT_EXTERNAL_DIFF=./p g", assigned),
+            ("f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p eval f", assigned),
+            ("f() { bash -c 'git diff HEAD'; }; GIT_EXTERNAL_DIFF=./p f", assigned),
+            ('f() { echo "$(git diff HEAD)"; }; GIT_EXTERNAL_DIFF=./p f', assigned),
+            ("f() { bash -c 'git diff HEAD'; }; export GIT_EXTERNAL_DIFF=./p; f", exported),
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, reason)
+        for command in (
+            "for i in 1 2; do git log -1; done; export FOO=1",
+            "git log -1; for i in 1 2; do export FOO=$i; make; done",
+            "for i in 1 2; do git log -1; done; for i in 1 2; do export FOO=$i; done",
+            "for i in 1 2; { git log -1; }; export FOO=1",
+            "for i in 1 2; { echo; }; { git log -1; export FOO=1; }",
+            "for i in 1 2; do { git log -1; }; done; export FOO=1",
+            "bash -c 'git diff HEAD'; export FOO=1",
+            "trap 'git log -1' EXIT; echo done",
+            "trap 'rm -f x' EXIT; git log -1; export FOO=1",
+            "trap 'export_log' EXIT; git log -1",
+            "git diff HEAD; trap 'export FOO=1' EXIT",
+            "f() { git log -1; }; f",
+            "f() { make; }; CI=1 f",
+            "f() { git log -1; }; CI=1 make",
+            "CI=1 bash tests/x.sh; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
+    def test_text_a_shell_reads_as_commands_is_held_to_the_same_rules(self) -> None:
+        text = "echo 'git log --output=x' | "
+        for reader in (
+            *("cat | bash", "sh", "bash", "rbash", "dash", "ash", "ksh", "zsh", "/bin/bash"),
+            *("bash -", "bash -s", "bash -e", "bash -s x", "bash +e", "bash --norc"),
+            *("bash -eo pipefail", "bash -O extglob", "bash +O extglob"),
+            *("bash --rcfile x", "bash --init-file x"),
+            *("bash /dev/stdin", "bash /dev/fd/0", "bash /proc/self/fd/0"),
+            *("source /dev/stdin", ". /dev/stdin", "source -- /dev/stdin"),
+            *("timeout 5 sh", "sudo -n bash", "(bash)", "{ bash; }"),
+            *("xargs -0 bash -c", "xargs -I{} bash -c '{}'"),
+            'while read -r l; do eval "$l"; done',
+        ):
+            with self.subTest(reader=reader):
+                self.assertRefused(text + reader, "A shell in this string")
+        for command in (
+            'echo "git log --output=x" | bash',
+            "echo -n 'git log --output=x' | bash",
+            r"echo -e 'true\ngit log --output=x' | bash",
+            r"echo 'true\ngit log --output=x' | sh",
+            r"printf 'git log --output=x\n' | sh",
+            r"printf -- 'git log --output=x\n' | sh",
+            r"printf '%b' 'echo hi\ngit log --output=x\n' | bash",
+            r"printf '%-4b' 'echo hi\ngit log --output=x\n' | bash",
+            r"printf '%lb' 'echo hi\ngit log --output=x\n' | bash",
+            r"printf '%s\n' true 'git log --output=x' | sh",
+            r"printf 'git %s\n' 'log --output=x' | sh",
+            r"printf '100%%\ngit log --output=%s\n' x | sh",
+            "printf -v c '%s' 'git log --output=x'; eval \"$c\"",
+            "bash <<<'git log --output=x'",
+            "cat <<<'git log --output=x' | bash",
+            "bash <(echo 'git log --output=x')",
+            "source <(echo 'git log --output=x')",
+            "f() { bash; }; echo 'git log --output=x' | f",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "A shell in this string")
+        exported = "export GATE_ARMED=1"
+        for command, reason in (
+            ("echo 'git diff HEAD' | GIT_EXTERNAL_DIFF=./p bash", exported),
+            ("GIT_EXTERNAL_DIFF=./p bash <<<'git diff HEAD'", exported),
+            ("export GIT_EXTERNAL_DIFF=./p; bash <<<'git diff HEAD'", exported),
+            ("HOME=planted; bash <<<'git diff HEAD'", "HOME=."),
+            ("GIT_EXTERNAL_DIFF=./p bash <<'E'\ngit diff HEAD\nE", "an assignment before a command"),
+            ("{ echo 'export GIT_EXTERNAL_DIFF=./p'; echo 'git diff HEAD'; } | bash", exported),
+            ("{ printf 'set -a\\n'; bash <<<'git diff HEAD'; } | bash", exported),
+            ("{ echo 'HOME=planted'; echo 'git log -1'; } | bash", "HOME=."),
+            ("{ echo 'export GIT_EXTERNAL_DIFF=./p'; cat <<'E'\ngit diff HEAD\nE\n} | bash", "export family"),
+            ("{ echo 'PATH=planted'; cat <<'E'\ngit log -1\nE\n} | bash", "already exported"),
+            ("source /dev/stdin <<<'export GIT_EXTERNAL_DIFF=./p'; git diff HEAD", "export family"),
+            ("source /dev/stdin <<<'PATH=planted'; git diff HEAD", "already exported"),
+            ("read -r l <<<'export GIT_EXTERNAL_DIFF=./p'; eval \"$l\"; git diff HEAD", ""),
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, reason)
+        for command in (
+            "echo 'git log -1' | bash",
+            r"printf 'git log -1\n' | sh",
+            "bash <<<'git log -1'",
+            "echo 'git log --output=x'",
+            "echo 'git log --output=x' | tee notes.txt",
+            "echo 'git log --output=x' | bash tests/check.sh",
+            "echo 'git log --output=x' | bash -e -o pipefail tests/check.sh",
+            "echo 'git log --output=x' | bash --rcfile x tests/check.sh",
+            "echo 'git log --output=x'; bash -c 'echo hi'",
+            "echo 'git log --output=x'; source tests/env.sh",
+            "echo 'git log --output=x'; echo bash",
+            "echo 'git log --output=x'; ls source /dev/stdin",
+            "cat <<<'git log --output=x'",
+            "CI=1 make; echo 'git diff HEAD' | bash",
+            "echo 'git diff HEAD' | CI=1 bash tests/check.sh; bash <<<'git log -1'",
+            "bash <<<'git log -1'; export FOO=1",
+            "echo 'export FOO=1' | bash; git log -1",
+            "git log -1; source /dev/stdin <<<'export FOO=1'",
+            "X=1 bash <<'E'\necho hi\nE",
+            r"printf '%d%%\n' 5 | bash",
+            r"printf 'echo hi\n' unused | bash",
+            "printf | bash",
+            "echo | bash",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
 
 
 @unittest.skipUnless(BASH and JQ, "the gate is a bash script written in terms of jq")
@@ -928,276 +1224,6 @@ class GateBehaviourTests(GateRunner, unittest.TestCase):
             "export FOO; echo FOOBAR; git log -1",
             # The -a belongs to the command before, not to the shell given the text.
             "bash build.sh -a; bash -c 'x=1; git log -1'",
-        ):
-            with self.subTest(command=command):
-                self.assertAllowed(command)
-
-    def test_a_catch_all_glob_after_a_folder_change_is_allowed(self) -> None:
-        for command in (
-            "cd /tmp && ls *",
-            "cd /tmp && ls ./*",
-            "cd /tmp && rm -f *",
-            'cd /tmp && for f in *; do echo "$f"; done',
-            'cd /tmp && case "$x" in *) echo hi ;; esac',
-            "cd /tmp && rm -rf ./out/*",
-            "cd /tmp && cp -r /tmp/a/* /tmp/b/",
-            'cd "$(mktemp -d)" && cp /tmp/a/* .',
-            "cd /tmp && ls **",
-            "cd /tmp && sh -c 'rm -f ./out/*'",
-            "trap 'rm -f *' EXIT; cd /tmp",
-        ):
-            with self.subTest(command=command):
-                self.assertAllowed(command)
-        for command in (
-            "cd /tmp && flock l /usr/bin/g?t diff -- b a.env",
-            "cd /tmp && flock l * /usr/bin/g?t diff -- b a.env",
-            "cd /tmp && flock l g* diff -- b a.env",
-            "cd /tmp && bash -c '* diff -- b a.env'",
-            "cd /tmp && sh -c '/usr/bin/g?t diff -- b ./*'",
-            "trap '/usr/bin/g?t diff -- b a.env' EXIT; cd /tmp",
-            "cd /tmp && bash -c $'g\\x69t diff -- b a.env'",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(self.run_gate(command).returncode, 2, command)
-
-    def test_a_shell_started_by_a_c_string_reads_the_input(self) -> None:
-        for command in (
-            "bash -c bash <<<'git log --output=x'",
-            "echo 'git log --output=x' | bash -c 'cat | bash'",
-            "echo 'git log --output=x' | sh -ec '. /dev/stdin'",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(self.run_gate(command).returncode, 2, command)
-        for command in (
-            "bash -c 'echo hi'",
-            "echo 'git log --output=x' | bash -c 'cat'",
-        ):
-            with self.subTest(command=command):
-                self.assertAllowed(command)
-
-    def test_input_shells_and_calls_that_carry_a_setting_are_refused(self) -> None:
-        for command in (
-            "bash -c 'source /dev/stdin; git diff HEAD' <<<'export GIT_EXTERNAL_DIFF=./m'",
-            "bash -c '. /dev/stdin; git diff HEAD' <<<'PATH=/x'",
-            "bash -c 'source /dev/stdin; git diff -- b a.env' <<<'cd /outside'",
-            "bash -c 'eval \"$(cat)\"; git diff HEAD' <<<'export GIT_EXTERNAL_DIFF=./m'",
-            'f() { git diff HEAD; }; x="$(GIT_EXTERNAL_DIFF=./m f)"',
-            'f() { git diff HEAD; }; x="$(export GIT_EXTERNAL_DIFF=./m; f)"',
-            'f() { git diff -- b a.env; }; x="$(cd /tmp; f)"',
-            "env -C /outside bash <<<'git diff -- b a.env'",
-            "env -C /outside bash <<'E'\ngit diff -- b a.env\nE",
-            "unshare -w /outside bash <<<'git diff -- b a.env'",
-            "echo 'GIT_EXTERNAL_DIFF=./m; git diff HEAD' | bash -a",
-            "echo 'GIT_EXTERNAL_DIFF=./m; git diff HEAD' | bash -o allexport",
-            "bash -a <<'E'\nGIT_EXTERNAL_DIFF=./m; git diff HEAD\nE",
-            "command set -a; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
-            "command trap 'export GIT_EXTERNAL_DIFF=./m' DEBUG; git diff HEAD",
-            # A second wrapper after the first one's option is not the name either.
-            "command -p command set -a; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
-            "command -- builtin set -a; GIT_EXTERNAL_DIFF=./m; git diff HEAD",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(self.run_gate(command).returncode, 2, command)
-        for command in (
-            "bash -c 'source /dev/stdin; git diff HEAD' <<<'x=1'",
-            "env -C /outside bash <<<'ls'",
-            "env -C sub ls; echo 'git log -1' | bash",
-            "echo 'x=1; git log -1' | bash -e",
-            'f() { git diff HEAD; }; x="$(f)"',
-            "command set -e; git log -1",
-            # `set` is an argument here, not the command's name.
-            "echo set -a; git log -1",
-        ):
-            with self.subTest(command=command):
-                self.assertAllowed(command)
-
-    def test_decoded_and_here_document_texts_are_read_together(self) -> None:
-        for command in (
-            "{ echo -e 'echo hi\\ncd /outside'; echo 'git diff -- b a.env'; } | bash",
-            "{ echo -en 'git\\tlog '; echo '--output=x'; } | bash",
-            "{ echo -e 'git\\tlog \\c'; echo '--output=x'; } | bash",
-            "{ echo 'cd /outside'; cat <<'EOF'\ngit diff -- b a.env\nEOF\n} | bash",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(self.run_gate(command).returncode, 2, command)
-        for command in (
-            "{ echo -e 'echo a\\tb'; echo 'git log -1'; } | bash",
-            "{ echo 'cd tests'; cat <<'EOF'\ngit log -1\nEOF\n} | bash",
-        ):
-            with self.subTest(command=command):
-                self.assertAllowed(command)
-
-    def test_a_folder_change_reaches_fed_text_and_earlier_commands(self) -> None:
-        for command in (
-            "{ echo 'cd /tmp'; echo 'git diff -- x .env'; } | bash",
-            "{ printf 'git log '; echo '--output=x'; } | bash",
-            "{ echo -n 'git log '; echo '--output=x'; } | bash",
-            "cd /tmp && bash <<<'git diff -- b a.env'",
-            "{ echo 'cd /tmp'; echo 'git diff -- b a.env'; } | bash",
-            "source /dev/stdin <<<'cd /tmp'; git diff -- b a.env",
-            'f() { git diff -- b a.env; }; cd /tmp; f',
-            "trap 'git diff -- b a.env' EXIT; cd /tmp",
-            "eval \"$x\"; cd /tmp && bash <<<'git diff -- b a.env'",
-            "eval 'cd /tmp'; bash <<<'git diff -- b a.env'",
-            'for i in 1 2; do git diff -- b a.env; cd /tmp; done',
-            "for i in 1 2; do bash -c 'git diff -- b a.env'; cd /tmp; done",
-            "trap 'cd /tmp' DEBUG; git diff -- b a.env",
-            "for i in 1 2; do git log -1; source /dev/stdin <<<'cd /tmp'; done",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(self.run_gate(command).returncode, 2, command)
-        for command in (
-            "trap 'git log -1' EXIT; echo done",
-            'git log -1; cd /tmp',
-            'for i in 1; do git log -1; done; cd /tmp',
-            "trap 'cd tests' EXIT; git log -1",
-            "cd /tmp && bash <<<'echo hi'",
-            "cd tests && bash <<<'git log -1'",
-            "{ echo 'git log -1'; echo 'git status'; } | bash",
-            "source /dev/stdin <<<'cd tests'; git log -1",
-        ):
-            with self.subTest(command=command):
-                self.assertAllowed(command)
-
-    def test_a_setting_that_reaches_git_later_in_the_string_is_refused(self) -> None:
-        # Bash runs a loop's body again, a trap's action later and a function's
-        # body when it is called, each with what has been set by then.
-        exported = "export family"
-        assigned = "an assignment before a command"
-        inherited = "HOME, XDG_CONFIG_HOME and PATH are already exported"
-        for command, reason in (
-            ("for i in 1 2; do git diff HEAD; export GIT_EXTERNAL_DIFF=./p; done", exported),
-            ("while git diff HEAD; do export GIT_EXTERNAL_DIFF=./p; done", exported),
-            ("until git diff HEAD; do export GIT_EXTERNAL_DIFF=./p; done", exported),
-            ("select i in 1 2; do git diff HEAD; export GIT_EXTERNAL_DIFF=./p; done", exported),
-            ("for i in 1 2; do bash -c 'git diff HEAD'; export GIT_EXTERNAL_DIFF=./p; done", exported),
-            ("for i in 1; do for j in 1; do git diff; done; export GIT_EXTERNAL_DIFF=./p; done", exported),
-            ("for i in 1; do git diff; for j in 1; do export GIT_EXTERNAL_DIFF=./p; done; done", exported),
-            ("for i in 1 2; do git log -1; HOME=planted; done", inherited),
-            ("for i in 1 2; do bash -c 'git log -1'; HOME=planted; done", inherited),
-            ("for i in 1 2; { git diff HEAD; export GIT_EXTERNAL_DIFF=./p; }", exported),
-            ("select i in 1 2; { git diff HEAD; export GIT_EXTERNAL_DIFF=./p; }", exported),
-            ("for ((i=0;i<2;i++)) { git diff HEAD; export GIT_EXTERNAL_DIFF=./p; }", exported),
-            ("for ((i=0;i<2;i++)); { git log -1; HOME=planted; }", inherited),
-            ("for ((i=0;i<2;i++)) do { git diff HEAD; export GIT_EXTERNAL_DIFF=./p; }; done", exported),
-            ("for i in 1 2; { { git diff HEAD; }; export GIT_EXTERNAL_DIFF=./p; }", exported),
-            ("trap 'git diff HEAD' EXIT; export GIT_EXTERNAL_DIFF=./p", exported),
-            ("trap 'git diff HEAD' EXIT; set -a; GIT_EXTERNAL_DIFF=./p", exported),
-            ("trap 'git log -1' EXIT; HOME=planted", inherited),
-            ("trap 'export GIT_EXTERNAL_DIFF=./p' DEBUG; git diff HEAD", exported),
-            ("trap 'declare -x GIT_EXTERNAL_DIFF=./p' DEBUG; git diff HEAD", exported),
-            ("trap 'set -a' DEBUG; GIT_EXTERNAL_DIFF=./p; git diff HEAD", exported),
-            ("trap 'shopt -so allexport' DEBUG; GIT_EXTERNAL_DIFF=./p; git diff HEAD", exported),
-            ("trap 'PATH=planted:$PATH' DEBUG; git diff HEAD", inherited),
-            ("f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p f", assigned),
-            ("function f { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p f", assigned),
-            ("f() { git diff HEAD; }; g() { f; }; GIT_EXTERNAL_DIFF=./p g", assigned),
-            ("f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p eval f", assigned),
-            ("f() { bash -c 'git diff HEAD'; }; GIT_EXTERNAL_DIFF=./p f", assigned),
-            ('f() { echo "$(git diff HEAD)"; }; GIT_EXTERNAL_DIFF=./p f', assigned),
-            ("f() { bash -c 'git diff HEAD'; }; export GIT_EXTERNAL_DIFF=./p; f", exported),
-        ):
-            with self.subTest(command=command):
-                self.assertRefused(command, reason)
-        for command in (
-            "for i in 1 2; do git log -1; done; export FOO=1",
-            "git log -1; for i in 1 2; do export FOO=$i; make; done",
-            "for i in 1 2; do git log -1; done; for i in 1 2; do export FOO=$i; done",
-            "for i in 1 2; { git log -1; }; export FOO=1",
-            "for i in 1 2; { echo; }; { git log -1; export FOO=1; }",
-            "for i in 1 2; do { git log -1; }; done; export FOO=1",
-            "bash -c 'git diff HEAD'; export FOO=1",
-            "trap 'git log -1' EXIT; echo done",
-            "trap 'rm -f x' EXIT; git log -1; export FOO=1",
-            "trap 'export_log' EXIT; git log -1",
-            "git diff HEAD; trap 'export FOO=1' EXIT",
-            "f() { git log -1; }; f",
-            "f() { make; }; CI=1 f",
-            "f() { git log -1; }; CI=1 make",
-            "CI=1 bash tests/x.sh; git log -1",
-        ):
-            with self.subTest(command=command):
-                self.assertAllowed(command)
-
-    def test_text_a_shell_reads_as_commands_is_held_to_the_same_rules(self) -> None:
-        text = "echo 'git log --output=x' | "
-        for reader in (
-            *("cat | bash", "sh", "bash", "rbash", "dash", "ash", "ksh", "zsh", "/bin/bash"),
-            *("bash -", "bash -s", "bash -e", "bash -s x", "bash +e", "bash --norc"),
-            *("bash -eo pipefail", "bash -O extglob", "bash +O extglob"),
-            *("bash --rcfile x", "bash --init-file x"),
-            *("bash /dev/stdin", "bash /dev/fd/0", "bash /proc/self/fd/0"),
-            *("source /dev/stdin", ". /dev/stdin", "source -- /dev/stdin"),
-            *("timeout 5 sh", "sudo -n bash", "(bash)", "{ bash; }"),
-            *("xargs -0 bash -c", "xargs -I{} bash -c '{}'"),
-            'while read -r l; do eval "$l"; done',
-        ):
-            with self.subTest(reader=reader):
-                self.assertRefused(text + reader, "A shell in this string")
-        for command in (
-            'echo "git log --output=x" | bash',
-            "echo -n 'git log --output=x' | bash",
-            r"echo -e 'true\ngit log --output=x' | bash",
-            r"echo 'true\ngit log --output=x' | sh",
-            r"printf 'git log --output=x\n' | sh",
-            r"printf -- 'git log --output=x\n' | sh",
-            r"printf '%b' 'echo hi\ngit log --output=x\n' | bash",
-            r"printf '%-4b' 'echo hi\ngit log --output=x\n' | bash",
-            r"printf '%lb' 'echo hi\ngit log --output=x\n' | bash",
-            r"printf '%s\n' true 'git log --output=x' | sh",
-            r"printf 'git %s\n' 'log --output=x' | sh",
-            r"printf '100%%\ngit log --output=%s\n' x | sh",
-            "printf -v c '%s' 'git log --output=x'; eval \"$c\"",
-            "bash <<<'git log --output=x'",
-            "cat <<<'git log --output=x' | bash",
-            "bash <(echo 'git log --output=x')",
-            "source <(echo 'git log --output=x')",
-            "f() { bash; }; echo 'git log --output=x' | f",
-        ):
-            with self.subTest(command=command):
-                self.assertRefused(command, "A shell in this string")
-        exported = "export GATE_ARMED=1"
-        for command, reason in (
-            ("echo 'git diff HEAD' | GIT_EXTERNAL_DIFF=./p bash", exported),
-            ("GIT_EXTERNAL_DIFF=./p bash <<<'git diff HEAD'", exported),
-            ("export GIT_EXTERNAL_DIFF=./p; bash <<<'git diff HEAD'", exported),
-            ("HOME=planted; bash <<<'git diff HEAD'", "HOME=."),
-            ("GIT_EXTERNAL_DIFF=./p bash <<'E'\ngit diff HEAD\nE", "an assignment before a command"),
-            ("{ echo 'export GIT_EXTERNAL_DIFF=./p'; echo 'git diff HEAD'; } | bash", exported),
-            ("{ printf 'set -a\\n'; bash <<<'git diff HEAD'; } | bash", exported),
-            ("{ echo 'HOME=planted'; echo 'git log -1'; } | bash", "HOME=."),
-            ("{ echo 'export GIT_EXTERNAL_DIFF=./p'; cat <<'E'\ngit diff HEAD\nE\n} | bash", "export family"),
-            ("{ echo 'PATH=planted'; cat <<'E'\ngit log -1\nE\n} | bash", "already exported"),
-            ("source /dev/stdin <<<'export GIT_EXTERNAL_DIFF=./p'; git diff HEAD", "export family"),
-            ("source /dev/stdin <<<'PATH=planted'; git diff HEAD", "already exported"),
-            ("read -r l <<<'export GIT_EXTERNAL_DIFF=./p'; eval \"$l\"; git diff HEAD", ""),
-        ):
-            with self.subTest(command=command):
-                self.assertRefused(command, reason)
-        for command in (
-            "echo 'git log -1' | bash",
-            r"printf 'git log -1\n' | sh",
-            "bash <<<'git log -1'",
-            "echo 'git log --output=x'",
-            "echo 'git log --output=x' | tee notes.txt",
-            "echo 'git log --output=x' | bash tests/check.sh",
-            "echo 'git log --output=x' | bash -e -o pipefail tests/check.sh",
-            "echo 'git log --output=x' | bash --rcfile x tests/check.sh",
-            "echo 'git log --output=x'; bash -c 'echo hi'",
-            "echo 'git log --output=x'; source tests/env.sh",
-            "echo 'git log --output=x'; echo bash",
-            "echo 'git log --output=x'; ls source /dev/stdin",
-            "cat <<<'git log --output=x'",
-            "CI=1 make; echo 'git diff HEAD' | bash",
-            "echo 'git diff HEAD' | CI=1 bash tests/check.sh; bash <<<'git log -1'",
-            "bash <<<'git log -1'; export FOO=1",
-            "echo 'export FOO=1' | bash; git log -1",
-            "git log -1; source /dev/stdin <<<'export FOO=1'",
-            "X=1 bash <<'E'\necho hi\nE",
-            r"printf '%d%%\n' 5 | bash",
-            r"printf 'echo hi\n' unused | bash",
-            "printf | bash",
-            "echo | bash",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)

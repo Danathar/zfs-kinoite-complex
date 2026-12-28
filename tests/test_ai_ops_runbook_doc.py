@@ -678,7 +678,7 @@ class BootTestEntry(RunbookTest):
 
     def test_failed_units_are_listed_but_not_judged(self) -> None:
         checks = [{"name": n, "status": "pass", "detail": ""} for n, _ in GUEST_CHECKS]
-        report = GuestReport(done=True, checks=checks, failed_units=["bootloader-update.service"])
+        report = GuestReport(done=True, checks=checks, failed_units=["mcelog.service"])
         self.assertTrue(judge(report)[0])
         self.assertIn("Failed systemd units are listed but not judged", self.entry)
 

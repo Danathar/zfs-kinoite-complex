@@ -83,13 +83,10 @@ WantedBy=default.target
 """
 
 # Units that fail in this VM for reasons that are the VM's, not the image's,
-# with why. They make the state `degraded` on every boot, so the summary marks
-# them as expected and calls out any other failed unit, which would otherwise
-# hide behind the same word. None of them is judged.
+# with why. When one fails the state is `degraded`, so the summary marks it as
+# expected and calls out any other failed unit, which would otherwise hide
+# behind the same word. No failed unit is judged, expected or not.
 EXPECTED_FAILED_UNITS: dict[str, str] = {
-    # bcvk boots the image's root over virtiofs, with no disk, so bootupd finds
-    # no block device behind /boot or /sysroot to update.
-    "bootloader-update.service": "no disk under /boot in an ephemeral VM",
     # mcelog refuses AMD processors (edac_mce_amd covers them), and some hosted
     # runners are AMD EPYC. On an Intel runner it starts and does not fail.
     "mcelog.service": "mcelog does not support the runner's AMD CPU",

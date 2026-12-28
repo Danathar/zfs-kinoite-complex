@@ -37,8 +37,9 @@ The argv lists in `ci_tools/` are read with `ast`. There the credential is usual
 and cosign's command lines -- so a name containing CRED counts as secret-bearing too.
 
 The external-recipe half reaches the network: it fetches the akmods `Justfile` from GitHub at the
-ref the build resolves. Offline it skips with a message saying so. Under GitHub Actions a failed
-fetch fails the test instead, so CI never passes without having read the recipes.
+ref the build resolves. A server error (5xx) or a network error is retried a few times first.
+Offline it skips with a message saying so. Under GitHub Actions a failed fetch fails the test
+instead, so CI never passes without having read the recipes.
 
 The detectors are run first against `tests/fixtures/credential-argv/`, which holds each earlier
 site as it was before its fix, other spellings of the same mistake, and the allowed shapes. A
@@ -48,15 +49,19 @@ scan that matched nothing would pass everything, so the expected answers there a
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
 import re
 import subprocess
+import time
 import unittest
 import urllib.error
 import urllib.request
 from functools import cache
+from http.client import HTTPException
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "credential-argv"
@@ -559,6 +564,30 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(found, [], ADVICE)
 
 
+# The waits before the second and third attempts at fetching the akmods `Justfile`.
+FETCH_RETRY_DELAYS_SECONDS = (5.0, 15.0)
+
+
+def _fetch_text(url: str) -> str:
+    """
+    The body at `url`, retrying a server error (5xx) or a network error.
+
+    Any other HTTP status is an answer and is raised at once. The last attempt's error is raised
+    too, so a fetch that keeps failing is never hidden.
+    """
+
+    for delay in (*FETCH_RETRY_DELAYS_SECONDS, None):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                return response.read().decode("utf-8")
+        except (OSError, HTTPException) as error:
+            answered = isinstance(error, urllib.error.HTTPError) and error.code < 500
+            if answered or delay is None:
+                raise
+            print(f"{url}: {error}; retrying in {delay}s", flush=True)
+            time.sleep(delay)
+
+
 @cache
 def akmods_justfile() -> tuple[str, str]:
     """
@@ -582,18 +611,61 @@ def akmods_justfile() -> tuple[str, str]:
     owner, name = repo.groups()
     url = f"https://raw.githubusercontent.com/{owner}/{name}/{ref}/Justfile"
     try:
-        with urllib.request.urlopen(url, timeout=30) as response:
-            return response.read().decode("utf-8"), f"{owner}/{name}@{ref}"
+        return _fetch_text(url), f"{owner}/{name}@{ref}"
     except urllib.error.HTTPError as error:
-        # The server answered: the ref or the file is wrong, which no retry offline would fix.
+        # The server answered with an error, so this is not being offline: fail, never skip.
         raise AssertionError(f"{url}: HTTP {error.code}") from error
-    except OSError as error:
+    except (OSError, HTTPException) as error:
         if os.environ.get("GITHUB_ACTIONS") == "true":
             raise AssertionError(f"{url} could not be fetched in CI: {error}") from error
         raise unittest.SkipTest(
             f"offline: could not fetch {url} ({error}); the akmods recipes this repository runs "
             "are checked for secrets on a command line in CI only"
         ) from error
+
+
+class AkmodsFetchTests(unittest.TestCase):
+    """The fetch behind `AkmodsRecipeTests`, with the network and the waits replaced."""
+
+    def fetch(self, *outcomes: object) -> tuple[str, int, int]:
+        """The text fetched, and how many requests and waits it took."""
+
+        with (
+            mock.patch("urllib.request.urlopen", side_effect=outcomes) as urlopen,
+            mock.patch("time.sleep") as sleep,
+        ):
+            try:
+                text, _ = akmods_justfile.__wrapped__()
+            finally:
+                self.requests, self.waits = urlopen.call_count, sleep.call_count
+        return text, self.requests, self.waits
+
+    @staticmethod
+    def status(code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("https://example.invalid", code, "error", {}, None)
+
+    def test_a_server_error_or_a_network_error_is_retried(self) -> None:
+        for error in (self.status(503), urllib.error.URLError("reset")):
+            with self.subTest(error=error):
+                self.assertEqual(self.fetch(error, io.BytesIO(b"login:")), ("login:", 2, 1))
+
+    def test_a_server_error_that_persists_fails(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "HTTP 503"):
+            self.fetch(*[self.status(503)] * 3)
+        self.assertEqual((self.requests, self.waits), (3, 2))
+
+    def test_a_network_error_that_persists_fails_in_ci(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}),
+            self.assertRaisesRegex(AssertionError, "could not be fetched in CI"),
+        ):
+            self.fetch(*[urllib.error.URLError("reset")] * 3)
+        self.assertEqual((self.requests, self.waits), (3, 2))
+
+    def test_a_client_error_is_not_retried(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "HTTP 404"):
+            self.fetch(self.status(404))
+        self.assertEqual((self.requests, self.waits), (1, 0))
 
 
 class AkmodsRecipeTests(unittest.TestCase):

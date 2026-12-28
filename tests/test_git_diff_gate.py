@@ -305,6 +305,8 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
         for command in (
             "bash -c bash <<<'git log --output=x'",
             "echo 'git log --output=x' | bash -c 'cat | bash'",
+            "echo 'git log --output=x' | bash -c 'cat | dash'",
+            "echo 'git log --output=x' | bash -c 'eval \"$(cat)\"'",
             "echo 'git log --output=x' | sh -ec '. /dev/stdin'",
         ):
             with self.subTest(command=command):
@@ -320,6 +322,7 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
         for command in (
             "bash -c 'source /dev/stdin; git diff HEAD' <<<'export GIT_EXTERNAL_DIFF=./m'",
             "bash -c '. /dev/stdin; git diff HEAD' <<<'PATH=/x'",
+            "bash -c 'source /dev/fd/0; git diff HEAD' <<<'export GIT_EXTERNAL_DIFF=./m'",
             "bash -c 'source /dev/stdin; git diff -- b a.env' <<<'cd /outside'",
             "bash -c 'eval \"$(cat)\"; git diff HEAD' <<<'export GIT_EXTERNAL_DIFF=./m'",
             'f() { git diff HEAD; }; x="$(GIT_EXTERNAL_DIFF=./m f)"',
@@ -328,6 +331,8 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             "env -C /outside bash <<<'git diff -- b a.env'",
             "env -C /outside bash <<'E'\ngit diff -- b a.env\nE",
             "unshare -w /outside bash <<<'git diff -- b a.env'",
+            "unshare --wd=/outside bash <<<'git diff -- b a.env'",
+            "unshare -R /outside bash <<<'git diff -- b a.env'",
             "echo 'GIT_EXTERNAL_DIFF=./m; git diff HEAD' | bash -a",
             "echo 'GIT_EXTERNAL_DIFF=./m; git diff HEAD' | bash -o allexport",
             "bash -a <<'E'\nGIT_EXTERNAL_DIFF=./m; git diff HEAD\nE",
@@ -400,6 +405,8 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             'for i in 1 2; do git diff -- b a.env; cd /tmp; done',
             "for i in 1 2; do bash -c 'git diff -- b a.env'; cd /tmp; done",
             "trap 'cd /tmp' DEBUG; git diff -- b a.env",
+            "trap 'pushd /tmp' DEBUG; git diff -- b a.env",
+            "trap 'popd' DEBUG; git diff -- b a.env",
             "for i in 1 2; do git log -1; source /dev/stdin <<<'cd /tmp'; done",
         ):
             with self.subTest(command=command):
@@ -447,6 +454,12 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             ("trap 'set -a' DEBUG; GIT_EXTERNAL_DIFF=./p; git diff HEAD", exported),
             ("trap 'shopt -so allexport' DEBUG; GIT_EXTERNAL_DIFF=./p; git diff HEAD", exported),
             ("trap 'PATH=planted:$PATH' DEBUG; git diff HEAD", inherited),
+            ("trap 'typeset -x GIT_EXTERNAL_DIFF=./p' DEBUG; git diff HEAD", exported),
+            # The letter that exports, clustered behind another option.
+            ("trap 'declare -gx GIT_EXTERNAL_DIFF=./p' DEBUG; git diff HEAD", exported),
+            ("trap 'set -ea' DEBUG; GIT_EXTERNAL_DIFF=./p; git diff HEAD", exported),
+            ("trap 'XDG_CONFIG_HOME=planted' DEBUG; git diff HEAD", inherited),
+            ("trap 'PATH+=:planted' DEBUG; git diff HEAD", inherited),
             ("f() { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p f", assigned),
             ("function f { git diff HEAD; }; GIT_EXTERNAL_DIFF=./p f", assigned),
             ("f() { git diff HEAD; }; g() { f; }; GIT_EXTERNAL_DIFF=./p g", assigned),

@@ -90,6 +90,10 @@ PUSH_PATHS_IGNORE = (
     ".github/pull_request_template.md",
     ".github/prompts/**",
     ".github/labeler.yml",
+    "tests/**",
+    ".coverage-thresholds.json",
+    ".mutation-survivors.json",
+    "renovate.json",
 )
 
 GITHUB_API_URL = "https://api.github.com"

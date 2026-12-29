@@ -203,9 +203,9 @@ The cost is the gap strict mode closed. Pull request A and pull request B can
 each pass, both change the same function from different directions, and
 merging A and then B can leave `main` broken even though neither ever showed
 red. `test.yml` runs `Python Unit Tests` again on the push to `main`, so that
-shows up there, but after the merge, and a push to `main` that changes more
-than documentation also starts `build.yml`, the workflow that signs and
-promotes an image. When two open pull requests change the same code, update
+shows up there, but after the merge, and a push to `main` that changes any
+path outside `build.yml`'s `paths-ignore` list also starts that workflow,
+which signs and promotes an image. When two open pull requests change the same code, update
 the second from `main` and let its check run again before merging it. The
 ruleset has no merge queue (a GitHub feature that tests each pull request on
 top of the ones ahead of it). See

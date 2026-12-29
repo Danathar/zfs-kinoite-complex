@@ -24,10 +24,10 @@ on:
     # The rule for adding to this list: the path must be neither copied into
     # the image nor read by any workflow that builds it. `cosign.pub` is
     # deliberately absent -- build-image.sh installs it into the image, so a
-    # change there does change what ships. `tests/` and `ruff.toml` are also
-    # absent, deliberately: they cannot alter the image either, but they are
-    # adjacent to code that can, and keeping this list to things that are
-    # obviously inert is what makes it safe to extend.
+    # change there does change what ships. tests/test_check_stable_signal.py
+    # fails when a pattern here covers a file the build does use, which is what
+    # makes it safe to list `tests/`, next to code that can alter the image.
+    # ci_tools/check_stable_signal.py keeps a copy of this list.
     paths-ignore:
       - README.md
       - "**/README.md"
@@ -42,6 +42,10 @@ on:
       - .github/pull_request_template.md
       - .github/prompts/**
       - .github/labeler.yml
+      - tests/**
+      - .coverage-thresholds.json
+      - .mutation-survivors.json
+      - renovate.json
 
   workflow_dispatch:
     # `workflow_dispatch` is GitHub's name for a manual run started from the

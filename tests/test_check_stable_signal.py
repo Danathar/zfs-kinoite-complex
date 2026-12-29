@@ -1069,8 +1069,34 @@ class PushPathsIgnoreTests(unittest.TestCase):
 
     def test_gate_copy_equals_the_workflow_list(self) -> None:
         workflow = self.workflow_paths_ignore()
-        self.assertEqual(len(workflow), 13, workflow)
+        self.assertEqual(len(workflow), 17, workflow)
         self.assertEqual(list(PUSH_PATHS_IGNORE), workflow)
+
+    def test_no_file_the_build_uses_is_ignored(self) -> None:
+        # An ignored file that ships, or that a build step reads, would merge
+        # without a build, and the nightly gate would not count it as unshipped.
+        containerfile = (REPO_ROOT / "Containerfile").read_text(encoding="utf-8")
+        copied = re.findall(r"^COPY (?!--from)(\S+) \S+$", containerfile, re.MULTILINE)
+        self.assertIn("build_files", copied)
+        self.assertIn("cosign.pub", copied)
+        roots = [
+            *copied,
+            "Containerfile",
+            "ci",
+            "ci_tools",
+            ".github/actions",
+            ".github/workflows/build.yml",
+        ]
+        for root in roots:
+            path = REPO_ROOT / root
+            files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()]
+            self.assertTrue(files, f"{root} names no file")
+            for file in files:
+                if "__pycache__" in file.parts:
+                    continue
+                name = file.relative_to(REPO_ROOT).as_posix()
+                with self.subTest(path=name):
+                    self.assertFalse(is_push_ignored_path(name))
 
     def test_github_glob_semantics(self) -> None:
         ignored = (
@@ -1086,6 +1112,11 @@ class PushPathsIgnoreTests(unittest.TestCase):
             ".claude/hooks/gate-git-diff.sh",
             ".github/ISSUE_TEMPLATE/bug.yml",
             ".github/labeler.yml",
+            "tests/test_check_stable_signal.py",
+            "tests/fixtures/gate-refusal-corpus.json",
+            ".coverage-thresholds.json",
+            ".mutation-survivors.json",
+            "renovate.json",
         )
         built = (
             "Containerfile",
@@ -1095,7 +1126,8 @@ class PushPathsIgnoreTests(unittest.TestCase):
             "docs",
             "LICENSE.APACHE-2.0",
             "cosign.pub",
-            "tests/test_check_stable_signal.py",
+            "files/tests/x",
+            "ci/defaults.json",
             "ci_tools/check_stable_signal.py",
             "files/docs.mdx",
             ".github/workflows/build.yml",

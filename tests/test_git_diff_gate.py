@@ -589,6 +589,11 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             "bash <<'E'\nexport GIT_EXTERNAL_DIFF=./m\nx=\"$(git diff HEAD)\"\nE",
             "export GIT_EXTERNAL_DIFF=./m; bash <<'E'\nx=\"`git diff HEAD`\"\nE",
             f"bash --posix <<'E'\n{setting} :\ngit diff HEAD\nE",
+            f"{setting} exit; git diff HEAD",
+            # A here-document is refused whichever line comes first.
+            f"bash <<'E'\ngit diff HEAD\n{setting} :\nE",
+            "export GIT_EXTERNAL_DIFF=./m; bash <<'E'\nx=\"$(git diff HEAD)\"\nE",
+            "export GIT_EXTERNAL_DIFF=./m; bash <<'E'\necho ''\"$(git diff HEAD)\"\nE",
         ):
             with self.subTest(command=command):
                 self.assertRefused(command, "export family")

@@ -277,6 +277,16 @@ command_string="$(printf '%s' "${payload}" | jq -r '.tool_input.command // empty
   refuse 'blocked: this PreToolUse hook could not parse the tool payload as JSON, so it cannot tell whether the call reads a denied path. It refuses rather than letting the call through uninspected.'
 
 [[ -n "${command_string}" ]] || exit 0
+# Text that puts a shell in POSIX mode, where an assignment in front of a special
+# builtin stays set and exported: `set -o posix; NAME=value :; git diff`. Looked
+# for anywhere in the string, a trap's action and an eval's text included, which
+# can only over-refuse.
+text_posix_re='POSIXLY_CORRECT=|--posix|-[A-Za-z]*o[A-Za-z]*[[:space:]]+(-[A-Za-z]+[[:space:]]+)?posix'
+# Also set by `gate_alone` for text a POSIX mode shell runs. It is an argument
+# and not a `set -o posix` written before the text, because another command in
+# front of a `cd` changes how the directory rules read it.
+posix=0
+[[ "${3-}" == posix=1 || "${command_string}" =~ ${text_posix_re} ]] && posix=1
 # The directory the command runs in: the payload's cwd, which is the directory
 # the Bash tool kept from an earlier call, or this process's own when the
 # payload names none. A session outside the checkout runs git outside any
@@ -314,11 +324,11 @@ gate_self="${BASH_SOURCE[0]}"
 # is the run's, and its refusal reason is printed on stdout. A run that passes
 # prints `gate-dir-changed` there instead when the text may make a directory
 # entry (see `dir_changed`), and `gate-dir-left` when it may leave the checkout
-# (see `left`).
+# (see `left`). The text is read in POSIX mode when `posix` is set here.
 gate_alone() {
   # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
   jq -cn --arg c "$1" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
-    "${BASH:-bash}" "${gate_self}" --within-budget --report-dir-change 2>&1 >/dev/null
+    "${BASH:-bash}" "${gate_self}" --within-budget --report-dir-change "posix=${posix}" 2>&1 >/dev/null
 }
 
 # Quoted command substitutions, read as commands of their own. A `$(...)` or
@@ -1931,11 +1941,6 @@ check_gh_filter() {
 # already inherits.
 text_exports_re='(^|[^A-Za-z0-9_-])(export|set[[:space:]]+-[A-Za-z]*a|(set|shopt)[[:space:]].*allexport|(declare|typeset|local|readonly)[[:space:]]+-[A-Za-z]*x)([^A-Za-z0-9_]|$)'
 text_inherited_re='(^|[^A-Za-z0-9_-])(HOME|XDG_CONFIG_HOME|PATH)\+?='
-# Text that puts a shell in POSIX mode, where an assignment in front of a special
-# builtin stays set and exported: `set -o posix; NAME=value :; git diff`. Looked
-# for anywhere in the string, a trap's action and an eval's text included, which
-# can only over-refuse.
-text_posix_re='POSIXLY_CORRECT=|--posix|-[A-Za-z]*o[A-Za-z]*[[:space:]]+(-[A-Za-z]+[[:space:]]+)?posix'
 
 reset_command() {
   cmd_prefix=''
@@ -1975,8 +1980,6 @@ inherited_idx=-1 # the first bare assignment to HOME, XDG_CONFIG_HOME or PATH
 gate_idx=-1   # the last word at which a gated command or git is running
 assigned_names=() # the name of each command an assignment stands before
 sets_trap=0   # a `trap` with words after it was read
-posix=0       # the string puts a shell in POSIX mode
-[[ "${command_string}" =~ ${text_posix_re} ]] && posix=1
 body_special=0 # a here-document body assigns in front of a special builtin
 gated_words=() # 1 at each word of git or a gated prefix, from its name on
 git_words=()   # 1 at each word of a git command, from its name on
@@ -2213,7 +2216,6 @@ for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
   [[ "${body}" == *[![:space:]]* ]] || continue
   ((export_idx >= 0)) && read_body_armed 'export GATE_ARMED=1' "${body}" "${EXPORT_ENV_MSG}"
   ((inherited_idx >= 0)) && read_body_armed 'HOME=.' "${body}" "${INHERITED_ENV_MSG}"
-  ((posix)) && read_body_armed 'set -o posix' "${body}" "${EXPORT_ENV_MSG}"
 done
 
 # Whether a word (`NAME` or `NAME=value`, quotes already removed) names one of
@@ -4096,8 +4098,10 @@ own_substitution_makes_entry() {
 # substitution's body is: `ln -s / t; sh -c 'cd t && git diff -- x .env'`
 # follows the link. Only earlier commands and the command's own substitutions
 # count here, so `sh -c 'cd tests && git log -1'` on its own is allowed.
+# $2 is 1 when the shell that runs the command is in POSIX mode; `gate_alone`
+# reads the `posix` set here.
 read_alone() {
-  local inner="$1" armed='' reason status in_tick=0
+  local inner="$1" armed='' reason status in_tick=0 posix=$((posix || ${2:-0}))
   if may_change_directory "${inner}"; then
     ((${#seg_stack[@]})) && [[ "${seg_stack[-1]}" == 'b '* ]] && in_tick=1
     if ((dir_changed_at >= 0 && idx > dir_changed_at)) ||
@@ -4333,9 +4337,10 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       typed="${words[k]} ${typed}"
     done
     [[ "${typed}" =~ ${allexport_shell_re} ]] && text="set -a; ${text}"
-    # `sh -c TEXT` runs TEXT in POSIX mode, and so may a string that sets it.
-    { ((posix)) || [[ "${typed}" =~ ${posix_shell_re} ]]; } && text="set -o posix; ${text}"
-    read_alone "${text}"
+    # `sh -c TEXT` runs TEXT in POSIX mode.
+    text_posix=0
+    [[ "${typed}" =~ ${posix_shell_re} ]] && text_posix=1
+    read_alone "${text}" "${text_posix}"
   done
 done
 finish_segment
@@ -4531,7 +4536,7 @@ note_fed_text() {
 read_fed_text() {
   # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
   local fed="$1" UNLISTED_TAIL='A shell in this string (`bash`, `source /dev/stdin`, `eval "$line"`) takes its commands from input, so the text echo, printf or a here-string supplies is read as the command it becomes. Run the command on its own instead, or give the shell a script file.'
-  ((posix || input_posix)) && fed="set -o posix"$'\n'"${fed}"
+  local posix=$((posix || input_posix)) # read by `gate_alone`
   # Text that `source` runs sets variables for the commands after it.
   setting_reach "${idx}"
   if ((sources_input && gate_idx > reach)); then

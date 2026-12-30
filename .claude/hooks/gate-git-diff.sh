@@ -1969,6 +1969,7 @@ allexport=0   # `set -a`/`set -o allexport` ran: every later bare assignment exp
 inherited_idx=-1 # the first bare assignment to HOME, XDG_CONFIG_HOME or PATH
 gate_idx=-1   # the last word at which a gated command or git is running
 assigned_names=() # the name of each command an assignment stands before
+sets_trap=0   # a `trap` with words after it was read
 gated_words=() # 1 at each word of git or a gated prefix, from its name on
 git_words=()   # 1 at each word of a git command, from its name on
 reset_command
@@ -2036,7 +2037,8 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # git, a gated prefix, or anything else -- is known.
   ((${xargs_words[idx]:-0})) && cmd_xargs=1
   ((cmd_named)) || ((${command_names[idx]:-0})) || continue
-  ((cmd_assign && !cmd_named)) && assigned_names+=("${words[idx]}")
+  # Up to the name itself, past the options of a `command -p exit`.
+  ((cmd_assign && cmd_head == 0)) && assigned_names+=("${words[idx]}")
   cmd_named=1
   # The command's own name, behind `command`, `builtin` and their options. The
   # prefix below starts over at each word after a wrapper, so it cannot say.
@@ -2048,6 +2050,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
     *) cmd_head=3 ;;
     esac
   elif ((cmd_head == 1)); then
+    sets_trap=1
     # A trap's action runs in this shell (`trap 'export NAME=value' DEBUG` runs
     # it before the next command), so a setting it makes counts from here on.
     ((export_idx < 0)) && [[ "${words[idx]}" =~ ${text_exports_re} ]] && export_idx=${idx}
@@ -3426,10 +3429,17 @@ left_reach=${reach}
 # body or not. A string that exports is not read again: the rule above has
 # decided it, and the second reading is such a string, so there is no third. A
 # function an earlier Bash call defined is not seen.
-if ((export_idx < 0 && ${#fn_names[@]})); then
+#
+# A trap's action runs under such an assignment too when it fires while one of
+# these builtins runs: `trap 'git diff HEAD' EXIT; GIT_EXTERNAL_DIFF=./x exit`,
+# RETURN as `source` or `.` finishes, ERR or DEBUG inside an `eval`. So in a
+# string that sets a trap they are read as a call of a function is.
+if ((export_idx < 0 && (${#fn_names[@]} || sets_trap))); then
+  armed_names=("${fn_names[@]+"${fn_names[@]}"}" eval)
+  ((sets_trap)) && armed_names+=(exit source .)
   for name in "${assigned_names[@]+"${assigned_names[@]}"}"; do
-    for fn_name in "${fn_names[@]}" eval; do
-      [[ "${name}" == "${fn_name}" ]] || continue
+    for armed_name in "${armed_names[@]}"; do
+      [[ "${name}" == "${armed_name}" ]] || continue
       gate_alone "export GATE_ARMED=1"$'\n'"${command_string}" >/dev/null || refuse "${GATED_ENV_MSG}"
       break 2
     done

@@ -1801,7 +1801,7 @@ COSIGN_EXPAND_MSG='blocked: a brace bash could expand, a $ or a backtick in a wo
 SKOPEO_CONF_MSG='blocked: skopeo --registries-conf FILE (and the = form) hands skopeo a registries file of the caller'"'"'s choosing, and skopeo parses it as TOML before it contacts a registry and quotes what it could not read back on error -- `skopeo inspect --registries-conf ./.env docker://x` prints a .env key and its value, past the Read(...) deny rules in .claude/settings.json, which gate the Read tool and not the shell. It also re-points where image names resolve. It is a global option, so every skopeo subcommand takes it, and Bash(skopeo inspect:*) approves the whole command line with no prompt. Nothing in this repository passes it. Run the command without the option.'
 
 # shellcheck disable=SC2016 # the message quotes shell spellings as literal text
-EXPORT_ENV_MSG='blocked: an assignment made by the export family (`export NAME=value`, `declare -x`, `typeset -x`, `readonly`) reaches a later command of the same string exactly as a leading `NAME=value` does, and this string arms one and then runs git or an allow-listed command: `export GIT_EXTERNAL_DIFF=prog; git diff HEAD~1 HEAD` runs prog once per changed path while no word of the git invocation carries an assignment at all. The value may stand apart from the export (`NAME=value; export NAME`, `export NAME; read NAME`), so exporting a name the string mentions a second time counts too, and so does a shell told to export everything (`set -a`, `shopt -so allexport`, `bash -a`). The builtin is refused rather than its options read, because the flag that exports has several spellings (-x, -gx, an earlier `declare -x NAME` with a plain `NAME=value` after it) and a half-modelled option list is a gate that disagrees with bash in some other direction. Only a string that also runs one of those commands is refused; an export on its own is not this gate'"'"'s business, and does not need to be -- a PreToolUse hook reads one command string, and Claude Code'"'"'s own permission matcher already holds every later command of that same string to its own allow rule, on every recognized separator (`;`, `&&`, `||`, `|`, `|&`, `&`, a newline): the export half of `git status; export FOO=1` prompts on its own account whether or not this gate says anything about it.'
+EXPORT_ENV_MSG='blocked: an assignment made by the export family (`export NAME=value`, `declare -x`, `typeset -x`, `readonly`) reaches a later command of the same string exactly as a leading `NAME=value` does, and this string arms one and then runs git or an allow-listed command: `export GIT_EXTERNAL_DIFF=prog; git diff HEAD~1 HEAD` runs prog once per changed path while no word of the git invocation carries an assignment at all. The value may stand apart from the export (`NAME=value; export NAME`, `export NAME; read NAME`), so exporting a name the string mentions a second time counts too, and so does a shell told to export everything (`set -a`, `shopt -so allexport`, `bash -a`), and so does an assignment in front of a special builtin, which POSIX mode keeps (`NAME=value :`). The builtin is refused rather than its options read, because the flag that exports has several spellings (-x, -gx, an earlier `declare -x NAME` with a plain `NAME=value` after it) and a half-modelled option list is a gate that disagrees with bash in some other direction. Only a string that also runs one of those commands is refused; an export on its own is not this gate'"'"'s business, and does not need to be -- a PreToolUse hook reads one command string, and Claude Code'"'"'s own permission matcher already holds every later command of that same string to its own allow rule, on every recognized separator (`;`, `&&`, `||`, `|`, `|&`, `&`, a newline): the export half of `git status; export FOO=1` prompts on its own account whether or not this gate says anything about it.'
 
 # Whether the string names variable $1 at two places or more. `export NAME`
 # carries no value, and the value can come from `NAME=value`, `read`, `printf
@@ -1965,11 +1965,13 @@ cmd_xargs=0   # an xargs in its wrapper chain appends words this gate never sees
 cmd_gh_jq=0   # the next word of this gh command is its --jq/-q filter
 cmd_stack=()  # the outer command's state, while a `$(...)` is being read
 export_idx=-1 # the first word that an export-family command assigns
+special_idx=-1 # the first special builtin with an assignment in front of it
 allexport=0   # `set -a`/`set -o allexport` ran: every later bare assignment exports
 inherited_idx=-1 # the first bare assignment to HOME, XDG_CONFIG_HOME or PATH
 gate_idx=-1   # the last word at which a gated command or git is running
 assigned_names=() # the name of each command an assignment stands before
 sets_trap=0   # a `trap` with words after it was read
+body_special=0 # a here-document body assigns in front of a special builtin
 gated_words=() # 1 at each word of git or a gated prefix, from its name on
 git_words=()   # 1 at each word of a git command, from its name on
 reset_command
@@ -2036,6 +2038,20 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # Like an assignment it is decided when the command ends, once its name --
   # git, a gated prefix, or anything else -- is known.
   ((${xargs_words[idx]:-0})) && cmd_xargs=1
+  # In POSIX mode an assignment in front of a special builtin is an export. The
+  # mode has too many spellings to detect (`sh`, `set -o "posix"`, `printf -v
+  # POSIXLY_CORRECT 1`), so it is taken as on. Read before the name test below, which steps over `exec` as a wrapper. Behind
+  # `command` or `builtin` bash drops the setting; refused all the same.
+  if ((cmd_assign && cmd_head == 0)); then
+    case "${words[idx]}" in
+    : | . | source | eval | exec | exit | return | break | continue | \
+      export | readonly | set | unset | shift | times | trap)
+      ((special_idx < 0)) && special_idx=${idx}
+      ((${body_flags[idx]:-0})) && body_special=1
+      ;;
+    *) ;;
+    esac
+  fi
   ((cmd_named)) || ((${command_names[idx]:-0})) || continue
   # Up to the name itself, past the options of a `command -p exit`.
   ((cmd_assign && cmd_head == 0)) && assigned_names+=("${words[idx]}")
@@ -2190,7 +2206,7 @@ check_gated_command
 # over-refusing direction.
 for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
   [[ "${body}" == *[![:space:]]* ]] || continue
-  ((export_idx >= 0)) && read_body_armed 'export GATE_ARMED=1' "${body}" "${EXPORT_ENV_MSG}"
+  ((export_idx >= 0 || special_idx >= 0)) && read_body_armed 'export GATE_ARMED=1' "${body}" "${EXPORT_ENV_MSG}"
   ((inherited_idx >= 0)) && read_body_armed 'HOME=.' "${body}" "${INHERITED_ENV_MSG}"
 done
 
@@ -3446,6 +3462,17 @@ if ((export_idx < 0 && (${#fn_names[@]} || sets_trap))); then
   done
 fi
 
+# A setting in front of a special builtin reaches as far as an export does.
+# Decided after the rules above, which say more about the strings they refuse.
+# The earlier of the two positions counts: an export written after git must not
+# hide the setting in front of it.
+if ((special_idx >= 0 && (export_idx < 0 || special_idx < export_idx))); then
+  export_idx=${special_idx}
+  setting_reach "${export_idx}"
+  export_reach=${reach}
+  ((gate_idx > export_reach)) && refuse "${EXPORT_ENV_MSG}"
+fi
+
 # An `exec` that opens a file for the shell itself. `exec <.env` makes the
 # file the shell's standard input and `exec 3<.env` its descriptor 3, so
 # every later command of the string inherits it: `exec <.env; git log
@@ -4599,8 +4626,26 @@ if ((takes_input)); then
   for ((idx = 0; idx < ${#words[@]}; idx++)); do
     ((${body_flags[idx]:-0} && ${gated_words[idx]:-0})) || continue
     ((fed_exports)) && refuse "${EXPORT_ENV_MSG}"
+    ((body_special)) && refuse "${EXPORT_ENV_MSG}"
     ((fed_inherited)) && refuse "${INHERITED_ENV_MSG}"
     ((fed_leaves || input_moved)) && refuse "${DIRECTORY_CHANGE_MSG}"
+  done
+  # A quoted substitution in a body is one quoted word to the split, and the
+  # walk that collects them skips a quoted here-document. Walk each such word
+  # here: `bash <<'E'` with `export NAME=value` and `x="$(git diff)"`.
+  for ((idx = 0; idx < ${#words[@]}; idx++)); do
+    ((${body_flags[idx]:-0})) || continue
+    [[ "${raw_words[idx]}" == *'$('* || "${raw_words[idx]}" == *'`'* ]] || continue
+    subst_bodies=() st_text="${raw_words[idx]}" st_pos=0 st_level=0 st_origin=-1
+    st_normal || true
+    for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
+      [[ "${body}" == *[![:space:]]* ]] || continue
+      read_alone "${body}"
+      ((fed_exports || body_special || export_idx >= 0)) &&
+        read_body_armed 'export GATE_ARMED=1' "${body}" "${EXPORT_ENV_MSG}"
+      ((fed_inherited || inherited_idx >= 0)) &&
+        read_body_armed 'HOME=.' "${body}" "${INHERITED_ENV_MSG}"
+    done
   done
   # `bash -a <<'EOF'`: every assignment of the body is exported.
   if ((input_allexport)); then

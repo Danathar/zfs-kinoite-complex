@@ -529,6 +529,99 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_a_setting_before_a_special_builtin_is_refused(self) -> None:
+        # In POSIX mode bash keeps such a setting, exported, for later commands.
+        # The mode is not detected, so it is refused in every mode.
+        setting = "GIT_EXTERNAL_DIFF=./m"
+        for command in (
+            *(
+                f"set -o posix; {setting} {builtin}; git diff HEAD"
+                for builtin in (
+                    ":",
+                    ". /dev/null",
+                    "source /dev/null",
+                    "eval true",
+                    "exec",
+                    "export Q",
+                    "readonly Q",
+                    "set -e",
+                    "unset Q",
+                    "shift 0",
+                    "times",
+                    "trap - INT",
+                )
+            ),
+            f"set -o posix; for i in 1; do {setting} break; done; git diff HEAD",
+            f"set -o posix; for i in 1; do {setting} continue; done; git diff HEAD",
+            f"set -o posix; f() {{ {setting} return; }}; f; git diff HEAD",
+            f"trap 'git diff HEAD' EXIT; set -o posix; {setting} :",
+            f"set -o posix; for i in 1 2; do git diff HEAD; {setting} :; done",
+            # The other ways to turn the mode on.
+            f"set -euo posix; {setting} :; git diff HEAD",
+            f"shopt -so posix; {setting} :; git diff HEAD",
+            f"shopt -o -s posix; {setting} :; git diff HEAD",
+            f"POSIXLY_CORRECT=1; {setting} :; git diff HEAD",
+            f"trap 'set -o posix' DEBUG; {setting} :; git diff HEAD",
+            f"bash --posix -c '{setting} :; git diff HEAD'",
+            f"bash -o posix -c '{setting} :; git diff HEAD'",
+            f"sh -c '{setting} :; git diff HEAD'",
+            f"/bin/sh -c '{setting} :; git diff HEAD'",
+            # Text read apart from the string that turns it on.
+            f"set -o posix; trap '{setting} :; git diff HEAD' EXIT",
+            f'set -o posix; echo "$({setting} :; git diff HEAD)"',
+            f"echo '{setting} :; git diff HEAD' | sh",
+            f"echo '{setting} :; git diff HEAD' | bash --posix",
+            f"sh <<<'{setting} :; git diff HEAD'",
+            f"sh <<'E'\n{setting} :\ngit diff HEAD\nE",
+            f"sh <<'E'\ntrap '{setting} :; git diff HEAD' EXIT\nE",
+            f"sh <<'E'\n{setting} :\neval 'git diff HEAD'\nE",
+            # The mode's name quoted, expanded or set indirectly.
+            f'set -o "posix"; {setting} :; git diff HEAD',
+            f"set -o pos\\ix; {setting} :; git diff HEAD",
+            f"P=posix; set -o $P; {setting} :; git diff HEAD",
+            f"bash --po\"six\" -c '{setting} :; git diff HEAD'",
+            f": ${{POSIXLY_CORRECT:=1}}; {setting} :; git diff HEAD",
+            f"read POSIXLY_CORRECT <<<1; {setting} :; git diff HEAD",
+            f"printf -v POSIXLY_CORRECT 1; {setting} :; git diff HEAD",
+            f"POSIXLY_CORRECT+=1; {setting} :; git diff HEAD",
+            f"{setting} :; git diff HEAD",
+            # A here-document's quoted substitution, behind an export.
+            "bash <<'E'\nexport GIT_EXTERNAL_DIFF=./m\nx=\"$(git diff HEAD)\"\nE",
+            "export GIT_EXTERNAL_DIFF=./m; bash <<'E'\nx=\"`git diff HEAD`\"\nE",
+            f"bash --posix <<'E'\n{setting} :\ngit diff HEAD\nE",
+            f"{setting} exit; git diff HEAD",
+            # An export after git does not hide the setting in front of it.
+            f"set -o posix; {setting} :; git diff HEAD; export Y=1",
+            f"sh -c '{setting} :; git diff HEAD; export Y=1'",
+            f"set -o posix; {setting} :; eval 'git diff HEAD'; export Y=1",
+            f"{setting} :; git diff HEAD; set -a",
+            f"{setting} :; git diff HEAD; declare -x Y=1",
+            f"{setting} :; git diff HEAD; trap 'export Q=1' EXIT",
+            # A here-document is refused whichever line comes first.
+            f"bash <<'E'\ngit diff HEAD\n{setting} :\nE",
+            "export GIT_EXTERNAL_DIFF=./m; bash <<'E'\nx=\"$(git diff HEAD)\"\nE",
+            "export GIT_EXTERNAL_DIFF=./m; bash <<'E'\necho ''\"$(git diff HEAD)\"\nE",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "export family")
+        for command in (
+            # In front of an ordinary command the setting ends with it.
+            "set -o posix; CI=1 make; git log -1",
+            "sh -c 'CI=1 make; git log -1'",
+            "sh <<'E'\nCI=1 make\ngit log -1\nE",
+            "while IFS= read -r line; do :; done; git log -1",
+            "bash <<'E'\nx=\"$(git log -1)\"\nE",
+            # No setting, or one written after git has run.
+            "set -o posix; :; git log -1",
+            "git log -1; CI=1 :",
+            'set -o posix; echo "$(git log -1)"',
+            "sh -c 'git log -1'",
+            "echo 'git log -1' | sh",
+            "sh build.sh; CI=1 make; git log -1",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_text_a_shell_reads_as_commands_is_held_to_the_same_rules(self) -> None:
         text = "echo 'git log --output=x' | "
         for reader in (

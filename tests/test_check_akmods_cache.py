@@ -691,7 +691,10 @@ class RequireMatchModeTests(unittest.TestCase):
         self.assertIn("even after a rebuild", message)
         # The run hands the fork both values, so the message must send the
         # reader to the fork, not to a version lookup the fork no longer does.
-        self.assertIn("KERNEL_RELEASE and ZFS_VERSION", message)
+        # The kernel travels in cache.json: the fork reads no KERNEL_RELEASE.
+        self.assertIn("kernel in a seeded cache.json", message)
+        self.assertIn("version as ZFS_VERSION", message)
+        self.assertNotIn("KERNEL_RELEASE", message)
         self.assertNotIn("resolves its own", message)
 
     def test_require_match_is_silent_when_the_rebuilt_cache_matches(self) -> None:

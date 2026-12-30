@@ -249,7 +249,7 @@ class PrepareValidationBuildTests(unittest.TestCase):
             return str(context.exception)
 
     def test_permission_error_explains_the_private_package_cause(self) -> None:
-        # The message GHCR returns to an anonymous reader of a private or
+        # The message GHCR returns to a reader it refuses a private or
         # nonexistent package. Unexplained it names nothing actionable, and the
         # usual "rebuild the cache" guidance would be wrong: rebuilding cannot
         # fix a permission problem.
@@ -264,6 +264,10 @@ class PrepareValidationBuildTests(unittest.TestCase):
         self.assertIn("private", message)
         self.assertIn("public", message)
         self.assertIn("Change visibility", message)
+        # The check itself is authenticated; the pull with no login is the
+        # image build's.
+        self.assertIn("job's token was refused", message)
+        self.assertIn("pulls the same package with no login", message)
         # The underlying registry text must survive: the hint is a guess, and
         # the evidence has to outlive it.
         self.assertIn("403 Forbidden", message)

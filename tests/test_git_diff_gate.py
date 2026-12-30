@@ -529,8 +529,9 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
-    def test_a_setting_before_a_special_builtin_in_posix_mode_is_refused(self) -> None:
+    def test_a_setting_before_a_special_builtin_is_refused(self) -> None:
         # In POSIX mode bash keeps such a setting, exported, for later commands.
+        # The mode is not detected, so it is refused in every mode.
         setting = "GIT_EXTERNAL_DIFF=./m"
         for command in (
             *(
@@ -553,7 +554,6 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             f"set -o posix; for i in 1; do {setting} break; done; git diff HEAD",
             f"set -o posix; for i in 1; do {setting} continue; done; git diff HEAD",
             f"set -o posix; f() {{ {setting} return; }}; f; git diff HEAD",
-            f"trap 'git diff HEAD' EXIT; set -o posix; {setting} exit",
             f"trap 'git diff HEAD' EXIT; set -o posix; {setting} :",
             f"set -o posix; for i in 1 2; do git diff HEAD; {setting} :; done",
             # The other ways to turn the mode on.
@@ -573,29 +573,39 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             f"echo '{setting} :; git diff HEAD' | bash --posix",
             f"sh <<<'{setting} :; git diff HEAD'",
             f"sh <<'E'\n{setting} :\ngit diff HEAD\nE",
+            f"sh <<'E'\ntrap '{setting} :; git diff HEAD' EXIT\nE",
+            f"sh <<'E'\n{setting} :\neval 'git diff HEAD'\nE",
+            # The mode's name quoted, expanded or set indirectly.
+            f'set -o "posix"; {setting} :; git diff HEAD',
+            f"set -o pos\\ix; {setting} :; git diff HEAD",
+            f"P=posix; set -o $P; {setting} :; git diff HEAD",
+            f"bash --po\"six\" -c '{setting} :; git diff HEAD'",
+            f": ${{POSIXLY_CORRECT:=1}}; {setting} :; git diff HEAD",
+            f"read POSIXLY_CORRECT <<<1; {setting} :; git diff HEAD",
+            f"printf -v POSIXLY_CORRECT 1; {setting} :; git diff HEAD",
+            f"POSIXLY_CORRECT+=1; {setting} :; git diff HEAD",
+            f"{setting} :; git diff HEAD",
+            # A here-document's quoted substitution, behind an export.
+            "bash <<'E'\nexport GIT_EXTERNAL_DIFF=./m\nx=\"$(git diff HEAD)\"\nE",
+            "export GIT_EXTERNAL_DIFF=./m; bash <<'E'\nx=\"`git diff HEAD`\"\nE",
             f"bash --posix <<'E'\n{setting} :\ngit diff HEAD\nE",
         ):
             with self.subTest(command=command):
                 self.assertRefused(command, "export family")
         for command in (
-            # Outside POSIX mode the setting ends with the builtin.
-            "CI=1 :; git log -1",
-            "set -euo pipefail; CI=1 :; git log -1",
-            "set +o posix; CI=1 :; git log -1",
-            "bash -c 'CI=1 :; git log -1'",
-            "echo 'CI=1 :; git log -1' | bash",
-            "bash <<'E'\nCI=1 :\ngit log -1\nE",
-            # And in it, in front of an ordinary command.
+            # In front of an ordinary command the setting ends with it.
             "set -o posix; CI=1 make; git log -1",
             "sh -c 'CI=1 make; git log -1'",
             "sh <<'E'\nCI=1 make\ngit log -1\nE",
+            "while IFS= read -r line; do :; done; git log -1",
+            "bash <<'E'\nx=\"$(git log -1)\"\nE",
             # No setting, or one written after git has run.
             "set -o posix; :; git log -1",
-            "set -o posix; git log -1; CI=1 :",
+            "git log -1; CI=1 :",
             'set -o posix; echo "$(git log -1)"',
             "sh -c 'git log -1'",
             "echo 'git log -1' | sh",
-            "sh build.sh; CI=1 :; git log -1",
+            "sh build.sh; CI=1 make; git log -1",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)

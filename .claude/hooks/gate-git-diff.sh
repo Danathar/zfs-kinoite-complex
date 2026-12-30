@@ -277,16 +277,6 @@ command_string="$(printf '%s' "${payload}" | jq -r '.tool_input.command // empty
   refuse 'blocked: this PreToolUse hook could not parse the tool payload as JSON, so it cannot tell whether the call reads a denied path. It refuses rather than letting the call through uninspected.'
 
 [[ -n "${command_string}" ]] || exit 0
-# Text that puts a shell in POSIX mode, where an assignment in front of a special
-# builtin stays set and exported: `set -o posix; NAME=value :; git diff`. Looked
-# for anywhere in the string, a trap's action and an eval's text included, which
-# can only over-refuse.
-text_posix_re='POSIXLY_CORRECT=|--posix|-[A-Za-z]*o[A-Za-z]*[[:space:]]+(-[A-Za-z]+[[:space:]]+)?posix'
-# Also set by `gate_alone` for text a POSIX mode shell runs. It is an argument
-# and not a `set -o posix` written before the text, because another command in
-# front of a `cd` changes how the directory rules read it.
-posix=0
-[[ "${3-}" == posix=1 || "${command_string}" =~ ${text_posix_re} ]] && posix=1
 # The directory the command runs in: the payload's cwd, which is the directory
 # the Bash tool kept from an earlier call, or this process's own when the
 # payload names none. A session outside the checkout runs git outside any
@@ -324,11 +314,11 @@ gate_self="${BASH_SOURCE[0]}"
 # is the run's, and its refusal reason is printed on stdout. A run that passes
 # prints `gate-dir-changed` there instead when the text may make a directory
 # entry (see `dir_changed`), and `gate-dir-left` when it may leave the checkout
-# (see `left`). The text is read in POSIX mode when `posix` is set here.
+# (see `left`).
 gate_alone() {
   # shellcheck disable=SC2069 # stderr is the reason to keep, stdout is dropped
   jq -cn --arg c "$1" --arg d "${session_dir:-${session_cwd}}" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' |
-    "${BASH:-bash}" "${gate_self}" --within-budget --report-dir-change "posix=${posix}" 2>&1 >/dev/null
+    "${BASH:-bash}" "${gate_self}" --within-budget --report-dir-change 2>&1 >/dev/null
 }
 
 # Quoted command substitutions, read as commands of their own. A `$(...)` or
@@ -1811,7 +1801,7 @@ COSIGN_EXPAND_MSG='blocked: a brace bash could expand, a $ or a backtick in a wo
 SKOPEO_CONF_MSG='blocked: skopeo --registries-conf FILE (and the = form) hands skopeo a registries file of the caller'"'"'s choosing, and skopeo parses it as TOML before it contacts a registry and quotes what it could not read back on error -- `skopeo inspect --registries-conf ./.env docker://x` prints a .env key and its value, past the Read(...) deny rules in .claude/settings.json, which gate the Read tool and not the shell. It also re-points where image names resolve. It is a global option, so every skopeo subcommand takes it, and Bash(skopeo inspect:*) approves the whole command line with no prompt. Nothing in this repository passes it. Run the command without the option.'
 
 # shellcheck disable=SC2016 # the message quotes shell spellings as literal text
-EXPORT_ENV_MSG='blocked: an assignment made by the export family (`export NAME=value`, `declare -x`, `typeset -x`, `readonly`) reaches a later command of the same string exactly as a leading `NAME=value` does, and this string arms one and then runs git or an allow-listed command: `export GIT_EXTERNAL_DIFF=prog; git diff HEAD~1 HEAD` runs prog once per changed path while no word of the git invocation carries an assignment at all. The value may stand apart from the export (`NAME=value; export NAME`, `export NAME; read NAME`), so exporting a name the string mentions a second time counts too, and so does a shell told to export everything (`set -a`, `shopt -so allexport`, `bash -a`), and so does an assignment in front of a special builtin in POSIX mode (`set -o posix; NAME=value :`). The builtin is refused rather than its options read, because the flag that exports has several spellings (-x, -gx, an earlier `declare -x NAME` with a plain `NAME=value` after it) and a half-modelled option list is a gate that disagrees with bash in some other direction. Only a string that also runs one of those commands is refused; an export on its own is not this gate'"'"'s business, and does not need to be -- a PreToolUse hook reads one command string, and Claude Code'"'"'s own permission matcher already holds every later command of that same string to its own allow rule, on every recognized separator (`;`, `&&`, `||`, `|`, `|&`, `&`, a newline): the export half of `git status; export FOO=1` prompts on its own account whether or not this gate says anything about it.'
+EXPORT_ENV_MSG='blocked: an assignment made by the export family (`export NAME=value`, `declare -x`, `typeset -x`, `readonly`) reaches a later command of the same string exactly as a leading `NAME=value` does, and this string arms one and then runs git or an allow-listed command: `export GIT_EXTERNAL_DIFF=prog; git diff HEAD~1 HEAD` runs prog once per changed path while no word of the git invocation carries an assignment at all. The value may stand apart from the export (`NAME=value; export NAME`, `export NAME; read NAME`), so exporting a name the string mentions a second time counts too, and so does a shell told to export everything (`set -a`, `shopt -so allexport`, `bash -a`), and so does an assignment in front of a special builtin, which POSIX mode keeps (`NAME=value :`). The builtin is refused rather than its options read, because the flag that exports has several spellings (-x, -gx, an earlier `declare -x NAME` with a plain `NAME=value` after it) and a half-modelled option list is a gate that disagrees with bash in some other direction. Only a string that also runs one of those commands is refused; an export on its own is not this gate'"'"'s business, and does not need to be -- a PreToolUse hook reads one command string, and Claude Code'"'"'s own permission matcher already holds every later command of that same string to its own allow rule, on every recognized separator (`;`, `&&`, `||`, `|`, `|&`, `&`, a newline): the export half of `git status; export FOO=1` prompts on its own account whether or not this gate says anything about it.'
 
 # Whether the string names variable $1 at two places or more. `export NAME`
 # carries no value, and the value can come from `NAME=value`, `read`, `printf
@@ -1975,6 +1965,7 @@ cmd_xargs=0   # an xargs in its wrapper chain appends words this gate never sees
 cmd_gh_jq=0   # the next word of this gh command is its --jq/-q filter
 cmd_stack=()  # the outer command's state, while a `$(...)` is being read
 export_idx=-1 # the first word that an export-family command assigns
+special_idx=-1 # the first special builtin with an assignment in front of it
 allexport=0   # `set -a`/`set -o allexport` ran: every later bare assignment exports
 inherited_idx=-1 # the first bare assignment to HOME, XDG_CONFIG_HOME or PATH
 gate_idx=-1   # the last word at which a gated command or git is running
@@ -2047,14 +2038,15 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
   # Like an assignment it is decided when the command ends, once its name --
   # git, a gated prefix, or anything else -- is known.
   ((${xargs_words[idx]:-0})) && cmd_xargs=1
-  # In POSIX mode an assignment in front of a special builtin is an export. Read
-  # before the name test below, which steps over `exec` as a wrapper. Behind
+  # In POSIX mode an assignment in front of a special builtin is an export. The
+  # mode has too many spellings to detect (`sh`, `set -o "posix"`, `printf -v
+  # POSIXLY_CORRECT 1`), so it is taken as on. Read before the name test below, which steps over `exec` as a wrapper. Behind
   # `command` or `builtin` bash drops the setting; refused all the same.
   if ((cmd_assign && cmd_head == 0)); then
     case "${words[idx]}" in
     : | . | source | eval | exec | exit | return | break | continue | \
       export | readonly | set | unset | shift | times | trap)
-      ((posix && export_idx < 0)) && export_idx=${idx}
+      ((special_idx < 0)) && special_idx=${idx}
       ((${body_flags[idx]:-0})) && body_special=1
       ;;
     *) ;;
@@ -2214,7 +2206,7 @@ check_gated_command
 # over-refusing direction.
 for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
   [[ "${body}" == *[![:space:]]* ]] || continue
-  ((export_idx >= 0)) && read_body_armed 'export GATE_ARMED=1' "${body}" "${EXPORT_ENV_MSG}"
+  ((export_idx >= 0 || special_idx >= 0)) && read_body_armed 'export GATE_ARMED=1' "${body}" "${EXPORT_ENV_MSG}"
   ((inherited_idx >= 0)) && read_body_armed 'HOME=.' "${body}" "${INHERITED_ENV_MSG}"
 done
 
@@ -3470,6 +3462,15 @@ if ((export_idx < 0 && (${#fn_names[@]} || sets_trap))); then
   done
 fi
 
+# A setting in front of a special builtin reaches as far as an export does.
+# Decided after the rules above, which say more about the strings they refuse.
+if ((export_idx < 0 && special_idx >= 0)); then
+  export_idx=${special_idx}
+  setting_reach "${export_idx}"
+  export_reach=${reach}
+  ((gate_idx > export_reach)) && refuse "${EXPORT_ENV_MSG}"
+fi
+
 # An `exec` that opens a file for the shell itself. `exec <.env` makes the
 # file the shell's standard input and `exec 3<.env` its descriptor 3, so
 # every later command of the string inherits it: `exec <.env; git log
@@ -4098,10 +4099,8 @@ own_substitution_makes_entry() {
 # substitution's body is: `ln -s / t; sh -c 'cd t && git diff -- x .env'`
 # follows the link. Only earlier commands and the command's own substitutions
 # count here, so `sh -c 'cd tests && git log -1'` on its own is allowed.
-# $2 is 1 when the shell that runs the command is in POSIX mode; `gate_alone`
-# reads the `posix` set here.
 read_alone() {
-  local inner="$1" armed='' reason status in_tick=0 posix=$((posix || ${2:-0}))
+  local inner="$1" armed='' reason status in_tick=0
   if may_change_directory "${inner}"; then
     ((${#seg_stack[@]})) && [[ "${seg_stack[-1]}" == 'b '* ]] && in_tick=1
     if ((dir_changed_at >= 0 && idx > dir_changed_at)) ||
@@ -4200,8 +4199,6 @@ reset_segment() {
 
 # A shell started with allexport on: `bash -a`, `sh -ac`, `bash -o allexport`.
 allexport_shell_re='(^|[ /])r?(ba|da|k|z)?sh (.* )?(-[A-Za-z]*a[A-Za-z]*|allexport) '
-# A shell started as `sh`, which is bash in POSIX mode on Fedora.
-posix_shell_re='(^|[ /])sh '
 seg_stack=() # the outer command's state while a nested one is read
 reset_segment
 for ((idx = 0; idx < ${#words[@]}; idx++)); do
@@ -4337,10 +4334,7 @@ for ((idx = 0; idx < ${#words[@]}; idx++)); do
       typed="${words[k]} ${typed}"
     done
     [[ "${typed}" =~ ${allexport_shell_re} ]] && text="set -a; ${text}"
-    # `sh -c TEXT` runs TEXT in POSIX mode.
-    text_posix=0
-    [[ "${typed}" =~ ${posix_shell_re} ]] && text_posix=1
-    read_alone "${text}" "${text_posix}"
+    read_alone "${text}"
   done
 done
 finish_segment
@@ -4371,7 +4365,6 @@ is_input_path() {
 input_reader_re='(^|[^A-Za-z0-9_.-])(sh|bash|rbash|dash|ash|ksh|zsh|source|eval|\.)($|[^A-Za-z0-9_.-])'
 input_moved=0     # a program starts such a shell in another folder
 input_allexport=0 # such a shell exports every assignment (`bash -a`)
-input_posix=0     # such a shell is `sh`
 c_sourcing=()     # each `-c` text that runs its input in its own shell
 # shellcheck disable=SC2016 # the literal `$` is looked for
 c_sources_re='(^|[^A-Za-z0-9_.-])((source|\.)[[:space:]]+[^;&|]*(/dev/stdin|/dev/fd/|/proc/self/fd/|<\()|eval[[:space:]][^;&|]*[$`])'
@@ -4398,7 +4391,6 @@ for ((idx = 0; idx <= ${#words[@]}; idx++)); do
     # A shell with no script to run reads its commands from standard input.
     [[ "${shell_state}" == shell ]] && note_input_shell
     ((shell_took)) && [[ "${shell_line}" =~ ${allexport_shell_re} ]] && input_allexport=1
-    ((shell_took)) && [[ "${shell_line}" =~ ${posix_shell_re} ]] && input_posix=1
     reset_shell
     continue
   fi
@@ -4536,7 +4528,6 @@ note_fed_text() {
 read_fed_text() {
   # shellcheck disable=SC2016 # the backticks quote command spellings for the reader
   local fed="$1" UNLISTED_TAIL='A shell in this string (`bash`, `source /dev/stdin`, `eval "$line"`) takes its commands from input, so the text echo, printf or a here-string supplies is read as the command it becomes. Run the command on its own instead, or give the shell a script file.'
-  local posix=$((posix || input_posix)) # read by `gate_alone`
   # Text that `source` runs sets variables for the commands after it.
   setting_reach "${idx}"
   if ((sources_input && gate_idx > reach)); then
@@ -4633,9 +4624,26 @@ if ((takes_input)); then
   for ((idx = 0; idx < ${#words[@]}; idx++)); do
     ((${body_flags[idx]:-0} && ${gated_words[idx]:-0})) || continue
     ((fed_exports)) && refuse "${EXPORT_ENV_MSG}"
-    ((input_posix && body_special)) && refuse "${EXPORT_ENV_MSG}"
+    ((body_special)) && refuse "${EXPORT_ENV_MSG}"
     ((fed_inherited)) && refuse "${INHERITED_ENV_MSG}"
     ((fed_leaves || input_moved)) && refuse "${DIRECTORY_CHANGE_MSG}"
+  done
+  # A quoted substitution in a body is one quoted word to the split, and the
+  # walk that collects them skips a quoted here-document. Walk each such word
+  # here: `bash <<'E'` with `export NAME=value` and `x="$(git diff)"`.
+  for ((idx = 0; idx < ${#words[@]}; idx++)); do
+    ((${body_flags[idx]:-0})) || continue
+    [[ "${raw_words[idx]}" == *'$('* || "${raw_words[idx]}" == *'`'* ]] || continue
+    subst_bodies=() st_text="${raw_words[idx]}" st_pos=0 st_level=0 st_origin=-1
+    st_normal || true
+    for body in "${subst_bodies[@]+"${subst_bodies[@]}"}"; do
+      [[ "${body}" == *[![:space:]]* ]] || continue
+      read_alone "${body}"
+      ((fed_exports || body_special || export_idx >= 0)) &&
+        read_body_armed 'export GATE_ARMED=1' "${body}" "${EXPORT_ENV_MSG}"
+      ((fed_inherited || inherited_idx >= 0)) &&
+        read_body_armed 'HOME=.' "${body}" "${INHERITED_ENV_MSG}"
+    done
   done
   # `bash -a <<'EOF'`: every assignment of the body is exported.
   if ((input_allexport)); then

@@ -590,6 +590,13 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             "export GIT_EXTERNAL_DIFF=./m; bash <<'E'\nx=\"`git diff HEAD`\"\nE",
             f"bash --posix <<'E'\n{setting} :\ngit diff HEAD\nE",
             f"{setting} exit; git diff HEAD",
+            # An export after git does not hide the setting in front of it.
+            f"set -o posix; {setting} :; git diff HEAD; export Y=1",
+            f"sh -c '{setting} :; git diff HEAD; export Y=1'",
+            f"set -o posix; {setting} :; eval 'git diff HEAD'; export Y=1",
+            f"{setting} :; git diff HEAD; set -a",
+            f"{setting} :; git diff HEAD; declare -x Y=1",
+            f"{setting} :; git diff HEAD; trap 'export Q=1' EXIT",
             # A here-document is refused whichever line comes first.
             f"bash <<'E'\ngit diff HEAD\n{setting} :\nE",
             "export GIT_EXTERNAL_DIFF=./m; bash <<'E'\nx=\"$(git diff HEAD)\"\nE",

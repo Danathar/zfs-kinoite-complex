@@ -3464,7 +3464,9 @@ fi
 
 # A setting in front of a special builtin reaches as far as an export does.
 # Decided after the rules above, which say more about the strings they refuse.
-if ((export_idx < 0 && special_idx >= 0)); then
+# The earlier of the two positions counts: an export written after git must not
+# hide the setting in front of it.
+if ((special_idx >= 0 && (export_idx < 0 || special_idx < export_idx))); then
   export_idx=${special_idx}
   setting_reach "${export_idx}"
   export_reach=${reach}

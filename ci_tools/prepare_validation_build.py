@@ -38,10 +38,11 @@ def main() -> None:
 
     # A permission error escapes as a bare skopeo failure, which lands before the
     # guidance below and so never reaches it; the log would show only a raw
-    # bearer-token 403. This workflow reads the cache anonymously (no registry
-    # login), so on a fork whose GHCR package is private -- the default for a new
-    # package -- that is exactly what happens. Everything that is not
-    # permission-shaped propagates untouched.
+    # bearer-token 403. This check reads the cache with the job's token, which a
+    # fork's private GHCR package -- the default for a new package -- can still
+    # refuse. Making the package public is the fix either way: the image build
+    # pulls it again from inside the build container, with no login. Everything
+    # that is not permission-shaped propagates untouched.
     try:
         status = inspect_akmods_cache(
             image_org=image_org,
@@ -58,8 +59,9 @@ def main() -> None:
             f"ghcr.io/{image_org}/{source_repo}: the registry refused the request.\n"
             "\n"
             "This is a permission error, not a missing or stale cache, so "
-            "rebuilding the cache will not fix it. Validation runs read that "
-            "package anonymously, which only works while it is public.\n"
+            "rebuilding the cache will not fix it. This job's token was refused, "
+            "and the image build then pulls the same package with no login, which "
+            "only works while it is public.\n"
             "\n"
             "If you are running this in a fork of this repository, that is the "
             "likely cause: GitHub creates a new GHCR package as private. Set it "

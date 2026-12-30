@@ -3426,9 +3426,20 @@ left_reach=${reach}
 # body or not. A string that exports is not read again: the rule above has
 # decided it, and the second reading is such a string, so there is no third. A
 # function an earlier Bash call defined is not seen.
-if ((export_idx < 0 && ${#fn_names[@]})); then
+#
+# A trap's action that fires while `exit`, `source`, `.` or `eval` runs gets
+# the assignment in front of it too: `trap 'git diff HEAD' EXIT;
+# GIT_EXTERNAL_DIFF=./x exit` runs ./x. So in a string with the word `trap` in
+# it, those four count as a call of a function does. Which event the trap is
+# for is not read. In front of any other command bash does not hand the
+# assignment to the action.
+trap_re='(^|[^A-Za-z0-9_./-])trap[^A-Za-z0-9_./-]'
+setting_carriers=()
+((${#fn_names[@]})) && setting_carriers=("${fn_names[@]}" eval)
+[[ "${command_string}" =~ ${trap_re} ]] && setting_carriers+=(exit source . eval)
+if ((export_idx < 0 && ${#setting_carriers[@]})); then
   for name in "${assigned_names[@]+"${assigned_names[@]}"}"; do
-    for fn_name in "${fn_names[@]}" eval; do
+    for fn_name in "${setting_carriers[@]}"; do
       [[ "${name}" == "${fn_name}" ]] || continue
       gate_alone "export GATE_ARMED=1"$'\n'"${command_string}" >/dev/null || refuse "${GATED_ENV_MSG}"
       break 2

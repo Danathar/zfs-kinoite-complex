@@ -467,6 +467,18 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             ("f() { bash -c 'git diff HEAD'; }; GIT_EXTERNAL_DIFF=./p f", assigned),
             ('f() { echo "$(git diff HEAD)"; }; GIT_EXTERNAL_DIFF=./p f', assigned),
             ("f() { bash -c 'git diff HEAD'; }; export GIT_EXTERNAL_DIFF=./p; f", exported),
+            # A trap's action gets what stands in front of the builtin it fires in.
+            ("trap 'git diff HEAD' EXIT; GIT_EXTERNAL_DIFF=./p exit", assigned),
+            ("trap 'git diff HEAD' EXIT; GIT_EXTERNAL_DIFF=./p exit 1", assigned),
+            ("make; trap 'git diff HEAD' EXIT; GIT_EXTERNAL_DIFF=./p exit", assigned),
+            ("trap 'git diff HEAD' EXIT; GIT_EXTERNAL_DIFF=./p builtin exit", assigned),
+            ("trap 'git diff HEAD' EXIT; GIT_EXTERNAL_DIFF=./p command exit", assigned),
+            ("trap 'git diff HEAD' RETURN; GIT_EXTERNAL_DIFF=./p source /dev/null", assigned),
+            ("trap 'git diff HEAD' RETURN; GIT_EXTERNAL_DIFF=./p . /dev/null", assigned),
+            ("trap 'git diff HEAD' ERR; GIT_EXTERNAL_DIFF=./p eval false", assigned),
+            ("trap 'bash -c \"git diff HEAD\"' EXIT; GIT_EXTERNAL_DIFF=./p exit", assigned),
+            ("eval \"trap 'git diff HEAD' EXIT\"; GIT_EXTERNAL_DIFF=./p exit", assigned),
+            ("trap 'git diff HEAD' EXIT\nGIT_EXTERNAL_DIFF=./p exit", assigned),
         ):
             with self.subTest(command=command):
                 self.assertRefused(command, reason)
@@ -486,6 +498,11 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             "f() { make; }; CI=1 f",
             "f() { git log -1; }; CI=1 make",
             "CI=1 bash tests/x.sh; git log -1",
+            "trap 'git log -1' EXIT; exit",
+            "trap 'git log -1' EXIT; CI=1 make",
+            "trap 'rm -f x' EXIT; CI=1 exit",
+            "git log -1 -- scripts/trap.sh; CI=1 source x.sh",
+            "git log -1; CI=1 source x.sh",
         ):
             with self.subTest(command=command):
                 self.assertAllowed(command)

@@ -490,6 +490,45 @@ class LaterAndFedCommandTests(GateRunner, unittest.TestCase):
             with self.subTest(command=command):
                 self.assertAllowed(command)
 
+    def test_a_setting_a_trap_action_runs_under_is_refused(self) -> None:
+        # The action runs while the builtin does, with the setting in front of it.
+        setting = "GIT_EXTERNAL_DIFF=./m"
+        for command in (
+            f"trap 'git diff HEAD' EXIT; {setting} exit",
+            f"trap 'git diff HEAD' EXIT; {setting} exit 0",
+            f"trap 'git diff HEAD' EXIT; {setting} builtin exit",
+            f"trap 'git diff HEAD' EXIT; {setting} command exit",
+            f"trap 'git diff HEAD' EXIT; {setting} command -p exit",
+            f"command trap 'git diff HEAD' EXIT; {setting} exit",
+            f"trap 'git diff HEAD' RETURN; {setting} source /dev/null",
+            f"trap 'git diff HEAD' RETURN; {setting} . /dev/null",
+            f"trap 'git diff HEAD' RETURN; {setting} builtin source /dev/null",
+            f"trap 'git diff HEAD' RETURN; {setting} command . /dev/null",
+            f"trap 'git diff HEAD' ERR; {setting} eval false",
+            f"trap 'git diff HEAD' DEBUG; {setting} eval true",
+            f"trap 'git diff HEAD' DEBUG; {setting} builtin eval true",
+        ):
+            with self.subTest(command=command):
+                self.assertRefused(command, "an assignment before a command")
+        for command in (
+            "trap 'git log -1' EXIT; exit 1",
+            "trap 'git log -1' RETURN; source /dev/null",
+            "trap 'git log -1' DEBUG; eval true",
+            # In front of an ordinary command the setting does not reach the action.
+            "trap 'git log -1' EXIT; CI=1 true",
+            "trap 'git log -1' EXIT; CI=1 echo exit",
+            # The action runs no git.
+            "trap 'echo done' EXIT; CI=1 exit",
+            "trap 'rm -f x' RETURN; CI=1 source /dev/null",
+            # No trap is set.
+            "git log -1; CI=1 exit",
+            "git log -1; CI=1 source /dev/null",
+            "git log -1; CI=1 eval true",
+            "echo trap; git log -1; CI=1 exit",
+        ):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
+
     def test_text_a_shell_reads_as_commands_is_held_to_the_same_rules(self) -> None:
         text = "echo 'git log --output=x' | "
         for reader in (

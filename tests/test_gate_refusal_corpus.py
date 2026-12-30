@@ -53,7 +53,7 @@ OPTIONAL_FIELDS = {"wraps", "cwd"}
 
 # SHA-256 of the canonical tests/fixtures/gate-refusal-corpus.json in
 # Danathar/atomic-image-builder. Copy the file from there; never edit it here.
-CANONICAL_SHA256 = "d1ecdb8485a088ba8aa649e0d27a79ffa585e03c54825eda199fb8d1667387eb"
+CANONICAL_SHA256 = "7d1c8166e410822f033a42510f575868e54c67262b13ec2acb40d2323982ceab"
 
 # Allow rows this gate refuses on purpose, with the reason. Each one is
 # asserted to still be refused, so loosening the gate fails here until the id

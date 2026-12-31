@@ -402,6 +402,11 @@ class MainTests(unittest.TestCase):
         self.assertEqual(booted, [f"ghcr.io/danathar/zfs-kinoite-complex@{self.DIGEST}"])
         self.assertTrue(result["passed"])
         self.assertIn(self.DIGEST, summary)
+        self.assertIn("**Passed**: ", summary)
+        self.assertIn("| Kernel | `7.2.11-200.fc44.x86_64` |", summary)
+        self.assertIn("\n| Check | Result | Detail |\n|---|---|---|\n", summary)
+        for name, _ in GUEST_CHECKS:
+            self.assertIn(f"| `{name}` | pass | `detail` |", summary)
 
     def test_the_digest_is_pulled_and_the_tag_is_recorded_beside_it(self) -> None:
         _, result, _, _ = self.run_main([passing_session()])
@@ -481,7 +486,8 @@ class MainTests(unittest.TestCase):
         self.assertEqual(len(booted), 1)
         self.assertFalse(result["passed"])
         self.assertIsInstance(error, CiToolError)
-        self.assertIn("module:zfs", summary)
+        self.assertIn("**Failed**: ", summary)
+        self.assertIn("| `module:zfs` | fail | `detail` |", summary)
         self.assertIn("bcvk output (tail)", summary)
         self.assertIn(f"{MARKER}DONE", summary.split("bcvk output (tail)", 1)[1])
 

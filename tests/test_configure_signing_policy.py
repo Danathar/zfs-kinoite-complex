@@ -252,6 +252,12 @@ class ConfigureSigningPolicyTests(unittest.TestCase):
             key_path = temp_root / "keys" / "zfs-kinoite-complex.pub"
             key_path.parent.mkdir(parents=True, exist_ok=True)
             key_path.write_text("public-key", encoding="utf-8")
+            # A build with a strict umask must not leave files only root can
+            # read: a rootless podman pull reads all three.
+            key_path.chmod(0o600)
+            registry_file = registries_dir / "ghcr.io-example-zfs-kinoite-complex.yaml"
+            registries_dir.mkdir()
+            registry_file.touch(mode=0o600)
 
             with patch.dict(
                 os.environ,
@@ -273,10 +279,12 @@ class ConfigureSigningPolicyTests(unittest.TestCase):
                 str(key_path),
             )
 
-            registry_file = registries_dir / "ghcr.io-example-zfs-kinoite-complex.yaml"
             registry_text = registry_file.read_text(encoding="utf-8")
             self.assertIn("ghcr.io/example/zfs-kinoite-complex", registry_text)
             self.assertIn("use-sigstore-attachments: true", registry_text)
+            for path in (policy_file, registry_file, key_path):
+                with self.subTest(path=path.name):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o644)
 
     def test_main_merges_into_an_existing_policy_document(self) -> None:
         """

@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -859,7 +860,7 @@ class RequireMatchModeTests(unittest.TestCase):
 
 class ReuseDecisionOutputTests(unittest.TestCase):
     """
-    Covers the two reuse-decision outcomes `RequireMatchModeTests` leaves out.
+    Covers the reuse-decision outputs `RequireMatchModeTests` does not read.
 
     `main()` has three non-strict endings and they are not interchangeable to a
     reader of the job log: no cache image at all, a cache that is missing the
@@ -892,6 +893,49 @@ class ReuseDecisionOutputTests(unittest.TestCase):
                 os.environ.pop("REQUIRE_MATCH", None)
                 main()
             return out.getvalue(), output_path.read_text(encoding="utf-8")
+
+    def test_reusable_cache_publishes_exists_true_and_the_checked_digest(self) -> None:
+        # `exists` decides whether the action rebuilds the cache, and the pinned ref is what
+        # later jobs build from when it does not. Losing either one is silent here: the step
+        # still succeeds.
+        image = "ghcr.io/danathar/zfs-kinoite-complex-akmods"
+        printed, output = self._run_main(
+            AkmodsCacheStatus(
+                source_image=f"{image}:main-43",
+                image_exists=True,
+                source_image_pinned=f"{image}@sha256:abc",
+                missing_release="",
+                required_zfs_version="2.4.4",
+                signature_verified=True,
+            )
+        )
+
+        values = dict(re.findall(r"^(\w+)<<(?:.*)\n(.*)\n", output, re.MULTILINE))
+        self.assertEqual(
+            values,
+            {
+                "exists": "true",
+                "akmods_image": f"{image}:main-43",
+                "akmods_image_pinned": f"{image}@sha256:abc",
+            },
+        )
+        self.assertIn("akmods rebuild can be skipped", printed)
+
+    def test_cache_without_the_kmod_is_reported_as_missing_it(self) -> None:
+        printed, output = self._run_main(
+            AkmodsCacheStatus(
+                source_image="ghcr.io/danathar/zfs-kinoite-complex-akmods:main-43",
+                image_exists=True,
+                source_image_pinned="ghcr.io/danathar/zfs-kinoite-complex-akmods@sha256:abc",
+                missing_release="6.18.16-200.fc43.x86_64",
+                required_zfs_version="2.4.4",
+            )
+        )
+
+        self.assertIn("\nfalse\n", output)
+        self.assertIn("has no kmod-zfs for primary kernel 6.18.16-200.fc43.x86_64", printed)
+        # Nothing was wrong with the signature, so the log must not send a reader there.
+        self.assertNotIn("cosign signature", printed)
 
     def test_absent_cache_image_writes_exists_false_and_says_so(self) -> None:
         printed, output = self._run_main(

@@ -120,6 +120,7 @@ class CopyHeldBaseTests(unittest.TestCase):
         version: str = VERSION,
         base_image_name: str = SOURCE_NAME,
         by_digest_readable: bool = True,
+        by_digest_digest: str = DIGEST,
         by_digest_refusal: Exception | None = None,
         tag_probe_refusal: Exception | None = None,
         gate_reason: str = "",
@@ -131,7 +132,8 @@ class CopyHeldBaseTests(unittest.TestCase):
 
         `tag_digest` is what the copy's version tag already holds (None: nothing yet).
         `copied_digest` is what that tag holds after a copy. `by_digest_readable` and
-        `by_digest_refusal` say what the token sees when it reads the copy by digest.
+        `by_digest_refusal` say what the token sees when it reads the copy by digest, and
+        `by_digest_digest` the digest the registry then reports.
         `tag_probe_refusal` is raised when the copy's version tag is probed before the copy.
         `gate_reason` is what the scheduled gate said when it started this run, and
         `gate_copy_ref` the copy it checked to say so. `run_attempt` is `GITHUB_RUN_ATTEMPT`; None
@@ -147,7 +149,7 @@ class CopyHeldBaseTests(unittest.TestCase):
             self.assertEqual(ref, COPY_BY_DIGEST)
             if by_digest_refusal is not None:
                 raise by_digest_refusal
-            return {"Digest": DIGEST} if by_digest_readable else None
+            return {"Digest": by_digest_digest} if by_digest_readable else None
 
         self.copy_calls: list = []
         with (
@@ -441,11 +443,20 @@ class CopyHeldBaseTests(unittest.TestCase):
                 )
 
     def test_a_run_on_a_copy_the_registry_does_not_return_fails(self) -> None:
-        with self.assertRaises(CiToolError):
+        # The message matters: the read-back check at the end also refuses a missing copy, so
+        # "it raised" would stay true with this check gone.
+        with self.assertRaisesRegex(CiToolError, "This run was resolved on .* returned 'nothing'"):
             self.run_copy(base_image_name=COPY_REPOSITORY, by_digest_readable=False)
 
+    def test_a_run_on_a_copy_the_registry_reports_at_another_digest_fails(self) -> None:
+        # The read-back check only asks whether the copy is readable, so nothing after this
+        # check would notice the wrong digest.
+        other = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(CiToolError, f"This run was resolved on .* returned '{other}'"):
+            self.run_copy(base_image_name=COPY_REPOSITORY, by_digest_digest=other)
+
     def test_a_non_digest_base_cannot_be_kept(self) -> None:
-        with self.assertRaises(CiToolError):
+        with self.assertRaisesRegex(CiToolError, "'latest' is not a sha256 digest"):
             copy_held_base(
                 base_image_name=SOURCE_NAME,
                 base_image_digest="latest",

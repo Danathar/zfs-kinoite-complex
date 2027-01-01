@@ -254,6 +254,8 @@ class ConfigureSigningPolicyTests(unittest.TestCase):
             key_path.write_text("public-key", encoding="utf-8")
             # A build with a strict umask must not leave files only root can
             # read: a rootless podman pull reads all three.
+            # main() creates policy.json itself, so its mode follows the umask.
+            self.addCleanup(os.umask, os.umask(0o077))
             key_path.chmod(0o600)
             registry_file = registries_dir / "ghcr.io-example-zfs-kinoite-complex.yaml"
             registries_dir.mkdir()

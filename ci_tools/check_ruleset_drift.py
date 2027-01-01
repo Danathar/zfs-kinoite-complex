@@ -70,6 +70,7 @@ FLEET = (
     "Danathar/arch-bootc",
     "Danathar/atomic-image-builder",
     "Danathar/aurora-zfs-simple",
+    "Danathar/dakota-kde",
     "Danathar/dns-failover",
     "Danathar/exult",
     "Danathar/goodreads-mcp",

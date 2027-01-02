@@ -278,8 +278,8 @@ itself with `gh api repos/Danathar/zfs-kinoite-complex/rulesets/23959550`.
 The same job also covers the rest of the fleet. A second step runs the script
 with `--fleet`, which makes the same comparison for each repository in its
 `FLEET` list: it reads that repository's committed
-`.github/rulesets/{branch}.json` (`master.json` in exult and sensi, `main.json`
-elsewhere) through the contents API, together with
+`.github/rulesets/{branch}.json` (`master.json` in exult, Hydraulic and sensi,
+`main.json` elsewhere) through the contents API, together with
 `.github/rulesets/{branch}-checks.json` when that repository splits its
 required checks out the way this one does (a missing file is fine), and its effective rules from the endpoint
 above. They are public, so the run's own token reads them too. The report has

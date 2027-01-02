@@ -566,9 +566,10 @@ class TheNightlySectionMatchesTheJob(unittest.TestCase):
     def test_the_fleet_paragraph_matches_the_script(self) -> None:
         self.assertIn(f"`{ruleset_path('{branch}')}`", self.text)
         self.assertIn(f"`{check_ruleset_drift.checks_ruleset_path('{branch}')}` when that", self.text)
-        self.assertIn(f"(`{ruleset_path('master').rsplit('/', 1)[1]}` in exult and sensi", self.text)
+        master = ruleset_path("master").rsplit("/", 1)[1]
+        self.assertIn(f"(`{master}` in exult, Hydraulic and sensi", self.text)
         self.assertIn(f"`{ruleset_path('main').rsplit('/', 1)[1]}` elsewhere)", self.text)
-        for name in ("exult", "sensi"):
+        for name in ("exult", "Hydraulic", "sensi"):
             self.assertIn(f"Danathar/{name}", FLEET)
         self.assertIn("each repository in its `FLEET` list", self.text)
         self.assertIn("with `--fleet`", self.text)

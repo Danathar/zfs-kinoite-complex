@@ -136,6 +136,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
@@ -247,8 +248,13 @@ class GateRunner:
             env={"CLAUDE_PROJECT_DIR": str(cwd or REPO_ROOT)},
         )
 
-    def assertRefused(self, command: str, expected_message: str) -> None:
-        result = self.run_gate(command)
+    def assertRefused(
+        self,
+        command: str,
+        expected_message: str,
+        result: subprocess.CompletedProcess[str] | None = None,
+    ) -> None:
+        result = result or self.run_gate(command)
         self.assertEqual(
             result.returncode,
             2,
@@ -256,8 +262,10 @@ class GateRunner:
         )
         self.assertIn(expected_message, result.stderr)
 
-    def assertAllowed(self, command: str) -> None:
-        result = self.run_gate(command)
+    def assertAllowed(
+        self, command: str, result: subprocess.CompletedProcess[str] | None = None
+    ) -> None:
+        result = result or self.run_gate(command)
         self.assertEqual(
             result.returncode,
             0,
@@ -6520,12 +6528,17 @@ class CorpusTests(GateRunner, unittest.TestCase):
     """
 
     def test_every_row_decides_the_way_it_says(self) -> None:
-        for row in CORPUS:
+        # Each row starts the hook as its own program and shares nothing with
+        # the others, so one runs per core; one at a time was the slowest
+        # test in the suite.
+        with ThreadPoolExecutor(os.cpu_count()) as pool:
+            results = list(pool.map(lambda row: self.run_gate(row.command), CORPUS))
+        for row, result in zip(CORPUS, results, strict=True):
             with self.subTest(shape=row.shape, command=row.command):
                 if row.decision == "refused":
-                    self.assertRefused(row.command, row.message)
+                    self.assertRefused(row.command, row.message, result)
                 else:
-                    self.assertAllowed(row.command)
+                    self.assertAllowed(row.command, result)
 
     def test_the_corpus_covers_every_family_and_both_decisions(self) -> None:
         # Guards against the table quietly becoming a list of refusals, or a

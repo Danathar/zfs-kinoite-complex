@@ -74,6 +74,7 @@ FLEET = (
     "Danathar/dns-failover",
     "Danathar/exult",
     "Danathar/goodreads-mcp",
+    "Danathar/Hydraulic",
     "Danathar/openaudible-autoupdate",
     "Danathar/sensi",
     "Danathar/tududi",

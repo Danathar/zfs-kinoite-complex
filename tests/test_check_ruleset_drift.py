@@ -536,7 +536,7 @@ def weaker(committed: dict) -> list[dict]:
 
 class FleetListTests(unittest.TestCase):
     def test_the_fleet_is_every_other_repository_once(self) -> None:
-        self.assertEqual(len(FLEET), 13)
+        self.assertEqual(len(FLEET), 14)
         self.assertEqual(len(set(FLEET)), len(FLEET))
         self.assertNotIn("Danathar/zfs-kinoite-complex", FLEET)
         self.assertTrue(all(repository.startswith("Danathar/") for repository in FLEET))
@@ -544,6 +544,7 @@ class FleetListTests(unittest.TestCase):
         self.assertIn("Danathar/sensi", FLEET)
         self.assertIn("Danathar/appbox", FLEET)
         self.assertIn("Danathar/dakota-kde", FLEET)
+        self.assertIn("Danathar/Hydraulic", FLEET)
 
     def test_the_nightly_job_runs_the_fleet_check(self) -> None:
         workflow = REPO_ROOT / ".github" / "workflows" / "nightly-compliance.yml"
